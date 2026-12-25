@@ -24,6 +24,7 @@ use super::ast::{ActionWord, EndStmt, Line, Part, Script, SourceStmt, Stmt, Wait
 use super::errors::{Code, LangErr, Span};
 use super::lower::{Errs, Out};
 use super::script::{lone_source, shown, tag};
+use crate::audio_processing::commands::vis::{VisAct, VisId, VisOp};
 use crate::audio_processing::commands::{
     AnyId, BatchArgs, CancelScriptArgs, CmdProcessor, CmdSender, Command, MarkGlidesArgs,
     ScheduleArgs, SetMarkArgs, Target as Eng, TempoId, WhenSpec, cannot_stage,
@@ -60,11 +61,18 @@ struct Drain {
     seqs: Vec<u64>,
 }
 
+/// What a script's `start` statements started.
+#[derive(Clone, Default)]
+struct Started {
+    /// With the names they had.
+    engine: Vec<(Eng, String)>,
+    vis: Vec<VisId>,
+}
+
 #[derive(Clone)]
 struct Cur {
     slot: u8,
-    /// What `start` statements started, with the names they had.
-    started: Vec<(Eng, String)>,
+    started: Started,
 }
 
 /// A script that is running.
@@ -81,7 +89,7 @@ struct Running {
     sent: VecDeque<Sent>,
     /// Entries (by number) that hold an `end` and have not fired.
     end_seqs: Vec<u64>,
-    started: Vec<(Eng, String)>,
+    started: Started,
     /// Every entry sent for it that carries its slot, by number.
     seqs: Vec<u64>,
     /// An `end` of its own fired: nothing more is sent.
@@ -387,7 +395,7 @@ impl CmdProcessor {
 
     /// A lone `wait` in a check: its clock and duration must be good.
     pub(super) fn check_wait(&mut self, wait: &Wait, file: &str, errs: &mut Vec<LangErr>) {
-        if let Err(Errs(es)) = self.wait_ticks(wait) {
+        if let Err(Errs(es)) = self.with_plans(|me| me.wait_ticks(wait)) {
             errs.extend(tag(es, file));
         }
         self.runner.waited = true;
@@ -445,17 +453,27 @@ impl CmdProcessor {
             .collect();
         if let Some(cur) = &mut self.runner.cur {
             for (t, name) in names {
-                if !cur.started.iter().any(|(s, _)| *s == t) {
-                    cur.started.push((t, name));
+                if !cur.started.engine.iter().any(|(s, _)| *s == t) {
+                    cur.started.engine.push((t, name));
                 }
             }
         }
     }
 
+    /// The same for a vis.
+    pub(super) fn note_vis_started(&mut self, v: VisId) {
+        if let Some(cur) = &mut self.runner.cur
+            && !cur.started.vis.contains(&v)
+        {
+            cur.started.vis.push(v);
+        }
+    }
+
     // the targets in `started` that still exist under the name they had
-    fn live_started(&self, started: &[(Eng, String)]) -> Vec<Eng> {
+    fn live_started(&self, started: &Started) -> Vec<Eng> {
         let es = &self.engine_state;
         started
+            .engine
             .iter()
             .filter(|(t, name)| {
                 let id = any_id(*t);
@@ -471,7 +489,10 @@ impl CmdProcessor {
     }
 
     // `CancelScript` for `slot`, stopping what `started` still names
-    fn cancel_command(&mut self, slot: u8, started: &[(Eng, String)]) -> Command {
+    fn cancel_command(&mut self, slot: u8, started: &Started) -> Command {
+        for &v in &started.vis {
+            self.engine_state.vis_do(VisOp::Act(v, VisAct::Stop));
+        }
         let targets = self.live_started(started);
         let stops = if targets.is_empty() {
             Vec::new()
@@ -610,13 +631,13 @@ impl CmdProcessor {
             next: 1,
             sent: VecDeque::new(),
             end_seqs: Vec::new(),
-            started: Vec::new(),
+            started: Started::default(),
             seqs: Vec::new(),
             ended: false,
         };
         self.runner.cur = Some(Cur {
             slot,
-            started: Vec::new(),
+            started: Started::default(),
         });
         let done = self.send_first(&mut run, first, out);
         self.runner.cur = None;
@@ -635,7 +656,7 @@ impl CmdProcessor {
         // none
         let tempo = match run.rest.front().and_then(|s| s.wait.as_ref()) {
             Some(w) => self
-                .wait_clock(w)
+                .with_plans(|me| me.wait_clock(w))
                 .map_err(|Errs(es)| Errs(tag(es, &first_file(run))))?,
             None => self.main_clock_or_zero(),
         };
@@ -707,10 +728,10 @@ impl CmdProcessor {
             .first()
             .map_or_else(String::new, |f| f.file.clone());
         let (tempo, ticks) = self
-            .wait_ticks(&wait)
+            .with_plans(|me| me.wait_ticks(&wait))
             .map_err(|Errs(es)| Errs(tag(es, &file)))?;
         let next_tempo = match run.rest.get(1).and_then(|s| s.wait.as_ref()) {
-            Some(w) => Some(self.wait_clock(w)?),
+            Some(w) => Some(self.with_plans(|me| me.wait_clock(w))?),
             None => None,
         };
         let before = (
@@ -726,6 +747,7 @@ impl CmdProcessor {
         // the lines of a later segment wait: they may create and remove, and
         // name what an earlier one creates (PKb2)
         self.engine_state.staging = true;
+        self.engine_state.script_seqs = run.seqs.clone();
         let mut body = vec![Command::MarkGlides(MarkGlidesArgs {})];
         let mut line_texts = Vec::new();
         let mut fresh_texts = Vec::new();
@@ -771,7 +793,7 @@ impl CmdProcessor {
             let mut cmd = Command::Schedule(ScheduleArgs {
                 when: WhenSpec::AfterGlides { watch: None },
                 cmd: Box::new(one(lo.cmds)),
-                seq_no: 0,
+                seq_no: lo.filed,
                 script: None,
             });
             tag_script(&mut cmd, run.slot);
@@ -788,6 +810,7 @@ impl CmdProcessor {
         }
         self.runner.defer_numbering = false;
         self.engine_state.staging = false;
+        self.engine_state.script_seqs.clear();
         if let Some(cur) = self.runner.cur.take() {
             run.started = cur.started;
         }
@@ -849,6 +872,16 @@ impl CmdProcessor {
     pub fn pump(&mut self, queue: &mut CmdSender) -> Vec<String> {
         // lines the engine dropped after they made or removed something
         let mut texts = self.engine_state.take_notes();
+        // what the lines that ran want and couldn't be built before
+        if self.engine_state.line_ran && !queue.is_full() {
+            self.engine_state.line_ran = false;
+            let mut cmds = self.engine_state.settle_clocks();
+            cmds.extend(self.owed_shifters().into_iter().map(|(_, c)| c));
+            if !cmds.is_empty() {
+                // can't fail: there was room
+                let _ = queue.try_push(Command::Batch(BatchArgs { cmds }));
+            }
+        }
         self.prune_drains();
         if self.runner.scripts.is_empty() {
             return texts;

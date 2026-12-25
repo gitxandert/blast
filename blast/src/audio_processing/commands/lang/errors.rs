@@ -66,6 +66,8 @@ pub enum Code {
     NoScript,
     /// E207: `--export` of a script that ends at once.
     ExportEmpty,
+    /// E208: `rand(…)` or `pick(…)` where the setting doesn't take one.
+    RandomNotHere,
     /// E301
     UnknownName,
     /// E302
@@ -147,6 +149,23 @@ pub enum Code {
     /// W109: a table wave was cut from a buffer with nothing recorded, so it
     /// has no table yet.
     EmptySource,
+    /// W110: a voice or group a `comp` listened to (`sidechain=`) was
+    /// removed, so it listens to its own input.
+    KeyGone,
+    /// W111: a `vis` in a session without a screen (the agent, the server).
+    NotDrawn,
+    /// W112: an image has the name of a collection, which is used.
+    ImageHidden,
+}
+
+/// E208: a `rand(…)` or `pick(…)` where only env settings, lfo `depth`, `freq` and
+/// `offset` and parameters take one.
+pub fn not_here(span: Span) -> LangErr {
+    LangErr::new(
+        Code::RandomNotHere,
+        span,
+        "rand(…)/pick(…) can't be used here: only env settings, lfo depth/freq/offset and voice, group, effect and wave parameters take them",
+    )
 }
 
 impl Code {
@@ -164,6 +183,7 @@ impl Code {
             Code::EqNoValue => "E205",
             Code::NoScript => "E206",
             Code::ExportEmpty => "E207",
+            Code::RandomNotHere => "E208",
             Code::UnknownName => "E301",
             Code::KindClash => "E302",
             Code::ReservedWord => "E303",
@@ -201,6 +221,9 @@ impl Code {
             Code::ScriptLineSkipped => "W107",
             Code::WavesOnly => "W108",
             Code::EmptySource => "W109",
+            Code::KeyGone => "W110",
+            Code::NotDrawn => "W111",
+            Code::ImageHidden => "W112",
         }
     }
 
@@ -217,6 +240,7 @@ impl Code {
                 | Code::ScriptLineSkipped
                 | Code::WavesOnly
                 | Code::EmptySource
+                | Code::KeyGone
         )
     }
 }

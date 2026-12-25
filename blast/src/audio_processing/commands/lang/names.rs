@@ -2,11 +2,11 @@
 //! groups share it, across kinds (D3).
 
 use super::ast::{Ident, Kind};
-use super::errors::{Code, LangErr};
+use super::errors::{Code, LangErr, Span};
 use crate::audio_processing::commands::reprs::{
-    BufferId, EngineState, GroupId, PacketId, ProcId, ProcOwner, TempoId, VoiceId,
+    BufferId, EngineState, GroupId, PacketId, ProcId, ProcOwner, TempoId, TuningId, VoiceId,
 };
-use crate::audio_processing::commands::{AnyId, FxOwner};
+use crate::audio_processing::commands::{AnyId, FxOwner, VisId};
 use crate::audio_processing::engine::FxKind;
 use crate::audio_processing::engine::fx::spec;
 
@@ -21,6 +21,10 @@ pub enum Named {
     Group(GroupId),
     /// A buffer (RECb).
     Buffer(BufferId),
+    /// A tuning (TUNa).
+    Tuning(TuningId),
+    /// Pictures on the screen (VIS).
+    Vis(VisId),
     /// A process of a voice or a group (`owner.name`).
     Seq(ProcId),
     /// An lfo of a voice or a group (`owner.name`).
@@ -56,6 +60,8 @@ impl Named {
             Named::Voice(_) => Kind::Voice,
             Named::Group(_) => Kind::Group,
             Named::Buffer(_) => Kind::Buffer,
+            Named::Tuning(_) => Kind::Tuning,
+            Named::Vis(_) => Kind::Vis,
             Named::Seq(_) => Kind::Seq,
             Named::Lfo(_) => Kind::Lfo,
             Named::Env(_) => Kind::Env,
@@ -80,6 +86,9 @@ pub fn article(kind: Kind) -> &'static str {
         Kind::Fx(t) => spec(t).article,
         Kind::Wave => "a wave",
         Kind::Buffer => "a buffer",
+        Kind::Tuning => "a tuning",
+        Kind::Vis => "a vis",
+        Kind::Morph => "a morph",
     }
 }
 
@@ -141,6 +150,13 @@ pub fn all_names(es: &EngineState) -> Vec<&str> {
     names.extend(es.voices.values().map(|v| v.name.as_str()));
     names.extend(es.group_names.keys().map(String::as_str));
     names.extend(es.buffers.keys().map(String::as_str));
+    names.extend(
+        es.tunings
+            .values()
+            .map(|t| t.name.as_str())
+            .filter(|n| es.tuning_named(n).is_some()),
+    );
+    names.extend(es.vis_list().iter().map(|v| v.name.as_str()));
     names.extend(es.session_procs.keys().map(String::as_str));
     names.extend(
         es.packets
@@ -160,23 +176,59 @@ pub fn lookup(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
     // a line that waits may name what another waiting line makes; one typed
     // now may not
     if !es.staging && es.is_pending(any_id(named)) {
+        // nor may it hide the vis that has the name until then
+        if let [one] = path
+            && let Some(v) = es.vis_named(&one.name)
+        {
+            return Ok(Named::Vis(v.id));
+        }
+        // a voice that plays may have the name still
+        let there = match path {
+            [one] => es.playing_voice(&one.name, None),
+            [first, second] => (es.group_names.get(&first.name))
+                .and_then(|g| es.playing_voice(&second.name, Some(Some(*g)))),
+            _ => None,
+        };
+        if let Some(v) = there {
+            return Ok(Named::Voice(v));
+        }
         let span = path
             .first()
             .zip(path.last())
             .map(|(a, b)| a.span.to(b.span))
             .unwrap_or_default();
         let text: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
-        return Err(LangErr::new(
-            Code::NotCreatedYet,
-            span,
-            format!(
-                "'{}' doesn't exist yet (a waiting line creates it)",
-                text.join(".")
-            ),
-        )
-        .with_hint("name it in a line that waits too, or wait for it"));
+        return Err(not_yet(&text.join("."), span));
     }
     Ok(named)
+}
+
+// whether nothing there is has the name
+fn unknown_yet(es: &EngineState, id: &Ident) -> bool {
+    !all_names(es).contains(&id.name.as_str())
+}
+
+/// `sky.morph`: the vis whose morph `path` names.
+pub fn morph_of(es: &EngineState, path: &[Ident]) -> Option<VisId> {
+    match path {
+        [vis, morph] if morph.name == "morph" => es.vis_named(&vis.name).map(|v| v.id),
+        _ => None,
+    }
+}
+
+/// Whether `id` is a name that only a waiting line's vis will have. It gives
+/// way to one typed now.
+pub fn only_vis_waits(es: &EngineState, id: &Ident) -> bool {
+    lookup_any(es, std::slice::from_ref(id)).is_err_and(|e| e.code == Code::NotCreatedYet)
+}
+
+fn not_yet(name: &str, span: Span) -> LangErr {
+    LangErr::new(
+        Code::NotCreatedYet,
+        span,
+        format!("'{name}' doesn't exist yet (a waiting line creates it)"),
+    )
+    .with_hint("name it in a line that waits too, or wait for it")
 }
 
 /// The ID a name stands for.
@@ -186,9 +238,10 @@ pub fn any_id(named: Named) -> AnyId {
         Named::Voice(v) => AnyId::Voice(v),
         Named::Group(g) => AnyId::Group(g),
         Named::Buffer(b) => AnyId::Buffer(b),
+        Named::Tuning(t) => AnyId::Tuning(t),
         Named::Seq(p) | Named::Lfo(p) | Named::Env(p) => AnyId::Proc(p),
-        // packets live in the mirror only
-        Named::Packet(_) => AnyId::Tempo(TempoId(u32::MAX)),
+        // packets and vis objects live in the mirror only
+        Named::Packet(_) | Named::Vis(_) => AnyId::Tempo(TempoId(u32::MAX)),
         Named::Fx { owner, id, .. } => AnyId::Fx { owner, id },
         Named::Wave { voice, id } => AnyId::Wave { voice, id },
     }
@@ -206,13 +259,34 @@ fn lookup_any(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
                 Ok(Named::Group(g))
             } else if let Some(b) = es.buffers.get(name) {
                 Ok(Named::Buffer(b.id))
+            } else if let Some(t) = es.tuning_named(name) {
+                Ok(Named::Tuning(t))
+            } else if let Some(v) = es.vis_named(name) {
+                Ok(Named::Vis(v.id))
             } else if let Some(p) = es.proc_named(ProcOwner::Session, name) {
                 Ok(Named::Seq(p))
             } else if let Some(p) = packet_named(es, ProcOwner::Session, name) {
                 Ok(Named::Packet(p))
+            } else if !es.staging && es.vis_waits(name) {
+                Err(not_yet(name, one.span))
             } else {
                 Err(unknown(es, one))
             }
+        }
+        [first, second]
+            if es.vis_named(&first.name).is_some()
+                || (!es.staging && es.vis_waits(&first.name) && unknown_yet(es, first)) =>
+        {
+            let at = first.span.to(second.span);
+            Err(if es.vis_named(&first.name).is_none() {
+                not_yet(&first.name, first.span)
+            } else {
+                LangErr::new(
+                    Code::UnknownName,
+                    at,
+                    format!("a vis has no part '{}'", second.name),
+                )
+            })
         }
         [first, second] => {
             let Some(g) = group_named(es, &first.name) else {

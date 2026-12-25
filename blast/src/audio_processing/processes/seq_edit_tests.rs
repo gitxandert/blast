@@ -43,7 +43,9 @@ fn hits(out: &[i16]) -> Vec<usize> {
 fn state_of(c: &Conductor, proc: usize) -> &super::SeqState {
     match &c.procs.get(proc).expect("no such process").process {
         Process::Seq(s) => &s.state,
-        Process::Lfo(_) | Process::Env(_) => panic!("process {proc} is not a seq"),
+        Process::Lfo(_) | Process::Env(_) | Process::Rnd(_) => {
+            panic!("process {proc} is not a seq")
+        }
     }
 }
 
@@ -402,7 +404,7 @@ fn early_first_step_fires_once_per_cycle() {
 fn feel_glide_widens_spread() {
     let (mut cp, mut c) = session(&[
         "voice kick from \"kick\" on 1000ms",
-        "kick { seq s 1 2 3 4 on 1000f }",
+        "kick { seq s 1 2 3 4 seed=1 on 1000f }",
         "start kick",
     ]);
     let before = offsets(&hits(&render_i16(&mut c, 1, 8000)));

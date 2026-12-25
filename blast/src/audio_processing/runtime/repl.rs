@@ -7,7 +7,9 @@ use super::{
     history::{HISTORY_CAP, History, history_path},
     line_editor::{Key, LineEditor, Prompt},
     terminal::{Term, key_from},
+    visuals::Visuals,
 };
+use crate::audio_processing::engine::feed::ClockFeed;
 use crate::audio_processing::{
     commands::{CmdProcessor, CmdSender, Command},
     engine::{EngineRx, Event, events::describe},
@@ -45,6 +47,7 @@ pub struct Repl {
     sender: CmdSender,
     rx: EngineRx,
     term: Term,
+    visuals: Visuals,
     keys: Keys,
     status: Arc<StreamStatus>,
     quit: mpsc::Sender<Quit>,
@@ -60,6 +63,7 @@ impl Repl {
         rx: EngineRx,
         term: Term,
         status: Arc<StreamStatus>,
+        feed: Arc<ClockFeed>,
         quit: mpsc::Sender<Quit>,
     ) -> Self {
         let path = history_path(
@@ -74,6 +78,7 @@ impl Repl {
             processor,
             sender,
             rx,
+            visuals: Visuals::new(term.clone(), feed, Arc::clone(&status)),
             term,
             keys: Keys::new(history),
             status,
@@ -139,8 +144,10 @@ impl Repl {
                     self.processor.engine_state.note_buffer_ended(slot, take);
                     continue;
                 }
-                self.term
-                    .print_line(&describe(&event, &self.processor.engine_state));
+                let text = describe(&event, &self.processor.engine_state);
+                if !text.is_empty() {
+                    self.term.print_line(&text);
+                }
                 quit |= event == Event::Quit;
             }
             if quit {
@@ -167,6 +174,7 @@ impl Repl {
             for line in self.processor.buffer_notices() {
                 self.term.print_line(&line);
             }
+            self.visuals.show(&self.processor.engine_state);
 
             let xruns = self.status.xruns();
             if xruns != seen_xruns {
@@ -225,7 +233,8 @@ impl Repl {
         match action {
             Action::Nothing => (),
             Action::Quit => return true,
-            Action::Print(text) => self.term.print_line(&text),
+            Action::Print(text) => self.term.print_now(&text),
+            Action::Visuals => self.visuals.toggle(),
             Action::CancelPending => {
                 self.keys.block.clear();
                 self.processor.cancel_pending();
@@ -272,6 +281,8 @@ enum Action {
     Submit(String),
     /// Print this above the prompt (the completion list).
     Print(String),
+    /// Show the visuals, or go back.
+    Visuals,
     /// Drop the text of an open block.
     CancelPending,
     /// The second Ctrl-C on an empty prompt.
@@ -489,6 +500,7 @@ impl Keys {
                 self.show_search(ed);
                 Action::Nothing
             }
+            Key::Visuals => Action::Visuals,
             Key::Cancel | Key::Ignore => Action::Nothing,
         }
     }
@@ -973,5 +985,37 @@ mod tests {
                 "{entry}"
             );
         }
+    }
+
+    #[test]
+    fn vis_ctrl_v_leaves_the_line_being_typed() {
+        let mut k = keys(&["start kick", "stop kick"]);
+        let mut ed = LineEditor::new();
+        // empty, and with the cursor inside a line
+        assert_eq!(press(&mut k, &mut ed, Key::Visuals), Action::Visuals);
+        assert_eq!(ed.buf(), "");
+        type_str(&mut k, &mut ed, "wip");
+        press(&mut k, &mut ed, Key::Left);
+        for _ in 0..2 {
+            assert_eq!(press(&mut k, &mut ed, Key::Visuals), Action::Visuals);
+            assert_eq!((ed.buf(), ed.cursor()), ("wip", 2));
+        }
+        type_str(&mut k, &mut ed, "X");
+        assert_eq!(ed.buf(), "wiXp");
+        // inside an open block it cancels nothing
+        let action = k.on_key(&mut ed, Key::Visuals, true, &|_, _| Vec::new());
+        assert_eq!(action, Action::Visuals);
+        assert_eq!(ed.buf(), "wiXp");
+        // while browsing the history
+        press(&mut k, &mut ed, Key::Up);
+        assert_eq!(press(&mut k, &mut ed, Key::Visuals), Action::Visuals);
+        assert_eq!(ed.buf(), "stop kick");
+        press(&mut k, &mut ed, Key::Down);
+        assert_eq!(ed.buf(), "wiXp");
+        // and while searching it
+        press(&mut k, &mut ed, Key::Search);
+        type_str(&mut k, &mut ed, "start");
+        assert_eq!(press(&mut k, &mut ed, Key::Visuals), Action::Visuals);
+        assert_eq!(ed.buf(), "start kick");
     }
 }

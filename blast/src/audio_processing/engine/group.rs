@@ -1,9 +1,10 @@
 //! Groups: Voices played and sequenced together. A grouped Voice stays in
 //! the voice arena; its Group holds its ID.
 
-use crate::audio_processing::commands::{TempoId, VoiceId};
+use crate::audio_processing::commands::{TempoId, TuningId, VoiceId};
 use crate::audio_processing::engine::ModOp;
 use crate::audio_processing::engine::fx::FxChain;
+use crate::audio_processing::engine::glide::{Curve, Glide};
 
 /// A Group's transport, gain and tempo.
 pub struct GroupState {
@@ -14,45 +15,35 @@ pub struct GroupState {
     /// Changes whenever the gain is set or starts a glide (`thenif`
     /// compares it).
     pub generation: u32,
-    // a gain glide in progress (`over`): `step` per frame for `left` more
-    // frames, ending exactly on `target`
-    target: f32,
-    step: f32,
-    left: u32,
+    /// The tuning its members play melo degrees in, if they have none of
+    /// their own (TUNa).
+    pub tuning: Option<TuningId>,
+    // a gain glide in progress (`over`), ending exactly on its target
+    glide: Glide,
 }
 
 impl GroupState {
     /// Sets the gain its members are scaled by. With `frames > 0` and the
-    /// group playing, it glides there in a straight line; a group that isn't
+    /// group playing, it glides there along `curve`; a group that isn't
     /// playing can't glide (nothing advances it), so it jumps. Returns the
     /// frames the glide really takes (0 if it jumped).
-    pub fn set_gain(&mut self, gain: f32, frames: u32) -> u32 {
+    pub fn set_gain(&mut self, gain: f32, frames: u32, curve: Curve) -> u32 {
         if !gain.is_finite() {
             return 0;
         }
         self.generation = self.generation.wrapping_add(1);
         if frames == 0 || !self.active {
             self.gain = gain;
-            self.left = 0;
+            self.glide.stop();
             return 0;
         }
-        self.target = gain;
-        self.step = (gain - self.gain) / frames as f32;
-        self.left = frames;
+        self.glide.set(self.gain, gain, frames, curve);
         frames
     }
 
     /// Moves a gain glide one frame; a finished one lands exactly on target.
     pub fn advance(&mut self) {
-        if self.left == 0 {
-            return;
-        }
-        self.left -= 1;
-        self.gain = if self.left == 0 {
-            self.target
-        } else {
-            self.gain + self.step
-        };
+        self.gain = self.glide.advance(self.gain);
     }
 }
 
@@ -76,9 +67,8 @@ impl Group {
                 gain: 1.0,
                 tempo,
                 generation: 0,
-                target: 1.0,
-                step: 0.0,
-                left: 0,
+                tuning: None,
+                glide: Glide::IDLE,
             },
             members,
             fx: FxChain::new(),

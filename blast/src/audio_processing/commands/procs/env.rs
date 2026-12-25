@@ -1,12 +1,13 @@
 //! `env`: an envelope on one parameter of a voice or group, fired by the
 //! hits of its owner.
 
+use crate::audio_processing::blast_rand::{X128P, fast_seed};
 use crate::audio_processing::commands::errors::{CmdErr, CmdResult};
 use crate::audio_processing::commands::process::{ProcRepr, SeqRepr};
 use crate::audio_processing::commands::reprs::{ProcId, ProcOwner, TempoId, TempoLink, alloc};
 use crate::audio_processing::commands::tempo::TempoUse;
-use crate::audio_processing::commands::{BatchArgs, CmdProcessor, Command};
-use crate::audio_processing::processes::{EnvCurve, EnvShape, LfoTarget};
+use crate::audio_processing::commands::{BatchArgs, CmdProcessor, Command, ProcSetting};
+use crate::audio_processing::processes::{Draw, EnvCurve, EnvShape, LfoTarget, RangeOver};
 
 /// Arguments for `Command::Env`.
 pub struct EnvArgs {
@@ -15,28 +16,95 @@ pub struct EnvArgs {
     /// The clock of its owner (an env reads no clock, but a process slot
     /// has one).
     pub tempo: TempoUse,
-    pub shape: EnvShape,
+    /// The stages and the depth, each possibly drawn on every hit. Boxed so
+    /// that a command stays small; it moves into the env as it is.
+    pub shape: Box<EnvShape>,
     pub target: LfoTarget,
-    pub depth: f32,
+    /// Where the draws come from (`seed=`, or a fresh seed).
+    pub rng: X128P,
 }
 
-/// Arguments for `Command::EnvEdit`: what to change in an env, without
-/// removing it. A new shape takes effect at the next hit.
+/// One setting of an env's shape. An edit sends one at a time (a pick is
+/// 68 bytes, so a whole shape would swell every `Command`, and boxing it
+/// would free the old box on the audio thread).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnvSet {
+    Attack(Draw<u32>),
+    Decay(Draw<u32>),
+    Sustain(Draw<f32>),
+    Hold(Option<Draw<u32>>),
+    Release(Draw<u32>),
+    Depth(Draw<f32>),
+    Curve(EnvCurve),
+}
+
+impl EnvSet {
+    /// The setting it sets; `curve` has no glide.
+    pub fn setting(&self) -> Option<ProcSetting> {
+        Some(match self {
+            EnvSet::Attack(_) => ProcSetting::Attack,
+            EnvSet::Decay(_) => ProcSetting::Decay,
+            EnvSet::Sustain(_) => ProcSetting::Sustain,
+            EnvSet::Hold(_) => ProcSetting::Hold,
+            EnvSet::Release(_) => ProcSetting::Release,
+            EnvSet::Depth(_) => ProcSetting::EnvDepth,
+            EnvSet::Curve(_) => return None,
+        })
+    }
+
+    /// What differs between two shapes, one `EnvSet` each.
+    pub fn diff(old: &EnvShape, new: &EnvShape) -> Vec<EnvSet> {
+        let mut out = Vec::new();
+        if old.attack != new.attack {
+            out.push(EnvSet::Attack(new.attack));
+        }
+        if old.decay != new.decay {
+            out.push(EnvSet::Decay(new.decay));
+        }
+        if old.sustain != new.sustain {
+            out.push(EnvSet::Sustain(new.sustain));
+        }
+        if old.hold != new.hold {
+            out.push(EnvSet::Hold(new.hold));
+        }
+        if old.release != new.release {
+            out.push(EnvSet::Release(new.release));
+        }
+        if old.depth != new.depth {
+            out.push(EnvSet::Depth(new.depth));
+        }
+        if old.curve != new.curve {
+            out.push(EnvSet::Curve(new.curve));
+        }
+        out
+    }
+}
+
+/// Arguments for `Command::EnvEdit`: one change to an env, without removing
+/// it (a restated env with several changes makes several of these, in a
+/// batch). A new setting takes effect at the next hit.
 pub struct EnvEditArgs {
     pub id: ProcId,
-    pub shape: Option<EnvShape>,
+    pub set: Option<EnvSet>,
     pub target: Option<LfoTarget>,
-    pub depth: Option<f32>,
+    /// Re-seeds the draws.
+    pub rng: Option<X128P>,
+    /// `over` after `set`'s value: the range glides there.
+    pub over: RangeOver,
 }
 
-/// The durations of an env as written (`200ms`, `0.5`, `hit`); empty for a
-/// default. `state` prints them back.
+/// The settings of an env as written (`200ms`, `0.5`, `pick(0.5b, 1b)`,
+/// `retrigger`); empty for a default. `state` prints them back. `sustain`
+/// and `depth` are kept only when they are random: a plain number is
+/// printed from its value.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EnvText {
     pub(crate) attack: String,
     pub(crate) decay: String,
+    pub(crate) sustain: String,
     pub(crate) hold: String,
     pub(crate) release: String,
+    pub(crate) depth: String,
 }
 
 /// What the mirror keeps of an env, for `state` and the no-op check.
@@ -48,7 +116,11 @@ pub struct EnvRepr {
     pub(crate) target: LfoTarget,
     /// The target as written (`gain`, `lo.cutoff`).
     pub(crate) target_text: String,
-    pub(crate) depth: f32,
+    /// `seed=`, if one was given.
+    pub(crate) seed: Option<u64>,
+    /// Whether the engine's rng was seeded for real (a seed, or something
+    /// random to draw); a later random setting seeds it if not.
+    pub(crate) live_rng: bool,
     pub(crate) paused: bool,
     pub(crate) stopped: bool,
 }
@@ -59,7 +131,7 @@ pub(crate) struct NewEnv {
     pub text: EnvText,
     pub target: LfoTarget,
     pub target_text: String,
-    pub depth: f32,
+    pub seed: Option<u64>,
 }
 
 /// What a restated env changes (`edit_env`).
@@ -68,9 +140,11 @@ pub(crate) struct EnvChange {
     pub shape: Option<EnvShape>,
     pub text: Option<EnvText>,
     pub target: Option<(LfoTarget, String)>,
-    pub depth: Option<f32>,
+    pub seed: Option<u64>,
     /// Another spelling of the same target.
     pub target_text: Option<String>,
+    /// The `over` of each setting that changes, by `ProcSetting::slot`.
+    pub over: [RangeOver; ProcSetting::SLOTS],
 }
 
 impl EnvChange {
@@ -78,7 +152,7 @@ impl EnvChange {
         self.shape.is_none()
             && self.text.is_none()
             && self.target.is_none()
-            && self.depth.is_none()
+            && self.seed.is_none()
             && self.target_text.is_none()
     }
 }
@@ -138,7 +212,8 @@ impl CmdProcessor {
                     text: new.text.clone(),
                     target: new.target,
                     target_text: new.target_text.clone(),
-                    depth: new.depth,
+                    seed: new.seed,
+                    live_rng: false,
                     paused: false,
                     stopped: false,
                 }),
@@ -147,13 +222,24 @@ impl CmdProcessor {
         if let Some(procs) = es.owner_procs_mut(owner) {
             procs.insert(name.to_string(), proc);
         }
+        // an env with nothing random draws nothing, so it leaves `fast_seed`
+        // alone (a seeded render stays as it was before random envs)
+        let live = new.seed.is_some() || new.shape.is_random();
+        let rng = match new.seed {
+            Some(seed) => X128P::new(seed),
+            None if live => X128P::new(fast_seed()),
+            None => X128P::new(0),
+        };
+        if let Some(env) = es.procs.get_mut(&proc).and_then(|p| p.env.as_mut()) {
+            env.live_rng = live;
+        }
         Ok(Command::Env(EnvArgs {
             proc,
             owner,
             tempo: TempoUse::Shared(tempo),
-            shape: new.shape,
+            shape: Box::new(new.shape),
             target: new.target,
-            depth: new.depth,
+            rng,
         }))
     }
 
@@ -172,7 +258,10 @@ impl CmdProcessor {
         else {
             return Command::Batch(BatchArgs { cmds: Vec::new() });
         };
+        let old = env.shape;
+        let mut sets = Vec::new();
         if let Some(shape) = change.shape {
+            sets = EnvSet::diff(&old, &shape);
             env.shape = shape;
         }
         if let Some(text) = change.text {
@@ -185,15 +274,42 @@ impl CmdProcessor {
         if let Some(text) = &change.target_text {
             env.target_text = text.clone();
         }
-        if let Some(depth) = change.depth {
-            env.depth = depth;
+        if let Some(seed) = change.seed {
+            env.seed = Some(seed);
         }
-        Command::EnvEdit(EnvEditArgs {
-            id,
-            shape: change.shape,
-            target: change.target.map(|t| t.0),
-            depth: change.depth,
-        })
+        // the first random setting of an env that had none seeds its rng
+        let mut rng = change.seed.map(X128P::new);
+        if rng.is_none() && !env.live_rng && env.shape.is_random() {
+            rng = Some(X128P::new(fast_seed()));
+        }
+        env.live_rng |= rng.is_some();
+        let mut cmds: Vec<Command> = sets
+            .into_iter()
+            .map(|set| {
+                Command::EnvEdit(EnvEditArgs {
+                    id,
+                    set: Some(set),
+                    target: None,
+                    rng: None,
+                    over: set
+                        .setting()
+                        .map_or_else(RangeOver::default, |s| change.over[s.slot()]),
+                })
+            })
+            .collect();
+        if change.target.is_some() || rng.is_some() {
+            cmds.push(Command::EnvEdit(EnvEditArgs {
+                id,
+                set: None,
+                target: change.target.map(|t| t.0),
+                rng,
+                over: RangeOver::default(),
+            }));
+        }
+        match cmds.len() {
+            1 => cmds.remove(0),
+            _ => Command::Batch(BatchArgs { cmds }),
+        }
     }
 }
 

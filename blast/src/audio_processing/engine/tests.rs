@@ -195,6 +195,7 @@ fn render_at_velocity(vel: f32, frames: usize) -> Vec<i16> {
         param: VoiceParam::Rate,
         value: vel,
         frames: 0,
+        curve: Curve::Lin,
     }));
     start_voice(&mut c, 0);
     render_i16(&mut c, 1, frames)

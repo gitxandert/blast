@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn tailnet_ranges() {
         let t = |s: &str| is_tailnet(s.parse().unwrap());
-        assert!(t("100.97.2.104"));
+        assert!(t("100.101.102.103"));
         assert!(t("100.64.0.1"));
         assert!(t("100.127.255.255"));
         assert!(!t("100.128.0.1"));
@@ -410,6 +410,6 @@ mod tests {
         assert!(!t("192.168.1.2"));
         assert!(t("fd7a:115c:a1e0::6f4d:269"));
         assert!(!t("fd7a:115c:a1e1::1"));
-        assert!(t("::ffff:100.97.2.104"));
+        assert!(t("::ffff:100.101.102.103"));
     }
 }

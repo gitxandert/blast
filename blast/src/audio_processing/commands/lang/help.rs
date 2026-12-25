@@ -5,9 +5,11 @@
 use super::ast::{Ident, Kind};
 use super::errors::{Code, LangErr};
 use super::schema::{
-    ACTIONS, KindSchema, Positional, Req, SettingSpec, SettingType, kind_word, schema,
+    ACTIONS, KindSchema, MELO_SETTINGS, Positional, Req, SettingSpec, SettingType, kind_word,
+    schema, takes_random,
 };
 use crate::audio_processing::engine::FxType;
+use crate::audio_processing::engine::glide::CURVE_WORDS;
 
 /// Every kind, in the order the docs list them: the effects come from the
 /// registry, between `env` and `wave`.
@@ -24,7 +26,13 @@ pub fn kinds() -> impl Iterator<Item = Kind> {
     ]
     .into_iter()
     .chain(FxType::ALL.iter().map(|t| Kind::Fx(*t)))
-    .chain([Kind::Wave, Kind::Buffer])
+    .chain([
+        Kind::Wave,
+        Kind::Buffer,
+        Kind::Tuning,
+        Kind::Vis,
+        Kind::Morph,
+    ])
 }
 
 /// Words that aren't kinds or actions: the script words and the queries.
@@ -61,6 +69,14 @@ pub const OTHER_WORDS: &[(&str, &str)] = &[
         "end",
         "end: in a script, stops what the script started and cancels its remaining lines; end after D waits D first; end NAME (at the prompt) ends a running script",
     ),
+    (
+        "audio",
+        "audio from \"FOLDER\": the folder rescan and track paths go by; imports its new files",
+    ),
+    (
+        "images",
+        "images from \"FOLDER\": where vis finds pictures (a folder in it is a collection); images alone lists them",
+    ),
     ("check", "check NAME: checks a script file, changes nothing"),
     ("help", "help [kind|action]: this text"),
     ("quit", "quit: leaves blast (exit does the same)"),
@@ -80,6 +96,7 @@ pub fn type_text(ty: SettingType) -> String {
             format!("duration (0.5, 2b, 5ms, 480f) or {}", words.join("|"))
         }
         SettingType::Clock => "clock (120b, 500ms, 24000f)".to_string(),
+        SettingType::Beats => "beats (2b) or periods (0.5)".to_string(),
         SettingType::Ticks => "beats or a duration (0.04, 2b, 10ms, 480f)".to_string(),
         SettingType::Rate => "periods (0.5), 4b, 250ms, 2s, 4800f, or a rate (5hz)".to_string(),
         SettingType::Freq { min, max } => {
@@ -90,6 +107,9 @@ pub fn type_text(ty: SettingType) -> String {
         }
         SettingType::Bool => "yes|no".to_string(),
         SettingType::Str => "a quoted string".to_string(),
+        SettingType::Interval => {
+            "a ratio (3/2), cents (700c), 7st, 220hz or a note (a3)".to_string()
+        }
     }
 }
 
@@ -176,6 +196,7 @@ fn kind_page(kind: Kind) -> String {
         out.push_str(
             "  pipe: | receiver, ...  (trig [voice|group]: restart; melo [voice] 36 43: next note, 60 = no shift)\n",
         );
+        out.push_str("  (help melo: the receivers and the melo settings)\n");
     }
     if sc.settings.is_empty() {
         out.push_str("  settings: none\n");
@@ -192,6 +213,9 @@ fn kind_page(kind: Kind) -> String {
             if s.glides {
                 out.push_str(", glides");
             }
+            if takes_random(sc.kind, s) {
+                out.push_str(", random");
+            }
             if let Some(task) = s.built {
                 out.push_str(&format!(" (not built yet: {task})"));
             }
@@ -200,6 +224,19 @@ fn kind_page(kind: Kind) -> String {
         if sc.settings.iter().any(|s| s.glides) {
             out.push_str(
                 "  'glides' settings take 'over D' after the value: snare r=2 over 1 (a bare\n  number is periods; 2b beats; 250ms time)\n",
+            );
+        }
+        if sc.kind == Kind::Env && sc.settings.iter().any(|s| s.random) {
+            out.push_str(
+                "  'random' settings take rand(lo, hi[, step]) or pick(a, b, ...), drawn again on every\n  hit: env decay=rand(50ms, 300ms) hold=pick(0.5b, 1b, 2b); seed= makes it repeat\n  decay=rand(0.1b, 0.4b) over 64b glides the range; each hit draws from it as it is then\n",
+            );
+        } else if sc.kind == Kind::Lfo {
+            out.push_str(
+                "  'random' settings take rand(lo, hi[, step]) or pick(a, b, ...), drawn again every\n  cycle (no every): lfo wob to=pan depth=rand(0.2, 0.8) freq=pick(1b, 2b, 4b); seed= makes it repeat\n  depth=rand(0.1, 0.3) over 60s glides the range; each cycle draws from it as it is then\n",
+            );
+        } else if sc.settings.iter().any(|s| takes_random(sc.kind, s)) {
+            out.push_str(
+                "  'random' settings take rand(lo, hi[, step]) or pick(a, b, ...), drawn again on every\n  hit of the owner; (rand(1, 2) every 4b [by CLOCK] over 1b) draws on a clock and glides there\n  rand(800, 3000) over 300s log glides the range itself (not pick)\n",
             );
         }
     }
@@ -215,6 +252,48 @@ fn kind_page(kind: Kind) -> String {
         );
     }
     out.trim_end().to_string()
+}
+
+/// The page for a pipe receiver (`help melo`, `help trig`).
+fn receiver_page(word: &str) -> Option<String> {
+    let mut out = match word {
+        "trig" => "trig: a pipe receiver that restarts a voice\n  trig: the owner of the seq\n  trig VOICE_OR_GROUP: that voice, or every member of that group".to_string(),
+        "melo" => {
+            let mut out = "melo: a pipe receiver that plays a list of notes\n  melo [VOICE] 36 43 ...: on each bang set the voice's pitch to the next note (MIDI note numbers, 60 = no shift) and play it\n  settings (after the notes, as in melo bass 36 43 order=urn rand=0.2):\n".to_string();
+            for s in &MELO_SETTINGS {
+                out.push_str(&format!(
+                    "    {:<14} {}; default {}; {}\n",
+                    format!("{} ({})", s.name, s.short),
+                    type_text(s.ty),
+                    s.default,
+                    s.doc
+                ));
+            }
+            out
+        }
+        _ => return None,
+    };
+    out.truncate(out.trim_end().len());
+    Some(out)
+}
+
+/// `help over`: the glide word and its curves, from the engine's list.
+fn over_help() -> String {
+    let mut out = String::from(
+        "over: setting=value over D [CURVE] glides to the value instead of jumping (a bare number is\n  periods; 2b beats; 250ms time). kick gain=0 over 8b exp; clock main 140b over 16b smooth\n  Curves (a strength goes in parentheses: out(2)):",
+    );
+    for c in CURVE_WORDS {
+        out.push_str(&format!("\n    {:<9}", c.word));
+        match c.strength {
+            Some((d, lo, hi)) => out.push_str(&format!(" strength {d} ({lo} to {hi})")),
+            None => out.push_str(" no strength"),
+        }
+    }
+    out.push_str("\n  lin is the default: a straight line.");
+    out.push_str(
+        "\n  After a rand(…), 'over' glides the range: lead.lo cutoff=rand(800, 3000) over 300s log.\n  Each draw (hit, env trigger, lfo cycle) takes the ends as they are then. Not after pick(…).",
+    );
+    out
 }
 
 /// `help`, or `help <kind|action|word>`.
@@ -250,6 +329,12 @@ pub fn help(topic: Option<&Ident>) -> Result<String, LangErr> {
         }
         return Ok(out);
     }
+    if let Some(page) = receiver_page(word) {
+        return Ok(page);
+    }
+    if word == "over" {
+        return Ok(over_help());
+    }
     if let Some((w, doc)) = OTHER_WORDS.iter().find(|(w, _)| *w == word) {
         return Ok(format!("{w}: {doc}"));
     }
@@ -273,6 +358,7 @@ pub fn help(topic: Option<&Ident>) -> Result<String, LangErr> {
     let all = kinds()
         .map(kind_word)
         .chain(ACTIONS.iter().map(|a| a.word))
-        .chain(OTHER_WORDS.iter().map(|(w, _)| *w));
+        .chain(OTHER_WORDS.iter().map(|(w, _)| *w))
+        .chain(["trig", "melo"]);
     Err(err.with_suggestion(word, all))
 }

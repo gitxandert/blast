@@ -20,9 +20,9 @@ use crate::audio_processing::commands::lang::Code;
 use crate::audio_processing::commands::{CmdProcessor, EngineState, cmd_queue};
 use crate::audio_processing::engine::events::describe;
 use crate::audio_processing::engine::{Conductor, EngineRx, Event};
+use crate::audio_processing::runtime::scan_start;
 use crate::cli::Length;
 use crate::file_parsing::decode_helpers::DecodeError;
-use crate::file_parsing::{load_assets, preferred_config, scan_assets};
 
 /// Frames per block: the size the live callbacks are driven in on most
 /// devices, and the unit the shifter's cold-seek budget counts in.
@@ -74,8 +74,6 @@ pub struct Summary {
 pub enum ExportErr {
     /// The assets couldn't be scanned or loaded.
     Assets { dir: String, err: DecodeError },
-    /// Nothing in the assets folder can be played.
-    NoAssets { dir: String },
     /// The script has errors (nothing was written), or E207.
     Script(String),
     /// The WAV couldn't be written.
@@ -88,7 +86,6 @@ impl fmt::Display for ExportErr {
             ExportErr::Assets { dir, err } => {
                 write!(f, "could not load assets from '{dir}': {err}")
             }
-            ExportErr::NoAssets { dir } => write!(f, "No playable audio files in '{dir}'"),
             ExportErr::Script(text) => f.write_str(text),
             ExportErr::Write { path, why } => write!(f, "can't write {}: {why}", path.display()),
         }
@@ -176,26 +173,36 @@ fn say(opts: &ExportOpts, text: &str) {
 
 /// Renders the script to a WAV file.
 pub fn render_script(opts: &ExportOpts) -> Result<Summary, ExportErr> {
+    render_with(opts, None)
+}
+
+/// The same with an images folder: nothing is drawn, but the script may name
+/// what is in it.
+pub fn render_with(opts: &ExportOpts, images: Option<&Path>) -> Result<Summary, ExportErr> {
     let started = Instant::now();
     set_session_seed(opts.seed);
-    let done = render(opts, started);
+    let done = render(opts, images, started);
     clear_session_seed();
     done
 }
 
-fn render(opts: &ExportOpts, started: Instant) -> Result<Summary, ExportErr> {
+fn render(
+    opts: &ExportOpts,
+    images: Option<&Path>,
+    started: Instant,
+) -> Result<Summary, ExportErr> {
     let dir = opts.assets_dir.display().to_string();
     let assets_err = |err| ExportErr::Assets {
         dir: dir.clone(),
         err,
     };
-    let assets = scan_assets(&opts.assets_dir).map_err(assets_err)?;
-    let Some((want_rate, want_channels)) = preferred_config(&assets) else {
-        return Err(ExportErr::NoAssets { dir });
-    };
-    let rate = opts.rate.unwrap_or(want_rate);
-    let channels = want_channels;
-    let files = load_assets(&assets, rate, channels).map_err(assets_err)?;
+    let start = scan_start(&opts.assets_dir);
+    if let Some(warning) = &start.warning {
+        say(opts, warning);
+    }
+    let rate = opts.rate.unwrap_or(start.rate);
+    let channels = start.channels;
+    let files = start.load(rate, channels).map_err(assets_err)?;
     say(
         opts,
         &format!("export: {} assets · {rate} Hz · {channels} ch", files.len()),
@@ -204,6 +211,14 @@ fn render(opts: &ExportOpts, started: Instant) -> Result<Summary, ExportErr> {
     sample_rate::set(rate);
     let mut engine_state = EngineState::new(files, channels as usize);
     engine_state.set_assets_dir(Some(opts.assets_dir.clone()));
+    if let Some(dir) = images
+        && let Err(e) = engine_state.name_images(dir)
+    {
+        say(
+            opts,
+            &format!("Warn: no images: could not read '{}': {e}", dir.display()),
+        );
+    }
     // the engine shares the mirror's samples: a startup asset lives once
     let mut conductor = Conductor::prepare_shared(channels as usize, engine_state.shared_tracks());
     let mut engine_rx = conductor.take_rx().expect("prepare keeps the REPL ends");

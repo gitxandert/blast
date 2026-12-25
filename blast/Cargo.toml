@@ -3,11 +3,13 @@ name = "blast"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 
 # The approved set (plans/README.md §1.1). Tasks never edit this file; new
 # crates need the user's approval.
 [dependencies]
 blast_macros = { path = "../blast_macros" }
+blast_vis = { path = "../blast_vis" }
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "aiff", "pcm", "adpcm", "flac", "mpa", "aac", "alac", "isomp4", "id3v2"] }
 rubato = { version = "5.0.1", default-features = false }
 cpal = "0.18.2"

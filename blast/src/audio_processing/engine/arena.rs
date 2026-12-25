@@ -106,6 +106,8 @@ pub struct Limits {
     pub groups: u32,
     /// Live TempoStates.
     pub tempos: u32,
+    /// Live tunings.
+    pub tunings: u32,
     /// Live Processes.
     pub procs: u32,
     /// Loaded tracks.
@@ -130,6 +132,7 @@ impl Default for Limits {
             voices: 256,
             groups: 64,
             tempos: 1024,
+            tunings: 64,
             procs: 512,
             tracks: 1024,
             group_members: 256,

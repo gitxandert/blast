@@ -21,7 +21,7 @@ confidence-threshold = 0.8
 unused-allowed-license = "allow"
 
 [licenses.private]
-# Our own crates are unlicensed and never published (publish = false).
+# Our own crates are MIT and never published (publish = false).
 ignore = true
 
 [bans]

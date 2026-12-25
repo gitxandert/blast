@@ -51,7 +51,44 @@ struct Given {
     glide: Glide,
 }
 
+fn wave_target(id: u8, param: WaveParam) -> crate::audio_processing::processes::LfoTarget {
+    crate::audio_processing::processes::LfoTarget::Wave {
+        id,
+        param: param.index() as u8,
+    }
+}
+
 impl CmdProcessor {
+    // a wave parameter set to a random value (RNDc); true if it changed
+    #[allow(clippy::too_many_arguments)]
+    fn lower_wave_random(
+        &mut self,
+        voice: VoiceId,
+        wave: &str,
+        id: u8,
+        (param, setting): (WaveParam, &str),
+        (value, over): (&Value, Option<&Over>),
+        span: Span,
+        out: &mut Out,
+    ) -> Res<bool> {
+        let set = super::random::RandomSet {
+            owner: ProcOwner::Voice(voice),
+            target: wave_target(id, param),
+            param: format!("{wave}.{setting}"),
+            value,
+            over,
+            span,
+        };
+        self.lower_random_param(
+            set,
+            &mut |v| super::random::plain_param(setting, v, span),
+            &mut |cp, x, frames, curve| {
+                cp.set_wave_param_raw(voice, id, param.index(), x, frames, curve)
+            },
+            out,
+        )
+    }
+
     /// A `wave` statement, or a restated wave (`organ.s2 freq=660 over 2`).
     /// `block_voice` is the voice whose block it is in; outside a block the
     /// path is `voice.NAME`. A restated wave is edited in place and says so
@@ -148,6 +185,7 @@ impl CmdProcessor {
         let mut slices = None;
         let mut frames = None;
         let mut given: Vec<Given> = Vec::new();
+        let mut randoms: Vec<(WaveParam, &str, &Value, Option<&Over>, Span)> = Vec::new();
         for setting in sc.settings {
             let Some(s) = checked.setting(setting.name) else {
                 continue;
@@ -226,6 +264,11 @@ impl CmdProcessor {
                     None => continue,
                 },
             };
+            // a random value is lowered once the wave exists
+            if matches!(s.value, Value::Random(_)) {
+                randoms.push((param, setting.name, s.value, s.over, s.span));
+                continue;
+            }
             let value = match (param, s.value) {
                 (_, Value::Num(n) | Value::Typed(n, _)) => eval_num(n)?,
                 (_, Value::Db(n)) => db_to_linear(eval_num(n)?),
@@ -276,7 +319,7 @@ impl CmdProcessor {
 
         let Some(repr) = existing else {
             let mut params = wave_defaults();
-            for g in given.iter().filter(|g| g.glide == Glide::Instant) {
+            for g in given.iter().filter(|g| g.glide.is_instant()) {
                 params[g.param.index()] = g.value;
             }
             let cmd = self
@@ -295,10 +338,17 @@ impl CmdProcessor {
                 .last()
                 .map_or(0, |w| w.id);
             // a glide on a new wave starts from the default
-            for g in given.iter().filter(|g| g.glide != Glide::Instant) {
+            for g in given.iter().filter(|g| !g.glide.is_instant()) {
                 if g.value != params[g.param.index()] {
                     let frames = self.voice_glide_frames(voice, g.glide, o.span)?;
-                    let cmd = self.set_wave_param(voice, id, g.param.index(), g.value, frames);
+                    let cmd = self.set_wave_param(
+                        voice,
+                        id,
+                        g.param.index(),
+                        g.value,
+                        frames,
+                        g.glide.curve,
+                    );
                     out.push(cmd);
                 }
             }
@@ -312,6 +362,17 @@ impl CmdProcessor {
             }
             if let Some(Some(t)) = ratio_text {
                 self.set_wave_ratio_text(voice, id, Some(t));
+            }
+            for &(param, setting, value, over, span) in &randoms {
+                self.lower_wave_random(
+                    voice,
+                    &name.name,
+                    id,
+                    (param, setting),
+                    (value, over),
+                    span,
+                    out,
+                )?;
             }
             if out_given == Some(false) {
                 out.push(self.set_wave_out(voice, id, false));
@@ -379,12 +440,40 @@ impl CmdProcessor {
             changed = true;
         }
         for g in &given {
-            if g.value != repr.params[g.param.index()] {
+            // a plain value ends a random one, even if it is the same
+            self.check_rnd_editable(
+                ProcOwner::Voice(voice),
+                wave_target(repr.id, g.param),
+                o.span,
+            )?;
+            let random = self
+                .engine_state
+                .rnd_on(ProcOwner::Voice(voice), wave_target(repr.id, g.param))
+                .is_some();
+            if g.value != repr.params[g.param.index()] || random {
                 let frames = self.voice_glide_frames(voice, g.glide, o.span)?;
-                let cmd = self.set_wave_param(voice, repr.id, g.param.index(), g.value, frames);
+                let cmd = self.set_wave_param(
+                    voice,
+                    repr.id,
+                    g.param.index(),
+                    g.value,
+                    frames,
+                    g.glide.curve,
+                );
                 out.push(cmd);
                 changed = true;
             }
+        }
+        for &(param, setting, value, over, span) in &randoms {
+            changed |= self.lower_wave_random(
+                voice,
+                &name.name,
+                repr.id,
+                (param, setting),
+                (value, over),
+                span,
+                out,
+            )?;
         }
         // a table is rebuilt when its source is restated (a buffer re-read),
         // or its slices or frames change

@@ -14,6 +14,7 @@ use super::track::engine_rate;
 use super::wave::WaveRepr;
 use super::{BatchArgs, CmdProcessor, Command};
 use crate::audio_processing::engine::default_bounce;
+use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::shift::{VoiceShifters, default_window};
 use crate::audio_processing::engine::{
     BufData, ChoirMode, LoopMode, MAX_VOICE_CHANNELS, VoiceParam, VoiceSource,
@@ -82,6 +83,8 @@ pub struct VoiceRepr {
     /// stopped or paused (a paused group still leaves it set). Kept so the
     /// mirror knows which clocks run (CLKG).
     pub(crate) active: bool,
+    /// Its own `tuning=` (TUNa); the group's applies when it has none.
+    pub(crate) tuning: Option<super::TuningId>,
 }
 
 impl EngineState {
@@ -138,54 +141,103 @@ impl EngineState {
     }
 }
 
+// whether shifters of the shape `built` do for `want`: a choir reads as many
+// instances as it has
+fn shifters_cover(
+    built: Option<(usize, usize, usize)>,
+    (channels, instances, window): (usize, usize, usize),
+) -> bool {
+    built.is_some_and(|b| (b.0, b.2) == (channels, window) && b.1 >= instances)
+}
+
 impl CmdProcessor {
     /// The `SetShifters` commands the mirror owes the engine, after a script
-    /// lowered: one for each voice that wants shifters of a shape it
-    /// doesn't have. Builds them (allocating) and records the shape.
+    /// lowered or a waiting line ran: one for each voice whose shifters don't
+    /// cover what it wants. Builds them (allocating) and records the shape.
     /// Shifters stay when a voice stops wanting them, which keeps memory
     /// flat when settings are toggled. Nothing is sent if the script
     /// fails: the caller restores the mirror.
+    ///
+    /// What a voice will want once the lines that wait have run is built with
+    /// it (installing them early is inert), unless that would change what
+    /// plays: another window is built when its line has run (`pump`).
     pub(in crate::audio_processing::commands) fn owed_shifters(
         &mut self,
     ) -> Vec<(VoiceId, Command)> {
-        self.owed_shifters_of(false)
+        let es = &self.engine_state;
+        let planned = es.plans().next().is_some().then(|| {
+            let mut plan = es.clone();
+            let seen = plan.lay_plans_with_shapes();
+            (plan, seen)
+        });
+        let mut owed: Vec<(VoiceId, (usize, usize, usize))> = Vec::new();
+        for (&id, repr) in &es.voices {
+            if es.is_pending(super::AnyId::Voice(id)) {
+                continue;
+            }
+            let now = es.shifters_shape(id);
+            let mut want = now;
+            let mut changes = false;
+            if let Some((plan, seen)) = &planned {
+                let later = plan.shifters_shape(id);
+                let between = seen.iter().filter(|s| s.0 == id).map(|s| s.1);
+                for shape in later.into_iter().chain(between) {
+                    changes |= now != Some(shape);
+                    want = match want {
+                        None => Some(shape),
+                        // enough for both
+                        Some((ch, n, window)) if (ch, window) == (shape.0, shape.2) => {
+                            Some((ch, n.max(shape.1), window))
+                        }
+                        now => now,
+                    };
+                }
+            }
+            let Some(shape) = want else {
+                continue;
+            };
+            // a smaller choir gives memory back, unless a line that waits is
+            // what the rest is for
+            let enough = match changes {
+                true => shifters_cover(repr.shifters_built, shape),
+                false => repr.shifters_built == want,
+            };
+            if !enough {
+                owed.push((id, shape));
+            }
+        }
+        (owed.into_iter())
+            .map(|(voice, shape)| (voice, self.build_shifters(voice, shape)))
+            .collect()
     }
 
     /// `owed_shifters` for the voices a waiting line makes and the engine
-    /// doesn't have yet (they go with the statement that makes them
-    /// want shifters); `owed_shifters` leaves those out.
+    /// doesn't have yet: they go with the statement that makes them want
+    /// shifters.
     pub(in crate::audio_processing::commands) fn owed_shifters_pending(
         &mut self,
     ) -> Vec<(VoiceId, Command)> {
-        self.owed_shifters_of(true)
-    }
-
-    fn owed_shifters_of(&mut self, pending: bool) -> Vec<(VoiceId, Command)> {
-        let rate = engine_rate() as f32;
-        let owed: Vec<(VoiceId, (usize, usize, usize))> = self
-            .engine_state
-            .voices
-            .iter()
+        let es = &self.engine_state;
+        let owed: Vec<(VoiceId, (usize, usize, usize))> = (es.voices.iter())
+            .filter(|(id, _)| es.is_pending(super::AnyId::Voice(**id)))
             .filter_map(|(&id, repr)| {
-                if self.engine_state.is_pending(super::AnyId::Voice(id)) != pending {
-                    return None;
-                }
-                let shape = self.engine_state.shifters_shape(id)?;
-                (repr.shifters_built != Some(shape)).then_some((id, shape))
+                let shape = es.shifters_shape(id)?;
+                (!shifters_cover(repr.shifters_built, shape)).then_some((id, shape))
             })
             .collect();
-        let mut cmds = Vec::with_capacity(owed.len());
-        for (voice, (channels, instances, window)) in owed {
-            if let Some(repr) = self.engine_state.voices.get_mut(&voice) {
-                repr.shifters_built = Some((channels, instances, window));
-            }
-            let shifters = Box::new(VoiceShifters::new(channels, instances, rate, window));
-            cmds.push((
-                voice,
-                Command::SetShifters(SetShiftersArgs { voice, shifters }),
-            ));
+        (owed.into_iter())
+            .map(|(voice, shape)| (voice, self.build_shifters(voice, shape)))
+            .collect()
+    }
+
+    fn build_shifters(&mut self, voice: VoiceId, shape: (usize, usize, usize)) -> Command {
+        if let Some(repr) = self.engine_state.voices.get_mut(&voice) {
+            repr.shifters_built = Some(shape);
         }
-        cmds
+        let (channels, instances, window) = shape;
+        let rate = engine_rate() as f32;
+        let shifters = Box::new(VoiceShifters::new(channels, instances, rate, window));
+        Command::SetShifters(SetShiftersArgs { voice, shifters })
     }
 }
 
@@ -240,6 +292,8 @@ pub struct SetParamArgs {
     pub value: f32,
     /// 0 = at once; otherwise the glide's length in frames (`over`).
     pub frames: u32,
+    /// The shape of the glide.
+    pub curve: Curve,
 }
 
 /// What `Command::SetMode` changes.
@@ -405,6 +459,7 @@ impl CmdProcessor {
                 fx_cap: 0,
                 waves: Vec::new(),
                 active: false,
+                tuning: None,
             },
         );
         self.engine_state
@@ -442,13 +497,35 @@ impl CmdProcessor {
     }
 
     /// Sets a voice's base value (the glide's target, for `frames > 0`) in the
-    /// mirror and returns the command.
+    /// mirror and returns the command. A random value on the parameter
+    /// ends (RNDc).
     pub(crate) fn set_voice_param(
         &mut self,
         voice: VoiceId,
         param: VoiceParam,
         value: f32,
         frames: u32,
+        curve: Curve,
+    ) -> Command {
+        let owner = ProcOwner::Voice(voice);
+        let removed = self
+            .engine_state
+            .remove_rnd_on(owner, LfoTarget::Voice(param));
+        let set = self.set_voice_param_raw(voice, param, value, frames, curve);
+        match removed {
+            Some(r) => super::procs::rnd::batch(vec![r, set]),
+            None => set,
+        }
+    }
+
+    /// `set_voice_param` that leaves a random value alone: its first value.
+    pub(crate) fn set_voice_param_raw(
+        &mut self,
+        voice: VoiceId,
+        param: VoiceParam,
+        value: f32,
+        frames: u32,
+        curve: Curve,
     ) -> Command {
         if let Some(repr) = self.engine_state.voices.get_mut(&voice) {
             repr.params[param.index()] = value;
@@ -458,6 +535,7 @@ impl CmdProcessor {
             param,
             value,
             frames,
+            curve,
         })
     }
 

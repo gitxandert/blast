@@ -2,7 +2,7 @@
 //! cutoff and a `base` blend of the part it takes out.
 
 use super::biquad::{Biquad, Shape};
-use super::{Effect, FxSpec, FxType};
+use super::{Effect, FxCtx, FxSpec, FxType};
 use crate::audio_processing::commands::lang::schema::{
     FX_GAIN, FX_MIX, SettingSpec, SettingType, UNIT, setting,
 };
@@ -80,7 +80,8 @@ impl Effect for Filter {
         }
     }
 
-    fn run(&mut self, variant: u8, p: &[f32], frame: &mut [f32], sr: f32) {
+    fn run(&mut self, variant: u8, p: &[f32], frame: &mut [f32], ctx: &FxCtx) {
+        let sr = ctx.sr;
         let shape = match variant {
             1 => Shape::Highpass,
             2 => Shape::Bandpass,

@@ -1,8 +1,10 @@
 //! The per-frame mix (README §3.4).
 
 use crate::audio_processing::blast_time::blast_time::clock;
+use crate::audio_processing::blast_time::sample_rate;
 use crate::audio_processing::commands::{ProcOwner, TempoOwner};
 use crate::audio_processing::engine::buffer::{BufSource, BufferSlot};
+use crate::audio_processing::engine::fx::FxCtx;
 use crate::audio_processing::engine::shift::ColdBudget;
 use crate::audio_processing::engine::{
     Conductor, Event, Garbage, group_running, retire_into, voice_is_running, voice_running,
@@ -42,6 +44,11 @@ fn tap(
             );
         }
     }
+}
+
+// the mean of a frame's channels: a voice's or group's key
+fn mean(frame: &[f32]) -> f32 {
+    frame.iter().sum::<f32>() / frame.len().max(1) as f32
 }
 
 // `tap` over the fields it needs, so the render loop can call it while
@@ -84,9 +91,17 @@ impl Conductor {
         let width = self.out_channels;
         // fresh shifter seeks this callback may start (REQ-099 section 4)
         let mut budget = ColdBudget::for_callback(out.len() / channels);
+        let sr = match sample_rate::get() {
+            0 => 48_000.0,
+            n => n as f32,
+        };
+        // keys: voices, then groups; the pre keys start `half` later
+        let voice_slots = self.limits.voices as usize;
+        let half = self.keys.len() / 2;
         let mut frames = out.chunks_exact_mut(channels);
         for frame in &mut frames {
             frame.fill(0.0);
+            self.retune();
             self.run_processes();
             // before the tempos tick, so a scheduled `start` sounds on the
             // frame it is due
@@ -100,7 +115,14 @@ impl Conductor {
                 }
             }
 
-            for (_, voice) in self.voices.iter_mut() {
+            // a voice or group that doesn't render this frame is a silent key
+            // next frame; nothing keyed, no key work
+            if self.any_key {
+                self.keys_next.fill(0.0);
+            }
+            let ctx = FxCtx::new(sr, &self.keys, voice_slots);
+
+            for (i, voice) in self.voices.iter_mut() {
                 if !voice_is_running(voice, &self.groups) {
                     // a buffer recording a voice that isn't playing records
                     // the silence: time passes in the take
@@ -122,23 +144,31 @@ impl Conductor {
                     Some(g) => &mut self.bus[g.index() * width..(g.index() + 1) * width],
                     None => &mut *frame,
                 };
-                if !voice.fx.is_empty() || !voice.taps.is_empty() {
-                    // a voice with effects or a buffer recording it renders
-                    // alone, runs its chain, is tapped (after its effects,
-                    // pan and gain, before its group), and then mixes in
+                let keyed = self.any_key && self.is_key[i];
+                if !voice.fx.is_empty() || !voice.taps.is_empty() || keyed {
+                    // a voice with effects, a buffer recording it or a comp
+                    // listening to it renders alone, runs its chain, is
+                    // tapped (after its effects, pan and gain, before its
+                    // group), and then mixes in
                     self.fx_scratch.fill(0.0);
                     voice.render_frame(&mut self.fx_scratch, &self.blep, self.frame);
                     if !voice.fx.is_empty() {
-                        voice.fx.process(&mut self.fx_scratch);
+                        voice.fx.process(&mut self.fx_scratch, &ctx);
                     }
                     for &slot in &voice.taps {
                         tap!(self, slot, &self.fx_scratch);
+                    }
+                    if keyed {
+                        self.keys_next[i] = mean(&self.fx_scratch);
                     }
                     for (o, s) in dest.iter_mut().zip(&self.fx_scratch) {
                         *o += s;
                     }
                 } else {
                     voice.render_frame(dest, &self.blep, self.frame);
+                }
+                if self.any_key && self.is_key[half + i] {
+                    self.keys_next[half + i] = voice.pre_key;
                 }
             }
 
@@ -155,10 +185,17 @@ impl Conductor {
                     continue;
                 }
                 let bus = &mut self.bus[i * width..(i + 1) * width];
+                let key = voice_slots + i;
+                if self.any_key && self.is_key[half + key] {
+                    self.keys_next[half + key] = mean(bus);
+                }
                 if !group.fx.is_empty() {
-                    group.fx.process(bus);
+                    group.fx.process(bus, &ctx);
                 }
                 let gain = group.state.gain;
+                if self.any_key && self.is_key[key] {
+                    self.keys_next[key] = mean(bus) * gain;
+                }
                 if group.taps.is_empty() {
                     for (o, s) in frame.iter_mut().zip(bus.iter()) {
                         *o += s * gain;
@@ -186,6 +223,11 @@ impl Conductor {
                 }) {
                     tap!(self, slot, frame);
                 }
+            }
+
+            // what the effects read next frame
+            if self.any_key {
+                std::mem::swap(&mut self.keys, &mut self.keys_next);
             }
 
             // advance once per frame, after the frame is mixed
@@ -237,6 +279,7 @@ impl Conductor {
                         &mut self.groups,
                         slot.owner,
                         &tempo.state,
+                        &self.tunings,
                     );
                 }
             }

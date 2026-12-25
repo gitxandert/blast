@@ -8,6 +8,7 @@ use crate::audio_processing::commands::reprs::{
 };
 use crate::audio_processing::commands::tempo::{ClockRun, TempoChoice, TempoUse};
 use crate::audio_processing::commands::{BatchArgs, CmdProcessor, Command};
+use crate::audio_processing::engine::glide::Curve;
 
 /// `SeqArgs::mask` bit: the step's chance follows the seq-wide `chance=`.
 pub const FOLLOWS_CHANCE: u8 = 1;
@@ -43,6 +44,40 @@ pub enum TrigTarget {
     Group(GroupId),
 }
 
+/// The order a `melo` takes its notes in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeloOrder {
+    /// The list in order, wrapping around.
+    #[default]
+    Seq,
+    /// A uniform draw each bang (repeats allowed).
+    Random,
+    /// Draws without replacement: each note once per pass.
+    Urn,
+    /// One place up or down the list each bang.
+    Walk,
+}
+
+impl MeloOrder {
+    /// Every order.
+    pub const ALL: [MeloOrder; 4] = [
+        MeloOrder::Seq,
+        MeloOrder::Random,
+        MeloOrder::Urn,
+        MeloOrder::Walk,
+    ];
+
+    /// The word the language writes it as.
+    pub const fn word(self) -> &'static str {
+        match self {
+            MeloOrder::Seq => "seq",
+            MeloOrder::Random => "random",
+            MeloOrder::Urn => "urn",
+            MeloOrder::Walk => "walk",
+        }
+    }
+}
+
 /// What a seq does on each step that fires (a receiver of its pipe). The
 /// `Vec`s are built on the command thread; the audio thread only reads them.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,18 +88,38 @@ pub enum RecvSpec {
     Melo {
         target: VoiceId,
         notes: Vec<f32>,
-        /// The next note; advanced in place by the engine, 0 when built.
+        /// The next note (`seq`, `walk`); advanced in place by the engine,
+        /// 0 when built.
         idx: usize,
+        order: MeloOrder,
+        /// The `rand` setting, 0..=1: the chance a uniformly drawn note
+        /// replaces the one the order chose.
+        stray: f32,
+        /// The urn: `0..n`, built on the command thread, as long as `notes`.
+        bag: Vec<u16>,
+        /// Notes still in the urn this pass; `n` when built.
+        left: usize,
     },
 }
 
 impl RecvSpec {
     /// A `melo` receiver that starts at its first note.
     pub fn melo(target: VoiceId, notes: Vec<f32>) -> Self {
+        Self::melo_with(target, notes, MeloOrder::Seq, 0.0)
+    }
+
+    /// A `melo` receiver with an order and a `rand` chance (`stray`, 0..=1).
+    /// `notes` must have at most `u16::MAX` entries (lowering checks).
+    pub fn melo_with(target: VoiceId, notes: Vec<f32>, order: MeloOrder, stray: f32) -> Self {
+        let n = notes.len();
         RecvSpec::Melo {
             target,
             notes,
             idx: 0,
+            order,
+            stray,
+            bag: (0..n as u16).collect(),
+            left: n,
         }
     }
 
@@ -124,6 +179,7 @@ pub struct FeelEdit {
     pub value: f32,
     /// 0 = at once.
     pub frames: u32,
+    pub curve: Curve,
 }
 
 /// Arguments for `Command::SeqEdit`: what to change in a running seq. The
@@ -328,7 +384,7 @@ pub(crate) struct SeqChange {
     pub explicit_period: bool,
     pub seed: Option<u64>,
     /// New seq-wide `[chance, early, late]` with the frames of their glides.
-    pub feel: [Option<(f32, u32)>; 3],
+    pub feel: [Option<(f32, u32, Curve)>; 3],
 }
 
 /// The per-step vectors the engine holds, from the steps.
@@ -356,6 +412,23 @@ fn vectors(steps: &[SeqStep]) -> Vectors {
         vec![Pending::default(); steps.len()],
         mask,
     )
+}
+
+impl SeqRepr {
+    /// The steps without a chance, early or late of their own show the values
+    /// the seq-wide setting gives.
+    pub(crate) fn follow_feel(&mut self) {
+        let [c, e, l] = self.feel;
+        for s in &mut self.steps {
+            if !s.own_chance {
+                s.chance = c;
+            }
+            if !s.own_jit {
+                s.early = e;
+                s.late = l;
+            }
+        }
+    }
 }
 
 impl CmdProcessor {
@@ -524,22 +597,16 @@ impl CmdProcessor {
 
         let mut feel = [None; 3];
         for (i, f) in change.feel.iter().enumerate() {
-            if let Some((value, frames)) = *f {
+            if let Some((value, frames, curve)) = *f {
                 seq.feel[i] = value;
-                feel[i] = Some(FeelEdit { value, frames });
+                feel[i] = Some(FeelEdit {
+                    value,
+                    frames,
+                    curve,
+                });
             }
         }
-        // the mirror's steps hold the values their seq-wide setting gives
-        let [c, e, l] = seq.feel;
-        for s in &mut seq.steps {
-            if !s.own_chance {
-                s.chance = c;
-            }
-            if !s.own_jit {
-                s.early = e;
-                s.late = l;
-            }
-        }
+        seq.follow_feel();
 
         Command::SeqEdit(SeqEditArgs {
             id,

@@ -2,6 +2,7 @@
 
 use super::errors::Span;
 use crate::audio_processing::engine::FxType;
+use crate::audio_processing::engine::glide::Curve;
 
 /// A whole script: one `Line` per non-empty line.
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +100,7 @@ pub enum Stmt {
     Action(Action),
     Let(Let),
     Source(SourceStmt),
+    Folder(FolderStmt),
     Query(Query),
     End(EndStmt),
 }
@@ -142,6 +144,8 @@ pub struct Over {
     pub value: Value,
     /// From the `over` word to the end of the duration.
     pub span: Span,
+    /// The word after the duration (`exp`, `out(2)`); `lin` without one.
+    pub curve: Curve,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -238,6 +242,41 @@ pub enum Value {
     /// parser for `ratio` when the text is number literals and `+ - * / ( )`.
     Typed(Num, String),
     Str(String),
+    /// `rand(lo, hi[, step])` or `pick(a, b, …)` (RND): drawn when the
+    /// setting is read, not when the line is. Boxed: it holds `Value`s.
+    Random(Box<RandomValue>),
+}
+
+/// A random value as written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RandomValue {
+    pub kind: RandomKind,
+    /// `rand(` through `)`.
+    pub span: Span,
+    /// The timing words of RNDc (`every`, `by`, `over`). The parser never
+    /// fills this in RNDb; RNDc extends `RandomTiming`.
+    pub timing: Option<RandomTiming>,
+}
+
+/// Which random form, and its arguments (each a plain `Value`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum RandomKind {
+    Rand {
+        lo: Value,
+        hi: Value,
+        step: Option<Value>,
+    },
+    Pick(Vec<Value>),
+}
+
+/// `every DUR [by CLOCK] [over DUR]` after a random value (RNDc).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RandomTiming {
+    pub every: Option<Value>,
+    pub by: Option<ClockRef>,
+    pub over: Option<Value>,
+    /// The curve word after the `over` duration; `lin` without one.
+    pub over_curve: Curve,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -288,6 +327,13 @@ pub enum Kind {
     Wave,
     /// Memory that voices play while it records (RECb).
     Buffer,
+    /// A set of pitches that melo plays degrees of (TUNa).
+    Tuning,
+    /// Pictures on the screen (VIS).
+    Vis,
+    /// How the pictures of a vis turn into each other: `morph sky …`. Its
+    /// target is the vis.
+    Morph,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -338,6 +384,16 @@ pub struct SourceStmt {
     pub history: bool,
     /// `stop`: cancels the running script of that name.
     pub stop: bool,
+    pub span: Span,
+}
+
+/// `audio from "DIR"`, `images from "DIR"`, or `images` alone, which lists
+/// them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderStmt {
+    /// `audio`, not `images`.
+    pub audio: bool,
+    pub from: Option<(String, Span)>,
     pub span: Span,
 }
 

@@ -1,9 +1,16 @@
 //! Recursive-descent parser for the grammar of REQ-056 §2.
 
 use super::ast::*;
-use super::errors::{Code, LangErr, Source, Span};
+use super::errors::{Code, LangErr, Source, Span, not_here};
 use super::lexer::{KEYWORDS, Kw, Tok, Token, dur_unit, lex, pitch_unit};
 use crate::audio_processing::engine::fx::{FxType, spec};
+use crate::audio_processing::engine::glide::{CURVE_WORDS, Curve, CurveError};
+
+/// The hint of a curve error: every curve word.
+fn curve_hint() -> String {
+    let words: Vec<_> = CURVE_WORDS.iter().map(|c| c.word).collect();
+    format!("the curves are {}", words.join(", "))
+}
 
 /// The outcome of a parse that found no errors.
 #[derive(Clone, Debug, PartialEq)]
@@ -347,6 +354,9 @@ impl Parser {
     // `wait D [by CLOCK]`; also the `after D [by CLOCK]` of `end after`
     fn wait(&mut self) -> PResult<Wait> {
         let at = self.bump().span;
+        if self.random_ahead() {
+            return Err(self.random_refused());
+        }
         if !matches!(
             self.peek(),
             Tok::Num(_) | Tok::Var(_) | Tok::LParen | Tok::Dur(..)
@@ -437,12 +447,38 @@ impl Parser {
                 }))
             }
             Tok::Kw(Kw::End) => self.end_stmt().map(Stmt::End),
+            Tok::Kw(Kw::Audio | Kw::Images) => self.folder().map(Stmt::Folder),
             Tok::Kw(Kw::State | Kw::Check | Kw::Help | Kw::Quit | Kw::Clear) => {
                 self.query().map(Stmt::Query)
             }
             Tok::Kind(_) | Tok::Name(_) | Tok::Str(_) => self.object().map(Stmt::Object),
             _ => Err(self.unexpected("a statement")),
         }
+    }
+
+    // `audio from "DIR"`, `images [from "DIR"]`
+    fn folder(&mut self) -> PResult<FolderStmt> {
+        let t = self.bump();
+        let audio = t.kind == Tok::Kw(Kw::Audio);
+        if !self.eat(&Tok::Kw(Kw::From)) {
+            if audio {
+                return Err(self.unexpected("'from' and a quoted folder after 'audio'"));
+            }
+            return Ok(FolderStmt {
+                audio,
+                from: None,
+                span: t.span,
+            });
+        }
+        let Tok::Str(dir) = self.peek().clone() else {
+            return Err(self.unexpected("a quoted folder after 'from'"));
+        };
+        let at = self.bump().span;
+        Ok(FolderStmt {
+            audio,
+            from: Some((dir, at)),
+            span: t.span.to(at),
+        })
     }
 
     /// Is the next token the word `to`, with a file name after it on the
@@ -554,7 +590,21 @@ impl Parser {
         let mut targets = Vec::new();
         let mut end = t.span;
         while matches!(self.peek(), Tok::Name(_) | Tok::Str(_)) {
-            let tg = self.target()?;
+            // `remove sky.morph`: a part that has the name of its kind
+            let tg = match (self.peek().clone(), &self.peek_at(2).kind) {
+                (Tok::Name(name), Tok::Kind(Kind::Morph))
+                    if word == ActionWord::Remove && self.peek_at(1).kind == Tok::Dot =>
+                {
+                    let vis = self.bump().span;
+                    self.bump();
+                    let part = Ident {
+                        name: "morph".to_string(),
+                        span: self.bump().span,
+                    };
+                    Target::Path(vec![Ident { name, span: vis }, part])
+                }
+                _ => self.target()?,
+            };
             end = target_span(&tg);
             targets.push(tg);
         }
@@ -574,6 +624,9 @@ impl Parser {
         let eq = self.span();
         if !self.eat(&Tok::Eq) {
             return Err(self.unexpected("'=' after the name"));
+        }
+        if self.random_ahead() {
+            return Err(self.random_refused());
         }
         let value = self.value(eq)?;
         if matches!(value, Value::Word(_) | Value::Words(_) | Value::Str(_)) {
@@ -601,7 +654,16 @@ impl Parser {
         let mut end = target_span(&target);
         let mut items = Vec::new();
         let kind_word = kind.map(|k| k.0);
-        while let Some(item) = self.item(kind_word)? {
+        loop {
+            if kind_word == Some(Kind::Morph) {
+                self.no_morph_word()?;
+            }
+            let Some(item) = self.item(kind_word)? else {
+                break;
+            };
+            if kind_word == Some(Kind::Morph) {
+                self.no_morph_glide(&item)?;
+            }
             end = item_span(&item);
             items.push(item);
         }
@@ -627,6 +689,36 @@ impl Parser {
             pipe,
             span: start.to(end),
         })
+    }
+
+    /// `every 2b` and `over 1b`, as in `(rand(1, 4) every 2b over 1b)`: a morph
+    /// has them as settings.
+    fn no_morph_word(&mut self) -> PResult<()> {
+        let word = match self.peek() {
+            Tok::Name(n) if n == "every" => "every",
+            Tok::Kw(Kw::Over) => "over",
+            _ => return Ok(()),
+        };
+        if self.peek_at(1).kind == Tok::Eq {
+            return Ok(());
+        }
+        let e = LangErr::new(
+            Code::Unexpected,
+            self.span(),
+            format!("'{word}' is a setting of morph: {word}="),
+        )
+        .with_hint("morph sky every=2b over=1b");
+        Err(self.push(e))
+    }
+
+    /// `over 1b` right after a setting, which would be a glide.
+    fn no_morph_glide(&mut self, item: &Item) -> PResult<()> {
+        let Item::Setting(_, _, Some(o)) = item else {
+            return Ok(());
+        };
+        let e = LangErr::new(Code::Unexpected, o.span, "a morph's settings don't glide")
+            .with_hint("how long a change takes is over=1b: morph sky every=2b over=1b");
+        Err(self.push(e))
     }
 
     fn block(&mut self) -> PResult<Block> {
@@ -719,6 +811,12 @@ impl Parser {
                     }
                     items.push(Item::Step(self.step()?));
                 }
+                Tok::Name(_) if self.random_ahead() => return Err(self.random_refused()),
+                // `melo` settings: `order=urn rand=0.2`
+                Tok::Name(_) if *self.peek_at(1).kind_ref() == Tok::Eq => {
+                    let Some(item) = self.item(None)? else { break };
+                    items.push(item);
+                }
                 _ => break,
             }
         }
@@ -747,6 +845,16 @@ impl Parser {
             };
             let eq = self.bump().span;
             let start = self.span();
+            // `pattern=clock`: the one value that is a reserved word
+            if kind == Some(Kind::Morph) && *self.peek() == Tok::Kind(Kind::Clock) {
+                let span = self.bump().span;
+                let name = "clock".to_string();
+                return Ok(Some(Item::Setting(
+                    id,
+                    Value::Word(Ident { name, span }),
+                    None,
+                )));
+            }
             let mut value = self.value(eq)?;
             // `ratio=3/2` is kept as typed (state prints it back)
             if id.name == "ratio"
@@ -761,7 +869,17 @@ impl Parser {
                     value = Value::Typed(n.clone(), text);
                 }
             }
-            let over = self.over()?;
+            // (a morph has a setting called `over`)
+            let next = kind == Some(Kind::Morph) && self.peek_at(1).kind == Tok::Eq;
+            let over = if next { None } else { self.over()? };
+            if let (Value::Random(r), Some(o)) = (&value, &over)
+                && matches!(r.kind, RandomKind::Pick(_))
+            {
+                return Err(self.push(
+                    LangErr::new(Code::WrongType, o.span, "'over' can't follow pick(…)")
+                        .with_hint("only rand ranges glide"),
+                ));
+            }
             return Ok(Some(Item::Setting(id, value, over)));
         }
         match self.peek().clone() {
@@ -796,6 +914,7 @@ impl Parser {
             Tok::LParen if self.paren_unit_ahead() => {
                 Ok(Some(Item::Clock(self.clock_stmt_lit(kind)?)))
             }
+            Tok::Name(_) if self.random_ahead() => Err(self.random_refused()),
             Tok::Num(_) | Tok::Var(_) | Tok::LParen => Ok(Some(Item::Step(self.step()?))),
             Tok::Minus if self.minus_literal() => Ok(Some(Item::Step(self.step()?))),
             _ => Ok(None),
@@ -808,6 +927,9 @@ impl Parser {
             return Ok(None);
         }
         let at = self.bump().span;
+        if self.random_ahead() {
+            return Err(self.random_refused());
+        }
         if !matches!(
             self.peek(),
             Tok::Num(_) | Tok::Var(_) | Tok::LParen | Tok::Dur(..)
@@ -819,10 +941,57 @@ impl Parser {
             Value::Num(n) | Value::Duration(n, _) => n.span(),
             _ => at,
         };
+        let curve = self.curve()?;
         Ok(Some(Over {
             value,
             span: at.to(end),
+            curve,
         }))
+    }
+
+    /// The curve word after an `over` duration (`exp`, `out(2)`), or `lin`
+    /// if there is none. A name that isn't `name=` counts as the word; `in`
+    /// is one unless a number follows it (that is the `in N` item).
+    fn curve(&mut self) -> PResult<Curve> {
+        let word = match self.peek() {
+            Tok::Name(n) if n != "every" && *self.peek_at(1).kind_ref() != Tok::Eq => n.clone(),
+            Tok::Kw(Kw::In) if self.curve_in_ahead() => "in".to_string(),
+            _ => return Ok(Curve::Lin),
+        };
+        let mut span = self.bump().span;
+        let mut strength = None;
+        if *self.peek() == Tok::LParen && self.touching(0) {
+            self.bump();
+            let Tok::Num(k) = self.peek().clone() else {
+                return Err(self.unexpected("a number, as in 'out(2)'"));
+            };
+            self.bump();
+            if *self.peek() != Tok::RParen {
+                return Err(self.unexpected("')' after the curve's strength"));
+            }
+            span = span.to(self.bump().span);
+            strength = Some(k as f32);
+        }
+        Curve::from_word(&word, strength).map_err(|e| {
+            let msg = match e {
+                CurveError::UnknownWord => format!("'{word}' is not a curve"),
+                CurveError::NoStrength => format!("the curve '{word}' takes no strength"),
+                CurveError::OutOfRange { min, max } => {
+                    format!("the strength of '{word}' goes from {min} to {max}")
+                }
+            };
+            self.push(LangErr::new(Code::WrongType, span, msg).with_hint(curve_hint()))
+        })
+    }
+
+    // `in` after an `over` duration is a curve unless a number, a variable
+    // or a spaced paren follows (the `in N` item)
+    fn curve_in_ahead(&self) -> bool {
+        match self.peek_at(1).kind {
+            Tok::Num(_) | Tok::Var(_) | Tok::Minus => false,
+            Tok::LParen => self.touching(1),
+            _ => true,
+        }
     }
 
     /// Is the `-` at the cursor directly in front of a number literal?
@@ -1014,6 +1183,7 @@ impl Parser {
     /// The value after `=`. `eq` is the span of the `=` for E205.
     fn value(&mut self, eq: Span) -> PResult<Value> {
         match self.peek().clone() {
+            Tok::LParen if self.timed_random_ahead() => self.random_timed(),
             Tok::Num(_) | Tok::Var(_) | Tok::LParen => {
                 // Without parentheses a `let` value may be a full expression.
                 let n = self.expr_number()?;
@@ -1060,6 +1230,7 @@ impl Parser {
                 let sp = self.bump().span;
                 Ok(Value::Pitch(Num::Lit(n, sp), unit))
             }
+            Tok::Name(n) if self.random_ahead() => self.random(&n),
             Tok::Name(n) => {
                 let mut span = self.bump().span;
                 let mut name = n;
@@ -1135,6 +1306,154 @@ impl Parser {
                     .with_hint("write a value after the '='"),
             )),
             _ => Err(self.unexpected("a value after '='")),
+        }
+    }
+
+    /// Is `rand(` or `pick(` next (the `(` touching the word)?
+    fn random_ahead(&self) -> bool {
+        matches!(self.peek(), Tok::Name(n) if n == "rand" || n == "pick")
+            && *self.peek_at(1).kind_ref() == Tok::LParen
+            && self.touching(1)
+    }
+
+    /// Is `( rand(` or `( pick(` next: the timed form of RNDc?
+    fn timed_random_ahead(&self) -> bool {
+        *self.peek() == Tok::LParen
+            && matches!(&self.peek_at(1).kind, Tok::Name(n) if n == "rand" || n == "pick")
+            && *self.peek_at(2).kind_ref() == Tok::LParen
+            && self.touching(2)
+    }
+
+    /// `( RANDOM [every DUR [by CLOCK]] [over DUR] )`: the `(` is next.
+    fn random_timed(&mut self) -> PResult<Value> {
+        let open = self.bump().span;
+        let Tok::Name(word) = self.peek().clone() else {
+            return Err(Fail);
+        };
+        let Value::Random(mut r) = self.random(&word)? else {
+            return Err(Fail);
+        };
+        let mut timing = RandomTiming {
+            every: None,
+            by: None,
+            over: None,
+            over_curve: Curve::Lin,
+        };
+        if matches!(self.peek(), Tok::Name(n) if n == "every") {
+            let at = self.bump().span;
+            timing.every = Some(self.timing_duration(at, "every")?);
+            if self.eat(&Tok::Kw(Kw::By)) {
+                timing.by = Some(self.clockref()?);
+            }
+        }
+        if *self.peek() == Tok::Kw(Kw::By) {
+            return Err(self.fail_here(Code::WrongType, "'by' needs 'every' before it".into()));
+        }
+        if *self.peek() == Tok::Kw(Kw::Over) {
+            let at = self.bump().span;
+            timing.over = Some(self.timing_duration(at, "over")?);
+            timing.over_curve = self.curve()?;
+        }
+        if *self.peek() != Tok::RParen {
+            return Err(self.unexpected("'every', 'by', 'over' (in that order) or ')'"));
+        }
+        let close = self.bump().span;
+        r.span = open.to(close);
+        if timing.every.is_some() || timing.over.is_some() {
+            r.timing = Some(timing);
+        }
+        Ok(Value::Random(r))
+    }
+
+    // the duration after `every` or `over` inside a timed random value
+    fn timing_duration(&mut self, at: Span, word: &str) -> PResult<Value> {
+        if !matches!(
+            self.peek(),
+            Tok::Num(_) | Tok::Var(_) | Tok::LParen | Tok::Dur(..)
+        ) {
+            return Err(self.unexpected(&format!("a duration after '{word}' (4, 2b, 250ms)")));
+        }
+        self.value(at)
+    }
+
+    /// E208 at the random form ahead, which this place doesn't take, after
+    /// parsing it (so that the error spans all of it).
+    fn random_refused(&mut self) -> Fail {
+        let at = self.span();
+        let n = match self.peek().clone() {
+            Tok::Name(n) => n,
+            _ => String::new(),
+        };
+        match self.random(&n) {
+            Ok(Value::Random(r)) => self.push(not_here(r.span)),
+            Ok(_) => self.push(not_here(at)),
+            Err(f) => f,
+        }
+    }
+
+    /// `rand(lo, hi[, step])` or `pick(a, b, …)`: the word is next. Each
+    /// argument is a value. How many there are is checked in lowering.
+    fn random(&mut self, word: &str) -> PResult<Value> {
+        let start = self.bump().span;
+        self.bump();
+        if self.depth >= MAX_DEPTH {
+            return Err(self.fail_here(Code::Unexpected, "expression nested too deeply".into()));
+        }
+        self.depth += 1;
+        let args = self.random_args(start);
+        self.depth -= 1;
+        let (args, close) = args?;
+        let span = start.to(close);
+        let kind = if word == "pick" {
+            if !(2..=16).contains(&args.len()) {
+                return Err(self.push(wrong_count(span, "pick takes 2 to 16 values")));
+            }
+            RandomKind::Pick(args)
+        } else {
+            if !(2..=3).contains(&args.len()) {
+                return Err(self.push(wrong_count(
+                    span,
+                    "rand takes 2 or 3 values: lo, hi[, step]",
+                )));
+            }
+            let mut it = args.into_iter();
+            let (Some(lo), Some(hi)) = (it.next(), it.next()) else {
+                return Err(Fail);
+            };
+            RandomKind::Rand {
+                lo,
+                hi,
+                step: it.next(),
+            }
+        };
+        Ok(Value::Random(Box::new(RandomValue {
+            kind,
+            span,
+            timing: None,
+        })))
+    }
+
+    // the values up to the `)`, and its span
+    fn random_args(&mut self, start: Span) -> PResult<(Vec<Value>, Span)> {
+        let mut args = Vec::new();
+        loop {
+            if matches!(
+                self.peek(),
+                Tok::RParen | Tok::Comma | Tok::Newline | Tok::Semi | Tok::Eof
+            ) {
+                return Err(self.unexpected("a value in rand(…) or pick(…)"));
+            }
+            args.push(self.value(start)?);
+            match self.peek() {
+                Tok::Comma => {
+                    self.bump();
+                }
+                Tok::RParen => {
+                    let close = self.bump().span;
+                    return Ok((args, close));
+                }
+                _ => return Err(self.unexpected("',' or ')'")),
+            }
         }
     }
 
@@ -1336,6 +1655,10 @@ impl KindRef for Token {
 }
 
 /// A lone literal or variable stays simple; anything else is an `Expr`.
+fn wrong_count(span: Span, msg: &str) -> LangErr {
+    LangErr::new(Code::WrongType, span, msg)
+}
+
 fn fold(e: Expr, span: Span) -> Num {
     match e {
         Expr::Num(n) => Num::Lit(n, span),
@@ -1392,6 +1715,7 @@ fn value_span(v: &Value) -> Option<Span> {
         | Value::Pitch(n, _) => Some(n.span()),
         Value::Word(i) => Some(i.span),
         Value::Words(w) => w.first().map(|f| f.span.to(w[w.len() - 1].span)),
+        Value::Random(r) => Some(r.span),
         Value::Str(_) => None,
     }
 }
@@ -1420,6 +1744,7 @@ fn stmt_span(s: &Stmt) -> Span {
         Stmt::Action(a) => a.span,
         Stmt::Let(l) => l.span,
         Stmt::Source(s) => s.span,
+        Stmt::Folder(f) => f.span,
         Stmt::Query(_) => Span::default(),
         Stmt::End(e) => e.span,
     }
@@ -1535,6 +1860,35 @@ kick { seq beat 1 2 3 4 in 4 | trig, melo bass 36 36 43 41 }
 hat { seq off 1.5 2.5 3.5 4.5%40 in 4 | trig }
 # playing: drums bass
 "#;
+
+    #[test]
+    fn random_values_parse() {
+        let o = object("lead.amp hold=rand(0.25b, 2b, 0.25b) decay=pick(50ms, $x, (1 + 2))");
+        let [
+            Item::Setting(_, Value::Random(r), _),
+            Item::Setting(_, Value::Random(p), _),
+        ] = &o.items[..]
+        else {
+            panic!("{:?}", o.items);
+        };
+        assert!(matches!(&r.kind, RandomKind::Rand { step: Some(_), .. }));
+        assert!(matches!(&p.kind, RandomKind::Pick(v) if v.len() == 3));
+        assert!(r.timing.is_none());
+        // `rand` as a plain word (a melo setting's name, a value) is unchanged
+        let o = object("lead.amp order=rand");
+        assert!(matches!(&o.items[0], Item::Setting(_, Value::Word(_), _)));
+        // too few or too many values, a missing value, an unclosed paren
+        assert_eq!(errs("lead.amp hold=rand(1)")[0].0, Code::WrongType);
+        assert_eq!(errs("lead.amp hold=pick(1, )")[0].0, Code::Unexpected);
+        assert_eq!(errs("lead.amp hold=rand(1, 2")[0].0, Code::Unexpected);
+        // hostile nesting is refused, not recursed into
+        let deep = format!(
+            "lead.amp hold={}1{}",
+            "rand(1, ".repeat(200),
+            ")".repeat(200)
+        );
+        assert!(!errs(&deep).is_empty());
+    }
 
     #[test]
     fn parses_the_ten_pieces() {

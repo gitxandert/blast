@@ -6,8 +6,10 @@ use super::reprs::Target;
 use super::reprs::{
     EngineState, GroupId, ProcId, ProcOwner, TempoId, TempoLink, TempoOwner, VoiceId, alloc,
 };
-use super::{BatchArgs, CmdProcessor, Command};
+use super::{BatchArgs, CmdProcessor, Command, VisId};
 use crate::audio_processing::blast_time::blast_time::TempoUnit;
+use crate::audio_processing::commands::AnyId;
+use crate::audio_processing::engine::glide::Curve;
 
 /// Whether a clock runs, as the engine's `TempoState.active` and the
 /// start/stop history say (CLKG). `Running` is exactly `active`; `Paused`
@@ -73,10 +75,15 @@ pub struct TempoSetArgs {
     /// 0: at once. Otherwise the rate glides to the new one over this many
     /// frames of the clock running (REQ-074).
     pub frames: u32,
+    /// The shape of the glide.
+    pub curve: Curve,
 }
 
 /// Arguments for `Command::TempoFree`: a tempo nothing uses is dropped.
 pub struct TempoFreeArgs {
+    /// The clock of its own that something leaves in a line that waited: it
+    /// goes only if it is still there and nothing reads it by then.
+    pub waits: bool,
     pub id: TempoId,
 }
 
@@ -166,6 +173,7 @@ pub(crate) enum TempoUser {
     Voice(VoiceId),
     Group(GroupId),
     Proc(ProcId),
+    Vis(VisId),
 }
 
 impl From<TempoTarget> for TempoUser {
@@ -180,7 +188,16 @@ impl From<TempoTarget> for TempoUser {
 
 /// The name a user is listed by: `kick`, `drums.hat`, `kick.hats`.
 fn user_name(state: &EngineState, user: TempoUser) -> String {
+    if let TempoUser::Proc(p) = user
+        && let Some(r) = state.rnds.get(&p)
+    {
+        return state.owner_path(r.owner, &r.param);
+    }
     match user {
+        TempoUser::Vis(v) => state
+            .vis_by_id(v)
+            .map(|r| r.name.clone())
+            .unwrap_or_default(),
         TempoUser::Voice(v) => state.display_name(v).unwrap_or_default(),
         TempoUser::Group(g) => state
             .groups
@@ -212,30 +229,89 @@ fn user_name(state: &EngineState, user: TempoUser) -> String {
 /// Everything in the mirror that reads tempo `id`, voices first, then seqs,
 /// then groups, each by name.
 pub(crate) fn tempo_users(state: &EngineState, id: TempoId) -> Vec<TempoUser> {
+    // a user an earlier waiting line of the same script removes is gone by
+    // the time a waiting line runs (REQ-152); a line typed now sees them all
+    let proc_gone = |p: ProcId, owner: ProcOwner| {
+        state.marked_here(AnyId::Proc(p)) || state.owner_gone_here(owner)
+    };
     let mut users: Vec<TempoUser> = Vec::new();
     users.extend(
         state
             .voices
             .values()
-            .filter(|v| v.tempo == id)
+            .filter(|v| v.tempo == id && !state.gone_here(v))
             .map(|v| TempoUser::Voice(v.id)),
     );
     users.extend(
         state
             .procs
             .values()
-            .filter(|p| p.tempo == id)
+            .filter(|p| p.tempo == id && !proc_gone(p.id, p.owner))
             .map(|p| TempoUser::Proc(p.id)),
     );
     users.extend(
         state
             .groups
             .values()
-            .filter(|g| g.tempo == id)
+            .filter(|g| {
+                g.tempo == id && !(state.marked_here(AnyId::Group(g.id)) && state.hides_group(g.id))
+            })
             .map(|g| TempoUser::Group(g.id)),
     );
+    // a random parameter value counts on a clock too (RNDc)
+    users.extend(
+        state
+            .rnds
+            .values()
+            .filter(|r| r.tempo == id && !proc_gone(r.id, r.owner))
+            .map(|r| TempoUser::Proc(r.id)),
+    );
+    users.extend(state.vis_on(id).map(|r| TempoUser::Vis(r.id)));
     sort_users(state, &mut users);
     users
+}
+
+/// The voices and groups to remove first, by name, if the removal of
+/// everything in `users` waits (REQ-158); none if anything else is there.
+pub(crate) fn leaving_users(state: &EngineState, users: &[TempoUser]) -> Vec<String> {
+    let voice = |v: VoiceId| {
+        let group = state.voices.get(&v).and_then(|r| r.group);
+        match group {
+            _ if state.in_limbo(AnyId::Voice(v)) => Some(TempoUser::Voice(v)),
+            Some(g) if state.in_limbo(AnyId::Group(g)) => Some(TempoUser::Group(g)),
+            _ => None,
+        }
+    };
+    let group = |g: GroupId| {
+        state
+            .in_limbo(AnyId::Group(g))
+            .then_some(TempoUser::Group(g))
+    };
+    let mut names: Vec<String> = Vec::new();
+    for &u in users {
+        let leaving = match u {
+            TempoUser::Voice(v) => voice(v),
+            TempoUser::Group(g) => group(g),
+            TempoUser::Vis(_) => None,
+            TempoUser::Proc(p) if state.in_limbo(AnyId::Proc(p)) => Some(u),
+            TempoUser::Proc(p) => {
+                let owner = state.procs.get(&p).map(|r| r.owner);
+                match owner.or_else(|| state.rnds.get(&p).map(|r| r.owner)) {
+                    Some(ProcOwner::Voice(v)) => voice(v),
+                    Some(ProcOwner::Group(g)) => group(g),
+                    _ => None,
+                }
+            }
+        };
+        let Some(leaving) = leaving else {
+            return Vec::new();
+        };
+        let name = user_name(state, leaving);
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 fn sort_users(state: &EngineState, users: &mut [TempoUser]) {
@@ -243,6 +319,7 @@ fn sort_users(state: &EngineState, users: &mut [TempoUser]) {
         TempoUser::Voice(_) => 0,
         TempoUser::Proc(_) => 1,
         TempoUser::Group(_) => 2,
+        TempoUser::Vis(_) => 3,
     };
     users.sort_by_cached_key(|u| (rank(u), user_name(state, *u)));
 }
@@ -254,10 +331,12 @@ pub(crate) fn describe_users(state: &EngineState, users: &[TempoUser]) -> String
         .map(|&u| {
             let kind = match u {
                 TempoUser::Voice(_) => "voice",
+                TempoUser::Proc(p) if state.rnds.contains_key(&p) => "random value",
                 TempoUser::Proc(p) if state.procs.get(&p).is_some_and(|r| r.lfo.is_some()) => "lfo",
                 TempoUser::Proc(p) if state.procs.get(&p).is_some_and(|r| r.env.is_some()) => "env",
                 TempoUser::Proc(_) => "seq",
                 TempoUser::Group(_) => "group",
+                TempoUser::Vis(_) => "vis",
             };
             format!("{kind} {}", user_name(state, u))
         })
@@ -428,6 +507,104 @@ pub(crate) fn clock_of(
 }
 
 impl EngineState {
+    // the clock of what `t` follows, if it follows something
+    fn leader_clock(&self, t: TempoTarget) -> Option<TempoId> {
+        let owner = match t {
+            TempoTarget::Proc(p) => match self.rnds.get(&p) {
+                Some(r) if r.by => return None,
+                Some(r) => return self.owner_tempo(r.owner),
+                None => self.procs.get(&p).map(|r| r.owner),
+            },
+            _ => None,
+        };
+        match link_of(self, t)? {
+            TempoLink::Voice => self.owner_tempo(owner?),
+            TempoLink::Follow(v) => tempo_of(self, TempoTarget::Voice(v)),
+            TempoLink::Group(g) => tempo_of(self, TempoTarget::Group(g)),
+            TempoLink::Own | TempoLink::Parent | TempoLink::Context => None,
+        }
+    }
+
+    /// After a line that waited has run: puts everything that follows
+    /// something back on its clock. A clock move that waits takes along what
+    /// followed when it was typed; what came since stayed behind, and what has
+    /// left went with it. Clocks of their own that nothing reads then go.
+    pub(crate) fn settle_clocks(&mut self) -> Vec<Command> {
+        let mut moves: Vec<(TempoTarget, TempoId)> = Vec::new();
+        let mut olds: Vec<TempoId> = Vec::new();
+        let set = |es: &mut Self, t: TempoTarget, to: TempoId, olds: &mut Vec<TempoId>| {
+            let rnd = match t {
+                TempoTarget::Proc(p) => es.rnds.get_mut(&p),
+                _ => None,
+            };
+            match rnd {
+                Some(r) => olds.push(std::mem::replace(&mut r.tempo, to)),
+                None => {
+                    olds.extend(tempo_of(es, t));
+                    set_tempo_link(es, t, Some(to), None);
+                }
+            }
+        };
+        for (t, from, to) in std::mem::take(&mut self.dragged) {
+            let now = match t {
+                TempoTarget::Proc(p) => (self.rnds.get(&p).map(|r| r.tempo)).or(tempo_of(self, t)),
+                _ => tempo_of(self, t),
+            };
+            if now == Some(to) && self.tempos.contains_key(&from) {
+                set(self, t, from, &mut olds);
+                moves.push((t, from));
+            }
+        }
+        let all: Vec<(TempoTarget, AnyId)> = (self.voices.keys())
+            .map(|&v| (TempoTarget::Voice(v), AnyId::Voice(v)))
+            .chain((self.groups.keys()).map(|&g| (TempoTarget::Group(g), AnyId::Group(g))))
+            .chain(
+                (self.procs.keys().chain(self.rnds.keys()))
+                    .map(|&p| (TempoTarget::Proc(p), AnyId::Proc(p))),
+            )
+            .filter(|(_, id)| !self.is_pending(*id))
+            .collect();
+        // a follower may itself be followed: as many rounds as the longest chain
+        for _ in 0..all.len() {
+            let mut moved = false;
+            for (t, _) in &all {
+                let now = match *t {
+                    TempoTarget::Proc(p) => self.rnds.get(&p).map(|r| r.tempo),
+                    _ => None,
+                };
+                if let Some(to) = self.leader_clock(*t)
+                    && now.or(tempo_of(self, *t)) != Some(to)
+                    && self.tempos.contains_key(&to)
+                {
+                    set(self, *t, to, &mut olds);
+                    moves.retain(|m| m.0 != *t);
+                    moves.push((*t, to));
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        let mut cmds: Vec<Command> = (moves.into_iter())
+            .map(|(target, to)| {
+                Command::TempoAssign(TempoAssignArgs {
+                    target,
+                    tempo: TempoUse::Shared(to),
+                })
+            })
+            .collect();
+        for id in olds {
+            let own = (self.tempos.get(&id)).is_some_and(|t| t.owner != TempoOwner::Context);
+            if own && tempo_users(self, id).is_empty() {
+                self.tempos.remove(&id);
+                self.ids.tempos.free(id);
+                cmds.push(Command::TempoFree(TempoFreeArgs { id, waits: false }));
+            }
+        }
+        cmds
+    }
+
     fn set_owned_run(&mut self, owner: TempoOwner, run: ClockRun) {
         for t in self.tempos.values_mut().filter(|t| t.owner == owner) {
             t.run = run;
@@ -569,11 +746,35 @@ fn empty_batch() -> Command {
 }
 
 impl CmdProcessor {
+    /// Fails if a line typed now would move something a waiting line hasn't
+    /// made yet: the engine doesn't have it, and the waiting line would make
+    /// it on the clock its owner left (REQ-157).
+    pub(super) fn movers_exist(&self, movers: &[TempoTarget]) -> CmdResult<()> {
+        let es = &self.engine_state;
+        if es.staging {
+            return Ok(());
+        }
+        let pending = movers.iter().find(|m| {
+            es.is_pending(match **m {
+                TempoTarget::Voice(v) => AnyId::Voice(v),
+                TempoTarget::Group(g) => AnyId::Group(g),
+                TempoTarget::Proc(p) => AnyId::Proc(p),
+            })
+        });
+        match pending {
+            Some(&m) => Err(super::errors::CmdErr::NotCreatedYet {
+                name: user_name(es, m.into()),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Puts `target` on the clock `choice` names, with `link`, and whatever
     /// moves with it (`movers`). An own clock for a target that already owns
     /// its clock retimes that one instead. An old own clock nobody uses any
-    /// more is freed. The only failure is a full tempo pool, which changes
-    /// nothing. Returns one command (a Batch for several).
+    /// more is freed. Fails, changing nothing, if a waiting line still has to
+    /// make one of the movers or the tempo pool is full. Returns one command
+    /// (a Batch for several).
     pub(crate) fn move_to_clock(
         &mut self,
         target: TempoTarget,
@@ -604,6 +805,7 @@ impl CmdProcessor {
                 unit: n.unit,
                 interval: n.interval,
                 frames: 0,
+                curve: Curve::Lin,
             }));
         }
 
@@ -614,7 +816,8 @@ impl CmdProcessor {
         }
 
         let movers = movers(es, target);
-        // the only step that can fail; nothing has changed yet
+        self.movers_exist(&movers)?;
+        // the last step that can fail; nothing has changed yet
         let tempo = self.alloc_tempo(choice)?;
         // the engine starts an own clock at once if its target is playing
         let run = match self.engine_state.assign_starts(target) {
@@ -640,6 +843,36 @@ impl CmdProcessor {
             }));
         }
 
+        // the random values on the clock of what moved go with it (the ones
+        // a waiting line hasn't made yet stay, and keep the old clock in use)
+        let moved_owners: Vec<ProcOwner> = movers
+            .iter()
+            .filter_map(|m| match *m {
+                TempoTarget::Voice(v) => Some(ProcOwner::Voice(v)),
+                TempoTarget::Group(g) => Some(ProcOwner::Group(g)),
+                TempoTarget::Proc(_) => None,
+            })
+            .collect();
+        let follow: Vec<ProcId> = es
+            .rnds
+            .values()
+            .filter(|r| !r.by && r.tempo != id && moved_owners.contains(&r.owner))
+            .filter(|r| es.staging || !es.is_pending(super::AnyId::Proc(r.id)))
+            .map(|r| r.id)
+            .collect();
+        for rid in follow {
+            if let Some(r) = es.rnds.get_mut(&rid) {
+                if !olds.contains(&r.tempo) {
+                    olds.push(r.tempo);
+                }
+                r.tempo = id;
+            }
+            cmds.push(Command::TempoAssign(TempoAssignArgs {
+                target: TempoTarget::Proc(rid),
+                tempo: TempoUse::Shared(id),
+            }));
+        }
+
         // a clock of its own that nobody reads now is let go; a named
         // clock never is
         for old in olds {
@@ -648,9 +881,15 @@ impl CmdProcessor {
                 .get(&old)
                 .is_some_and(|t| t.owner != TempoOwner::Context);
             if ownable && tempo_users(es, old).is_empty() {
-                es.tempos.remove(&old);
-                es.ids.tempos.free(old);
-                cmds.push(Command::TempoFree(TempoFreeArgs { id: old }));
+                // (it is there until the line runs: `PlaceOp::Free`)
+                if !es.staging {
+                    es.tempos.remove(&old);
+                    es.ids.tempos.free(old);
+                }
+                cmds.push(Command::TempoFree(TempoFreeArgs {
+                    id: old,
+                    waits: es.staging,
+                }));
             }
         }
         Ok(Command::Batch(BatchArgs { cmds }))
@@ -668,7 +907,7 @@ impl CmdProcessor {
             es.tempos.remove(&id);
             es.context_names.retain(|_, t| *t != id);
             es.ids.tempos.free(id);
-            Ok(Command::TempoFree(TempoFreeArgs { id }))
+            Ok(Command::TempoFree(TempoFreeArgs { id, waits: false }))
         };
         // a line that waits only marks the clock (PKb3)
         if es.staging {
@@ -691,6 +930,7 @@ impl CmdProcessor {
         unit: TempoUnit,
         interval: f32,
         frames: u32,
+        curve: Curve,
     ) -> Command {
         if let Some(repr) = self.engine_state.tempos.get_mut(&id) {
             repr.unit = unit;
@@ -701,6 +941,7 @@ impl CmdProcessor {
             unit,
             interval,
             frames,
+            curve,
         })
     }
 }

@@ -39,6 +39,11 @@ pub enum CmdErr {
         kind: &'static str,
         limit: u32,
     },
+    /// `name` would move with the line's target, but a waiting line hasn't
+    /// made it yet (REQ-157); nothing was changed.
+    NotCreatedYet {
+        name: String,
+    },
     /// A name the command layer keeps for itself (`all`, REQ-006).
     Reserved {
         name: String,
@@ -81,6 +86,9 @@ impl fmt::Display for CmdErr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CmdErr::Formatting { err } => write!(f, "{err}"),
+            CmdErr::NotCreatedYet { name } => {
+                write!(f, "'{name}' doesn't exist yet (a waiting line creates it)")
+            }
             CmdErr::MissingArg { arg, cmd } => write!(f, "Missing {arg} for '{cmd}'"),
             CmdErr::InvalidArg { arg, cmd } => write!(f, "Invalid argument '{arg}' for '{cmd}'"),
             CmdErr::AlreadyIs { ty, name } => write!(f, "Already a {ty} called '{name}'"),

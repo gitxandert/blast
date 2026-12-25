@@ -26,10 +26,11 @@ impl Conductor {
                 param,
                 value,
                 frames,
+                curve,
             } => {
                 // a voice that isn't running can't glide (nothing advances it)
                 let frames = if active { frames } else { 0 };
-                let used = waves.set(id, param, value, frames);
+                let used = waves.set(id, param, value, frames, curve);
                 self.note_glide(used);
             }
             WaveOp::Shape(shape) => waves.set_shape(id, shape),

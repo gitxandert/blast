@@ -26,8 +26,10 @@ pub enum Event {
         applied: bool,
     },
     /// A `thenif` entry was dropped: a glide it watched was cut short (the
-    /// index into its watch list), or an object it names is gone
-    /// (`u16::MAX`). `seq_no` is the entry's number; the REPL says why.
+    /// index into its watch list), something it watches is gone (the index
+    /// with `WATCH_GONE`), or something it names but doesn't watch is
+    /// (`u16::MAX`). A removal that was typed sends none: the mirror words
+    /// it. `seq_no` is the entry's number; the REPL says why.
     ChainDropped { seq_no: u64, watch: u16 },
     /// The garbage queue and the park were both full, so objects were leaked
     /// instead of freed on the audio thread.
@@ -81,6 +83,8 @@ pub enum Garbage {
     WaveTable(std::sync::Arc<crate::audio_processing::engine::WaveTable>),
     /// The glides a `thenif` entry watched (its list of `GlideWatch`).
     Watch(Box<[crate::audio_processing::commands::GlideWatch]>),
+    /// A tuning's table, replaced or removed with its tuning (TUNa).
+    Tuning(Box<crate::audio_processing::engine::Table>),
 }
 
 /// The REPL-side ends of the engine's queues.
@@ -125,6 +129,8 @@ impl EngineRx {
 }
 
 /// One line for the terminal, with names from the mirror when the object still exists.
+/// Empty for an event there is nothing to say about, which callers skip: the
+/// mirror's own, and a `ChainDropped` for an entry it has no record of.
 pub fn describe(event: &Event, names: &EngineState) -> String {
     match *event {
         Event::TempoInactive { owner } => {

@@ -9,15 +9,81 @@
 
 pub mod kinds;
 
-pub use kinds::{FxMem, FxType, defaults, from_word, own_settings, param_of, spec};
+pub use kinds::{FxMem, FxType, defaults, from_word, own_settings, param_of, ref_settings, spec};
 
 use crate::audio_processing::blast_time::sample_rate;
+use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::param::Param;
 use crate::audio_processing::engine::voice::{MAX_VOICE_CHANNELS, ModOp, ModSlot};
 
 /// Parameters per effect: the most settings an effect has besides `type`
 /// (its own, then mix and gain).
 pub const FX_PARAMS: usize = 8;
+
+/// An object an effect listens to (`comp`'s `sidechain=`), by arena index.
+/// Whether its pre key is read is the slot's `tap`, kept apart from this.
+/// (a group).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRef {
+    None,
+    Voice { index: u32 },
+    Group { index: u32 },
+}
+
+/// Where the key of `r` is in a keys table of `total` entries for `voices`
+/// voice slots: the post keys (voices, then groups), then the same again
+/// for the pre keys. `None` for no reference, or an index outside the table.
+pub fn key_index(r: KeyRef, pre: bool, voices: usize, total: usize) -> Option<usize> {
+    let index = match r {
+        KeyRef::None => return None,
+        KeyRef::Voice { index } => index as usize,
+        KeyRef::Group { index } => voices + index as usize,
+    };
+    let half = total / 2;
+    (index < half).then(|| index + if pre { half } else { 0 })
+}
+
+/// What an effect may read besides its own frame: the sample rate, and the
+/// previous frame's mono key of every voice and group (the conductor's
+/// `keys`). `FxSlot` narrows `key` to the slot's own `sidechain`.
+#[derive(Clone, Copy, Debug)]
+pub struct FxCtx<'a> {
+    pub sr: f32,
+    keys: &'a [f32],
+    voices: usize,
+    key: Option<usize>,
+}
+
+impl<'a> FxCtx<'a> {
+    /// A context over `keys` (see `key_index` for the layout), for `voices`
+    /// voice slots.
+    pub fn new(sr: f32, keys: &'a [f32], voices: usize) -> Self {
+        Self {
+            sr,
+            keys,
+            voices,
+            key: None,
+        }
+    }
+
+    /// A context with no keys, at the session's sample rate (tests, and
+    /// anything that runs a chain on its own).
+    pub fn alone() -> FxCtx<'static> {
+        let sr = match sample_rate::get() {
+            0 => 48_000.0,
+            n => n as f32,
+        };
+        FxCtx::new(sr, &[], 0)
+    }
+
+    /// The key this effect's `sidechain` names: `None` if it names nothing
+    /// (the effect listens to its own input), silence if the key is out of
+    /// the table.
+    #[inline]
+    pub fn key(&self) -> Option<f32> {
+        self.key.map(|i| self.keys.get(i).copied().unwrap_or(0.0))
+    }
+}
 
 /// What an effect is: its registry entry, and the `type=` word it runs as
 /// (an index into `spec(ty).types`; 0 when the effect has none).
@@ -44,6 +110,11 @@ pub struct FxSlot {
     mem: FxMem,
     mods: [ModSlot; FX_PARAMS],
     bypass: bool,
+    // its references (`sidechain=`; the second is spare, for an effect with
+    // two objects to name), and `tap=pre`, kept apart so that it can be set
+    // before or without a sidechain
+    refs: [KeyRef; 2],
+    pre: bool,
     // the effect's own settings (the first `n` parameters), then mix and gain
     n: u8,
     mix: u8,
@@ -72,6 +143,8 @@ impl FxSlot {
             mem: FxMem::new(kind.ty),
             mods: [ModSlot::IDENTITY; FX_PARAMS],
             bypass: false,
+            refs: [KeyRef::None; 2],
+            pre: false,
             n: n as u8,
             mix: n as u8,
             gain: n as u8 + 1,
@@ -110,7 +183,7 @@ impl FxSlot {
 
     /// Runs the effect over one frame in place: the effect makes the wet
     /// frame, the chain blends it with the dry one and applies the gain.
-    fn run(&mut self, frame: &mut [f32], sr: f32) {
+    fn run(&mut self, frame: &mut [f32], ctx: &FxCtx) {
         let mix = self.effective(usize::from(self.mix));
         let gain = self.effective(usize::from(self.gain));
         let mut dry = [0.0; MAX_VOICE_CHANNELS];
@@ -121,7 +194,13 @@ impl FxSlot {
         for (i, v) in p[..n].iter_mut().enumerate() {
             *v = self.effective(i);
         }
-        self.mem.run(self.kind.variant, &p[..n], frame, sr);
+        // the key this slot names; a reference outside the table is silence
+        let key = match self.refs[0] {
+            KeyRef::None => None,
+            r => Some(key_index(r, self.pre, ctx.voices, ctx.keys.len()).unwrap_or(usize::MAX)),
+        };
+        let ctx = FxCtx { key, ..*ctx };
+        self.mem.run(self.kind.variant, &p[..n], frame, &ctx);
         for (s, d) in frame.iter_mut().zip(dry) {
             *s = gain * ((1.0 - mix) * d + mix * *s);
         }
@@ -168,11 +247,13 @@ impl FxChain {
         self.fx.iter_mut().find(|s| s.id == id)
     }
 
-    /// Appends an effect. With `room`, the chain first moves into it (it must
-    /// hold one more than the chain does) and the old `Vec` comes back, to
-    /// leave as garbage. A chain that is full without a `room`, or an `id`
-    /// already there, is a mirror bug: the effect is dropped, since pushing
-    /// would allocate.
+    /// Appends an effect. With a `room` bigger than its own `Vec`, the chain
+    /// first moves into it; the one it doesn't use comes back, to leave as
+    /// garbage. A smaller one is no mirror bug: an effect that waited brings
+    /// the room counted when its line was typed, and the chain may have grown
+    /// since (it never shrinks, the mirror counts on that). A chain that is
+    /// full even so, or an `id` already there, is a mirror bug: the effect is
+    /// dropped, since pushing would allocate.
     pub fn insert(
         &mut self,
         id: u16,
@@ -182,12 +263,11 @@ impl FxChain {
     ) -> Option<Vec<FxSlot>> {
         let mut old = None;
         if let Some(mut room) = room {
-            if room.capacity() > self.fx.len() {
+            if room.capacity() > self.fx.capacity() {
                 // it fits, so this moves the slots without allocating
                 room.append(&mut self.fx);
                 old = Some(std::mem::replace(&mut self.fx, room));
             } else {
-                debug_assert!(false, "room for {} holds no more", self.fx.len());
                 old = Some(room);
             }
         }
@@ -203,10 +283,10 @@ impl FxChain {
     }
 
     /// Sets a parameter (clamped); non-finite values are ignored. With
-    /// `frames > 0` it glides there in a straight line from where it is,
+    /// `frames > 0` it glides there along `curve` from where it is,
     /// replacing any glide in progress. Returns the frames the glide takes
     /// (0 if it jumped).
-    pub fn set(&mut self, id: u16, param: u8, value: f32, frames: u32) -> u32 {
+    pub fn set(&mut self, id: u16, param: u8, value: f32, frames: u32, curve: Curve) -> u32 {
         let i = usize::from(param);
         if i >= FX_PARAMS || !value.is_finite() {
             return 0;
@@ -219,9 +299,21 @@ impl FxChain {
         }
         let (lo, hi) = slot.ranges[i];
         let v = value.clamp(lo, hi);
-        let frames = slot.params[i].set(v, frames);
+        let frames = slot.params[i].set(v, frames, curve);
         self.ramping |= frames > 0;
         frames
+    }
+
+    /// The effects' ids, in the order they run.
+    #[cfg(test)]
+    pub(crate) fn ids(&self) -> Vec<u16> {
+        self.fx.iter().map(|s| s.id).collect()
+    }
+
+    /// The base value of one parameter of effect `id`, without modulation.
+    pub fn base(&self, id: u16, param: u8) -> Option<f32> {
+        let slot = self.fx.iter().find(|s| s.id == id)?;
+        slot.params.get(usize::from(param)).map(|p| p.base)
     }
 
     /// The generation of one parameter of effect `id`: it changes whenever
@@ -242,6 +334,45 @@ impl FxChain {
         slot.kind.variant = kind.variant;
         slot.load(params);
         slot.clear_state();
+    }
+
+    /// Points reference `which` of effect `id` at `target`. An unknown
+    /// effect or reference is ignored.
+    pub fn set_ref(&mut self, id: u16, which: u8, target: KeyRef) {
+        if let Some(slot) = self.slot(id)
+            && let Some(r) = slot.refs.get_mut(usize::from(which))
+        {
+            *r = target;
+        }
+    }
+
+    /// Whether effect `id` reads its sidechain's pre key (`tap=pre`). An
+    /// unknown effect is ignored.
+    pub fn set_tap(&mut self, id: u16, pre: bool) {
+        if let Some(slot) = self.slot(id) {
+            slot.pre = pre;
+        }
+    }
+
+    /// Every reference the chain holds that names something, with whether
+    /// it reads the pre key.
+    pub fn refs(&self) -> impl Iterator<Item = (KeyRef, bool)> + '_ {
+        self.fx
+            .iter()
+            .flat_map(|s| s.refs.into_iter().map(|r| (r, s.pre)))
+            .filter(|(r, _)| *r != KeyRef::None)
+    }
+
+    /// Clears every reference for which `gone` is true (what it named was
+    /// removed). Never allocates.
+    pub fn clear_refs(&mut self, gone: impl Fn(KeyRef) -> bool) {
+        for slot in &mut self.fx {
+            for r in &mut slot.refs {
+                if gone(*r) {
+                    *r = KeyRef::None;
+                }
+            }
+        }
     }
 
     /// Whether the chain holds effect `id`.
@@ -313,15 +444,11 @@ impl FxChain {
     /// Runs the chain over one interleaved frame in place, then clears the
     /// modulation. A bypassed effect is skipped. Channels past
     /// `MAX_VOICE_CHANNELS` pass through unprocessed.
-    pub fn process(&mut self, frame: &mut [f32]) {
-        let sr = match sample_rate::get() {
-            0 => 48_000.0,
-            n => n as f32,
-        };
+    pub fn process(&mut self, frame: &mut [f32], ctx: &FxCtx) {
         let n = frame.len().min(MAX_VOICE_CHANNELS);
         for slot in &mut self.fx {
             if !slot.bypass {
-                slot.run(&mut frame[..n], sr);
+                slot.run(&mut frame[..n], ctx);
             }
         }
         if self.mods_dirty {
@@ -339,5 +466,7 @@ impl Default for FxChain {
     }
 }
 
+#[cfg(test)]
+mod comp_tests;
 #[cfg(test)]
 mod tests;

@@ -3,6 +3,7 @@ name = "blast_server"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "blast server: the BLAST REPL in a browser, hosting a BLAST engine and streaming its output"
 
 # `blast server ARGS` execs this binary (it sits next to `blast`), so blast's

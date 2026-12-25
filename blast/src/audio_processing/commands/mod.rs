@@ -3,18 +3,22 @@
 //! it calls to build a `Command` for the engine.
 
 pub mod buffer;
+mod edits;
 mod errors;
 pub mod fx;
 pub mod group;
 pub mod inspect;
 pub mod lang;
 mod named_ids;
+mod places;
 pub mod process;
 pub mod procs;
 pub mod queue;
 pub mod reprs;
 pub mod tempo;
 pub mod track;
+pub mod tuning;
+pub mod vis;
 pub mod voice;
 pub mod wave;
 
@@ -26,16 +30,17 @@ pub use buffer::{
     SetTapsArgs, Take, TapOwner, ToDest,
 };
 pub use errors::{CmdErr, CmdResult, RESERVED_ALL};
-pub use fx::{Bypass, FxArgs, FxOp, FxOwner, FxRepr};
+pub use fx::{Bypass, FxArgs, FxOp, FxOwner, FxRepr, KeyTarget};
 pub use group::{GroupArgs, GroupEditArgs, GroupGainArgs, GroupOp, GroupRepr};
 pub use named_ids::{
-    AnyId, cannot_stage, created_ids, creates_id, creates_or_removes, effect_ids, fm_modulator_ids,
+    AnyId, cannot_stage, created_ids, creates_id, creates_or_removes, fm_modulator_ids, glide_ids,
     glide_refs, holds_no_statement, names_id, visit_ids,
 };
 pub use process::{ProcEditArgs, ProcOp, ProcRepr, SeqRepr};
 pub use procs::env::{EnvArgs, EnvEditArgs, EnvRepr};
 pub use procs::lfo::{LfoArgs, LfoEditArgs, LfoRepr};
 pub use procs::packet::PacketRepr;
+pub use procs::rnd::{RndArgs, RndEditArgs};
 pub use procs::seq::{
     FOLLOWS_CHANCE, FOLLOWS_JITTER, FeelEdit, Pending, RecvSpec, SeqArgs, SeqEditArgs, SeqRecvArgs,
     SeqStep, SeqVecs, TrigTarget,
@@ -43,13 +48,15 @@ pub use procs::seq::{
 pub use queue::{CmdReceiver, CmdSender, cmd_queue};
 pub use reprs::{
     BufferId, EngineState, GroupId, IdKind, IdPool, Ids, PacketId, ProcId, ProcOwner, Target,
-    TempoId, TempoLink, TempoOwner, TrackId, VoiceId,
+    TempoId, TempoLink, TempoOwner, TrackId, TuningId, VoiceId,
 };
 pub use tempo::{
     ClockRun, TcArgs, TempoAssignArgs, TempoFreeArgs, TempoInit, TempoRepr, TempoSetArgs,
     TempoTarget, TempoUse,
 };
 pub use track::{AddTrackArgs, DropTrackArgs, TrackRepr, TrackSource};
+pub use tuning::{TuningArgs, TuningOp, TuningRepr};
+pub use vis::{VisId, VisMode, VisMorph, VisPlay, VisRepr};
 pub use voice::{
     LoadArgs, LoadSource, PauseArgs, ResampleMode, ResumeArgs, SetModeArgs, SetParamArgs,
     SetShiftersArgs, SetTrackArgs, ShiftMode, StartArgs, StopArgs, UnloadArgs, VoiceMode,
@@ -58,6 +65,7 @@ pub use voice::{
 pub use wave::{DEFAULT_TABLE_FRAMES, DEFAULT_TABLE_SLICES, WaveArgs, WaveFrom, WaveOp, WaveRepr};
 
 use crate::audio_processing::blast_time::blast_time::TempoUnit;
+pub use crate::audio_processing::engine::glide::Curve;
 use blast_macros::var_args;
 
 macro_rules! commands {
@@ -94,6 +102,8 @@ commands! {
     TempoSet,
     TempoFree,
     TempoAssign,
+    // Tunings
+    Tuning,
     // Processes
     Seq,
     SeqEdit,
@@ -102,6 +112,8 @@ commands! {
     LfoEdit,
     Env,
     EnvEdit,
+    Rnd,
+    RndEdit,
     ProcEdit,
     // Effects
     Fx,
@@ -147,6 +159,10 @@ pub enum WhenSpec {
     },
 }
 
+/// Set on a `ChainDropped` index when the watched entry is gone, not cut
+/// short; `u16::MAX` alone says that something unwatched is gone.
+pub const WATCH_GONE: u16 = 0x8000;
+
 /// A glide a `thenif` checks, and the generation of its slot when the
 /// `thenif` was applied. A later generation means the glide was replaced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,9 +192,77 @@ pub enum GlideRef {
         id: u8,
         param: u8,
     },
-    /// An lfo's `depth`, `offset` or `freq`, or a seq's `chance`, `early` or
-    /// `late`: all glides of the process count as one slot.
-    Proc(ProcId),
+    /// One setting of a process: each has a slot of its own.
+    Proc {
+        id: ProcId,
+        setting: ProcSetting,
+    },
+    /// Not a glide: an object the left side names, which must still be there.
+    Object(AnyId),
+}
+
+/// A setting of a process that can glide, as `thenif` counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcSetting {
+    // an env's
+    Attack,
+    Decay,
+    Sustain,
+    Hold,
+    Release,
+    EnvDepth,
+    // an lfo's
+    Depth,
+    Offset,
+    Freq,
+    // a seq's
+    Chance,
+    Early,
+    Late,
+    /// The range of a random value, which its owner's parameter names (the
+    /// process has no name).
+    Rnd(ProcOwner),
+}
+
+impl ProcSetting {
+    /// How many slots the process with the most settings needs.
+    pub const SLOTS: usize = 6;
+
+    /// The settings of a seq's feel, in the order an edit holds them.
+    pub const FEEL: [ProcSetting; 3] = [ProcSetting::Chance, ProcSetting::Early, ProcSetting::Late];
+
+    /// Its place among the generations of its process.
+    pub fn slot(self) -> usize {
+        match self {
+            ProcSetting::Attack
+            | ProcSetting::Depth
+            | ProcSetting::Chance
+            | ProcSetting::Rnd(_) => 0,
+            ProcSetting::Decay | ProcSetting::Offset | ProcSetting::Early => 1,
+            ProcSetting::Sustain | ProcSetting::Freq | ProcSetting::Late => 2,
+            ProcSetting::Hold => 3,
+            ProcSetting::Release => 4,
+            ProcSetting::EnvDepth => 5,
+        }
+    }
+
+    /// The setting's word; a random value has none of its own.
+    pub fn word(self) -> Option<&'static str> {
+        Some(match self {
+            ProcSetting::Attack => "attack",
+            ProcSetting::Decay => "decay",
+            ProcSetting::Sustain => "sustain",
+            ProcSetting::Hold => "hold",
+            ProcSetting::Release => "release",
+            ProcSetting::EnvDepth | ProcSetting::Depth => "depth",
+            ProcSetting::Offset => "offset",
+            ProcSetting::Freq => "freq",
+            ProcSetting::Chance => "chance",
+            ProcSetting::Early => "early",
+            ProcSetting::Late => "late",
+            ProcSetting::Rnd(_) => return None,
+        })
+    }
 }
 
 /// Arguments for `Command::Schedule`: `cmd` waits in the engine's schedule
@@ -188,7 +272,8 @@ pub struct ScheduleArgs {
     pub when: WhenSpec,
     pub cmd: Box<Command>,
     /// The number the mirror gave this entry (its place in the line's tree,
-    /// outermost first); `Event::ScheduleFired` repeats it.
+    /// outermost first); `Event::ScheduleFired` repeats it. Until the mirror
+    /// numbers it: how many filed statements it holds itself.
     pub seq_no: u64,
     /// The running script this entry belongs to (its mark slot), so that
     /// `CancelScript` can drop it.
@@ -282,6 +367,11 @@ impl CmdProcessor {
     /// Sets the sources folder (`--sources`).
     pub fn set_sources_dir(&mut self, dir: std::path::PathBuf) {
         self.sources_dir = dir;
+    }
+
+    /// This session has no screen to draw on: the first `vis` says so.
+    pub fn no_screen(&mut self) {
+        self.engine_state.vis.undrawn = true;
     }
 
     /// Creates the session's clock `main` (120b) in the mirror (G2) and

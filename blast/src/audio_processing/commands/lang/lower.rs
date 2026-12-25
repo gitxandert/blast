@@ -3,36 +3,41 @@
 //! (G3): any error restores the mirror to what it was before.
 
 use super::ast::*;
-use super::errors::{Code, LangErr, Span};
-use super::names::{Named, OUT, any_id, article, check_new, fx_language_kind, lookup};
+use super::errors::{Code, LangErr, Span, not_here};
+use super::names::{
+    Named, OUT, any_id, article, check_new, fx_language_kind, lookup, morph_of, only_vis_waits,
+};
 use super::schema::{
-    Checked, CheckedSetting, check_items, db_to_linear, eval_num, hz_is_a_rate, kind_word,
-    not_built, pitch_semitones, schema,
+    Checked, CheckedSetting, MELO_SETTINGS, check_items, check_melo_value, db_to_linear, eval_num,
+    hz_is_a_rate, kind_word, melo_setting, not_built, pitch_semitones, schema,
 };
 use super::vars::{self, VarValue};
 use crate::audio_processing::blast_time::blast_time::TempoUnit;
 use crate::audio_processing::blast_time::sample_rate;
 use crate::audio_processing::commands::procs::lfo::LfoChange;
 use crate::audio_processing::commands::procs::seq::{
-    Euclid, NewSeq, RecvSpec, SeqChange, SeqStep, SlotGen, TrigTarget,
+    Euclid, MeloOrder, NewSeq, RecvSpec, SeqChange, SeqStep, SlotGen, TrigTarget,
 };
 use crate::audio_processing::commands::reprs::{
     DEFAULT_PERIOD, EngineState, PacketId, Target as Eng, schedule_count,
 };
 use crate::audio_processing::commands::tempo::{
-    NewTempo, TempoChoice, TempoUser, clock_of, describe_users, movers, voice_followers,
+    NewTempo, TempoChoice, TempoUser, clock_of, describe_users, leaving_users, movers,
+    voice_followers,
 };
 use crate::audio_processing::commands::track::{TrackSource, engine_rate, is_raw_path, read_track};
+use crate::audio_processing::commands::vis::{VisAct, VisId, VisOp};
 use crate::audio_processing::commands::{
-    AnyId, BatchArgs, ClockRun, CmdErr, CmdProcessor, Command, FxOwner, GroupId, Parsed, ProcId,
-    ProcOp, ProcOwner, QuitArgs, RESERVED_ALL, ResampleMode, ShiftMode, TempoId, TempoLink,
+    AnyId, BatchArgs, ClockRun, CmdErr, CmdProcessor, Command, FxOwner, GlideRef, GroupId, Parsed,
+    ProcId, ProcOp, ProcOwner, QuitArgs, RESERVED_ALL, ResampleMode, ShiftMode, TempoId, TempoLink,
     TempoOwner, TempoTarget, VoiceId, VoiceMode, VoiceSrc, WhenSpec, cannot_stage,
     creates_or_removes,
 };
 use crate::audio_processing::engine::BOUNCE_RANGE_S;
+use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::shift::WINDOW_RANGE_S;
 use crate::audio_processing::engine::{ChoirMode, LoopMode, VoiceParam};
-use crate::audio_processing::processes::LfoRate;
+use crate::audio_processing::processes::{LfoRate, LfoTarget};
 use crate::file_parsing::raw::RawParams;
 use crate::file_parsing::{load_assets, scan_assets};
 
@@ -55,11 +60,16 @@ mod buffer;
 mod chain;
 mod env;
 mod fx;
+mod tuning;
+mod vis;
 mod wave;
 pub(crate) use wave::note_hz;
 mod lfo;
+mod random;
 
-use chain::{Chain, Lowered};
+use vis::vis_act;
+
+use chain::{Chain, Lowered, watch_list};
 
 type Res<T> = Result<T, Errs>;
 
@@ -87,7 +97,7 @@ enum VoiceSetting {
 /// How long a setting takes to get to its value (`over`), before the
 /// voice's clock turns it into frames.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Glide {
+enum GlideTime {
     Instant,
     /// Periods of the voice (`in N`).
     Periods(f64),
@@ -95,31 +105,54 @@ enum Glide {
     Secs(f64),
 }
 
+/// A glide as written: how long it takes and the curve it follows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Glide {
+    time: GlideTime,
+    curve: Curve,
+}
+
 impl Glide {
+    const INSTANT: Glide = Glide {
+        time: GlideTime::Instant,
+        curve: Curve::Lin,
+    };
+
+    fn is_instant(self) -> bool {
+        self.time == GlideTime::Instant
+    }
+
     fn of(over: Option<&Over>) -> Result<Glide, LangErr> {
         let Some(o) = over else {
-            return Ok(Glide::Instant);
+            return Ok(Glide::INSTANT);
         };
-        Glide::of_value(&o.value, o.span)
+        Ok(Glide {
+            curve: o.curve,
+            ..Glide::of_value(&o.value, o.span)?
+        })
     }
 
     // a length written as a value: a bare number is periods
     fn of_value(value: &Value, span: Span) -> Result<Glide, LangErr> {
-        Ok(match value {
-            Value::Num(n) => Glide::Periods(eval_num(n)?),
+        let time = match value {
+            Value::Num(n) => GlideTime::Periods(eval_num(n)?),
             Value::Duration(n, unit) => {
                 let n = eval_num(n)?;
                 match unit {
-                    DurUnit::Ticks => Glide::Ticks(n),
-                    DurUnit::S => Glide::Secs(n),
-                    DurUnit::Ms => Glide::Secs(n / 1e3),
-                    DurUnit::Us => Glide::Secs(n / 1e6),
-                    DurUnit::Ns => Glide::Secs(n / 1e9),
-                    DurUnit::Frames => Glide::Secs(n / frame_rate()),
+                    DurUnit::Ticks => GlideTime::Ticks(n),
+                    DurUnit::S => GlideTime::Secs(n),
+                    DurUnit::Ms => GlideTime::Secs(n / 1e3),
+                    DurUnit::Us => GlideTime::Secs(n / 1e6),
+                    DurUnit::Ns => GlideTime::Secs(n / 1e9),
+                    DurUnit::Frames => GlideTime::Secs(n / frame_rate()),
                     DurUnit::Hz => return Err(hz_is_a_rate(span)),
                 }
             }
-            _ => Glide::Instant,
+            _ => GlideTime::Instant,
+        };
+        Ok(Glide {
+            time,
+            curve: Curve::Lin,
         })
     }
 }
@@ -133,7 +166,19 @@ pub(super) fn check_depth_unit(
     let Some(d) = checked.setting("depth") else {
         return Ok(());
     };
-    if !matches!(d.value, Value::Pitch(..)) || target.or(now) == Some("pitch") {
+    // a random value's arguments count too
+    let pitchy = match d.value {
+        Value::Pitch(..) => true,
+        Value::Random(r) => match &r.kind {
+            RandomKind::Rand { lo, hi, step } => [lo, hi]
+                .into_iter()
+                .chain(step.as_ref())
+                .any(|v| matches!(v, Value::Pitch(..))),
+            RandomKind::Pick(values) => values.iter().any(|v| matches!(v, Value::Pitch(..))),
+        },
+        _ => false,
+    };
+    if !pitchy || target.or(now) == Some("pitch") {
         return Ok(());
     }
     Err(wrong_type(
@@ -159,6 +204,9 @@ pub(super) struct Out {
     pub(super) texts: Vec<String>,
     /// Files `state … to NAME` will write, once the whole input lowered.
     pub(super) writes: Vec<Write>,
+    /// How many statements that wait it holds the commands of itself, not in
+    /// an entry (`EngineState::stage_end`): the entry it goes in takes them.
+    pub(super) filed: u64,
 }
 
 /// A file to write: where, the text, and where it was asked for.
@@ -353,11 +401,11 @@ const CLOCK_PERIOD: u32 = 4;
 
 /// A glide in frames of the voice's clock at this moment (0 = instant).
 fn glide_frames(g: Glide, period: u32, tick_secs: f64) -> u32 {
-    let secs = match g {
-        Glide::Instant => return 0,
-        Glide::Secs(s) => s,
-        Glide::Ticks(t) => t * tick_secs,
-        Glide::Periods(p) => p * f64::from(period) * tick_secs,
+    let secs = match g.time {
+        GlideTime::Instant => return 0,
+        GlideTime::Secs(s) => s,
+        GlideTime::Ticks(t) => t * tick_secs,
+        GlideTime::Periods(p) => p * f64::from(period) * tick_secs,
     };
     (secs * frame_rate()).round().max(0.0) as u32
 }
@@ -555,6 +603,7 @@ impl CmdProcessor {
             warns,
             mut texts,
             writes,
+            filed: _,
         } = out;
         self.send_shifters(&mut cmds);
         // the writes wait until every line lowered; a failed write is
@@ -610,6 +659,8 @@ impl CmdProcessor {
             for stmt in line.stmts() {
                 self.lower_stmt(stmt, out)?;
             }
+            // a random value that counts on its owner's clock follows it
+            self.rnds_follow_owner_clocks(out);
         } else {
             self.lower_timed(line, out)?;
         }
@@ -671,6 +722,9 @@ impl CmdProcessor {
                     Stmt::End(e) => e.span,
                     Stmt::Let(l) => l.span,
                     Stmt::Source(s) => s.span,
+                    // (E410 where it is lowered)
+                    Stmt::Folder(f) if f.from.is_some() => continue,
+                    Stmt::Folder(f) => f.span,
                     Stmt::Query(_) => when.map_or(line.span, |w| w.span),
                 };
                 return Err(LangErr::new(
@@ -685,17 +739,18 @@ impl CmdProcessor {
         // waits may name what another waiting line makes
         let prev_staging = self.engine_state.staging;
         self.engine_state.staging = prev_staging || when.is_some();
-        let counting = match when {
+        let counting = self.with_plans(|me| match when {
             Some(w) => match &w.by {
-                Some(by) => Some(self.by_clock(by)?),
-                None => match line.parts.first() {
-                    Some(Part::And(stmts)) => stmts.first().and_then(|s| self.stmt_clock(s)),
-                    _ => self.main_clock(),
-                },
+                Some(by) => me.by_clock(by).map(Some),
+                None => Ok(match line.parts.first() {
+                    Some(Part::And(stmts)) => stmts.first().and_then(|s| me.stmt_clock(s)),
+                    _ => me.main_clock(),
+                }),
             },
-            None => None,
-        };
+            None => Ok(None),
+        });
         self.engine_state.staging = prev_staging;
+        let counting = counting?;
         // a stopped clock never counts, so the line would never fire; a
         // paused one is fine, the line waits for `resume`
         if let (Some(t), Some(w)) = (counting, when)
@@ -716,6 +771,8 @@ impl CmdProcessor {
 
         // each part against the mirror as the one before left it
         let mut lowered = Vec::with_capacity(n);
+        let mut watched = Vec::with_capacity(n);
+        let mut filed = Vec::with_capacity(n);
         for (i, part) in line.parts.iter().enumerate() {
             let waits_for = |j: usize| -> Span {
                 match (j, when, line.joins.get(j.wrapping_sub(1))) {
@@ -728,6 +785,7 @@ impl CmdProcessor {
             match part {
                 Part::And(stmts) => {
                     let mut each = Vec::with_capacity(stmts.len());
+                    let mut count = 0;
                     for stmt in stmts {
                         let mut inner = Out::default();
                         // the right side of `then` and the lines of a
@@ -739,6 +797,7 @@ impl CmdProcessor {
                         let lowered_stmt = self.lower_stmt(stmt, &mut inner);
                         self.engine_state.staging = prev;
                         lowered_stmt?;
+                        count += inner.filed;
                         let Out {
                             cmds, warns, texts, ..
                         } = inner;
@@ -758,17 +817,37 @@ impl CmdProcessor {
                         }
                         each.push(cmds);
                     }
+                    // what this part removed goes now, before a later part
+                    // is given a freed ID: nothing of this line is a waiting
+                    // line yet, so only older ones can be dropped (W103)
+                    if i == 0 && when.is_none() && !self.engine_state.staging {
+                        for (code, msg) in self.engine_state.settle_warnings() {
+                            out.warns.push(LangErr::new(code, line.span, msg));
+                        }
+                    }
+                    // as the part left it: what it removed isn't watched,
+                    // what it made is, even under an ID it freed
+                    let mut watch = watch_list(each.iter().flatten(), i > 0);
+                    watch.retain(|g| match g {
+                        GlideRef::Object(id) => self.engine_state.has_object(*id),
+                        _ => true,
+                    });
+                    watched.push(watch);
                     lowered.push(Lowered::Stmts(each));
+                    filed.push(count);
                 }
                 Part::Wait(w) => {
-                    let (tempo, ticks) = self.wait_ticks(w)?;
+                    let (tempo, ticks) = self.with_plans(|me| me.wait_ticks(w))?;
                     lowered.push(Lowered::Wait { tempo, ticks });
+                    filed.push(0);
+                    watched.push(Vec::new());
                 }
             }
         }
 
-        let mut chain = Chain::new(lowered, line.joins.clone());
-        let mut cmds = chain.run(0);
+        let mut chain = Chain::new(lowered, line.joins.clone(), watched, filed);
+        // `own` statements of the first part wait for an entry to take them
+        let (mut cmds, mut own) = chain.run(0);
         if cmds.is_empty() {
             return Ok(());
         }
@@ -793,11 +872,13 @@ impl CmdProcessor {
                     ticks: beats,
                 },
             };
-            cmds = vec![Chain::schedule(when_spec, cmds)];
+            cmds = vec![Chain::schedule(when_spec, cmds, own)];
+            own = 0;
         }
         // a segment of a timed script is numbered and counted as a whole by
         // the runner, once its lines are wrapped
         if self.runner.defer_numbering {
+            out.filed += own;
             out.push(match cmds.len() {
                 1 => cmds.remove(0),
                 _ => Command::Batch(BatchArgs { cmds }),
@@ -820,16 +901,33 @@ impl CmdProcessor {
             1 => cmds.remove(0),
             _ => Command::Batch(BatchArgs { cmds }),
         };
+        // (a line `check` reads as if it waited: its first part is no entry's)
+        self.engine_state.note_ran(own);
         self.engine_state.note_scheduled(&line.text, &mut cmd);
         out.push(cmd);
         Ok(())
     }
 
+    /// Whether `t` is off, and no line that waits starts it.
     pub(super) fn clock_is_stopped(&self, t: TempoId) -> bool {
-        self.engine_state
-            .tempos
+        let es = &self.engine_state;
+        es.tempos
             .get(&t)
             .is_some_and(|r| r.run == ClockRun::Stopped)
+            && !es.start_waits(t)
+    }
+
+    /// Runs `f` on the mirror as the lines that wait will leave it: for the
+    /// clock another such line counts on.
+    pub(super) fn with_plans<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        if self.engine_state.plans().next().is_none() {
+            return f(self);
+        }
+        let now = self.engine_state.clone();
+        self.engine_state.lay_plans();
+        let out = f(self);
+        self.engine_state = now;
+        out
     }
 
     /// The session clock, which a `wait` counts on unless it says `by`.
@@ -926,6 +1024,9 @@ impl CmdProcessor {
                 ..
             } => es.groups.get(&g).map(|r| r.tempo),
             Named::Wave { voice, .. } => es.voices.get(&voice).map(|r| r.tempo),
+            // a tuning has no clock of its own
+            Named::Tuning(_) => None,
+            Named::Vis(v) => es.vis_by_id(v).map(|r| r.tempo),
             Named::Packet(pk) => es
                 .packets
                 .get(&pk)
@@ -963,15 +1064,29 @@ impl CmdProcessor {
         if !self.engine_state.staging {
             return self.lower_stmt_now(stmt, out);
         }
+        // one that changes no object is about what plays (`state`)
+        if matches!(stmt, Stmt::Query(_) | Stmt::Let(_) | Stmt::Source(_)) {
+            return self.lower_stmt_now(stmt, out);
+        }
         let mark = self.engine_state.stage_begin();
         let n = out.cmds.len();
-        self.lower_stmt_now(stmt, out)?;
+        if let Err(e) = self.lower_stmt_now(stmt, out) {
+            self.engine_state.stage_abort(mark);
+            return Err(e);
+        }
         // a voice that doesn't exist yet gets its shifters with the statement
         // that makes it want them
         for (_, cmd) in self.owed_shifters_pending() {
             out.cmds.push(cmd);
         }
-        self.engine_state.stage_end(mark, &out.cmds[n..]);
+        if self.engine_state.stage_end(mark, &out.cmds[n..]) {
+            out.filed += 1;
+            // the mirror hears from the entry when it is due
+            if out.cmds.len() == n {
+                out.cmds
+                    .push(Command::Batch(BatchArgs { cmds: Vec::new() }));
+            }
+        }
         Ok(())
     }
 
@@ -992,6 +1107,7 @@ impl CmdProcessor {
                 Ok(())
             }
             Stmt::Source(s) => self.lower_source(s, out),
+            Stmt::Folder(f) => self.lower_folder(f, out),
             Stmt::End(e) => self.lower_end(e, out),
             Stmt::Query(Query::Quit) => {
                 out.push(Command::Quit(QuitArgs {}));
@@ -1052,6 +1168,10 @@ impl CmdProcessor {
                 format!("too many {kind} (limit {limit})"),
             ),
             CmdErr::QueueFull => LangErr::new(Code::QueueFull, span, "command queue full"),
+            e @ CmdErr::NotCreatedYet { .. } => {
+                LangErr::new(Code::NotCreatedYet, span, e.to_string())
+                    .with_hint("it would change clock too: wait for the line that creates it")
+            }
             CmdErr::NoItem { ty, name } if ty == "track" => {
                 LangErr::new(Code::UnknownName, span, format!("unknown track '{name}'"))
                     .with_suggestion(&name, self.engine_state.tracks.keys().map(String::as_str))
@@ -1068,6 +1188,9 @@ impl CmdProcessor {
             && let Some(task) = schema(kind).built
         {
             return Err(not_built(span, &format!("'{}'", kind_word(kind)), task).into());
+        }
+        if matches!(o.kind, Some((Kind::Morph, _))) {
+            return self.lower_morph(o, out);
         }
         let path = match &o.target {
             Target::Path(path) => path,
@@ -1120,6 +1243,12 @@ impl CmdProcessor {
             .with_hint("name it differently, or create it in a line that waits too")
             .into());
         }
+        if let Ok(Named::Tuning(t)) = &found
+            && !self.engine_state.staging
+            && self.engine_state.in_limbo(AnyId::Tuning(*t))
+        {
+            return Err(in_use_waiting(name.span, &name.name));
+        }
         if let Ok(Named::Clock(t)) = &found
             && matches!(o.kind, Some((Kind::Clock, _)))
             && !self.engine_state.staging
@@ -1143,7 +1272,14 @@ impl CmdProcessor {
                 )
                 .into());
             }
-            (Some((k, _)), Err(e)) if path.len() == 1 && e.code == Code::UnknownName => (k, None),
+            (Some((k, _)), Err(e))
+                if path.len() == 1
+                    && (e.code == Code::UnknownName
+                        // a vis that a waiting line will make gives way
+                        || only_vis_waits(&self.engine_state, name)) =>
+            {
+                (k, None)
+            }
             (_, Err(e)) => return Err(e.into()),
         };
 
@@ -1201,6 +1337,20 @@ impl CmdProcessor {
                     _ => None,
                 };
                 self.lower_buffer(o, name, &checked, id, out)?
+            }
+            (Kind::Tuning, e) => {
+                let id = match e {
+                    Some(Named::Tuning(t)) => Some(t),
+                    _ => None,
+                };
+                self.lower_tuning(name, &checked, id, o.span, out)?
+            }
+            (Kind::Vis, e) => {
+                let id = match e {
+                    Some(Named::Vis(v)) => Some(v),
+                    _ => None,
+                };
+                self.lower_vis(o, name, &checked, id, out)?
             }
             (k, _) => {
                 let task = schema(k).built.unwrap_or("LANGc");
@@ -1314,6 +1464,11 @@ impl CmdProcessor {
     /// `rescan`: imports the assets whose names aren't tracks yet, in one
     /// batch; the capacity is checked first.
     fn lower_rescan(&mut self, span: Span, out: &mut Out) -> Res<()> {
+        self.import_new("rescan", span, out)
+    }
+
+    // `word` is what the user wrote
+    fn import_new(&mut self, word: &str, span: Span, out: &mut Out) -> Res<()> {
         let fail = |why: String| LangErr::new(Code::ImportFailed, span, why);
         let Some(dir) = self.engine_state.assets_dir().map(ToOwned::to_owned) else {
             return Err(fail("there is no assets folder to scan".to_string()).into());
@@ -1325,7 +1480,7 @@ impl CmdProcessor {
             .filter(|a| !self.engine_state.tracks.contains_key(&a.name))
             .collect();
         if new.is_empty() {
-            out.texts.push("rescan: no new files".to_string());
+            out.texts.push(format!("{word}: no new files"));
             return Ok(());
         }
         let free = self.engine_state.free_track_slots() as usize;
@@ -1353,7 +1508,7 @@ impl CmdProcessor {
             out.push(cmd);
         }
         out.texts.push(format!(
-            "rescan: {} new ({})",
+            "{word}: {} new ({})",
             names.len(),
             names.join(", ")
         ));
@@ -1406,13 +1561,7 @@ impl CmdProcessor {
             // a glide needs a clock that has started; a paused one waits for
             // `resume`. The engine never refuses (README 1.2), so this is the
             // only check.
-            if lit.over.is_some()
-                && self
-                    .engine_state
-                    .tempos
-                    .get(&t)
-                    .is_some_and(|r| r.run == ClockRun::Stopped)
-            {
+            if lit.over.is_some() && self.clock_is_stopped(t) {
                 return Err(LangErr::new(
                     Code::ClockOff,
                     lit.span,
@@ -1430,18 +1579,19 @@ impl CmdProcessor {
                 return Ok(false);
             }
             // the beat position carries on; seqs on it neither skip nor repeat
-            let frames = match lit.over.as_ref() {
+            let (frames, curve) = match lit.over.as_ref() {
                 Some(o) => {
                     let g = Glide::of(Some(o))?;
                     // a clock has no `in`: a bare `over N` counts periods of
                     // CLOCK_PERIOD ticks, at the rate the clock has now
-                    self.engine_state.tempos.get(&t).map_or(0, |r| {
+                    let frames = self.engine_state.tempos.get(&t).map_or(0, |r| {
                         glide_frames(g, CLOCK_PERIOD, tick_secs(r.unit, r.interval))
-                    })
+                    });
+                    (frames, g.curve)
                 }
-                None => 0,
+                None => (0, Curve::Lin),
             };
-            let cmd = self.retime_clock(t, unit, interval, frames);
+            let cmd = self.retime_clock(t, unit, interval, frames, curve);
             out.push(cmd);
             return Ok(true);
         }
@@ -1504,6 +1654,8 @@ impl CmdProcessor {
                 | Named::Env(_)
                 | Named::Packet(_)
                 | Named::Buffer(_)
+                | Named::Tuning(_)
+                | Named::Vis(_)
                 | Named::Wave { .. }
                 | Named::Fx { .. } => Err(wrong_type(
                     clock_ref_span(on),
@@ -1584,6 +1736,16 @@ impl CmdProcessor {
         }
         if self.on_change(now, asked, strict_link) == OnChange::Same {
             return Ok(false);
+        }
+        // a random value a waiting line will make would be made on the
+        // clock the owner leaves
+        for m in movers(&self.engine_state, target) {
+            let owner = match m {
+                TempoTarget::Voice(v) => ProcOwner::Voice(v),
+                TempoTarget::Group(g) => ProcOwner::Group(g),
+                TempoTarget::Proc(_) => continue,
+            };
+            self.rnds_made(owner, span, |_| true)?;
         }
         let cmd = self
             .move_to_clock(target, asked.0, asked.1)
@@ -1909,7 +2071,7 @@ impl CmdProcessor {
                     if new != repr.seq.feel[i] {
                         let frames =
                             self.proc_glide_frames(repr.id, set.glide[i], period, o.span)?;
-                        feel[i] = Some((new, frames));
+                        feel[i] = Some((new, frames, set.glide[i].curve));
                     }
                 }
 
@@ -1947,7 +2109,7 @@ impl CmdProcessor {
 
     /// A glide in frames, by the clock the seq reads right now.
     fn proc_glide_frames(&self, proc: ProcId, g: Glide, period: u32, at: Span) -> Res<u32> {
-        if g == Glide::Instant {
+        if g.is_instant() {
             return Ok(0);
         }
         let es = &self.engine_state;
@@ -2098,12 +2260,21 @@ impl CmdProcessor {
             }
             // an lfo whose cycle is written in periods follows them
             if let Some(l) = &r.lfo {
-                if let LfoRate::Clock { ticks } = l.rate
+                if let Some(d) = lfo::random_periods(&l.freq_text, period)
+                    && d != l.draws.freq
+                {
+                    let change = LfoChange {
+                        freq_draw: Some(d),
+                        ..LfoChange::default()
+                    };
+                    let cmd = self.edit_lfo(id, change);
+                    out.push(cmd);
+                } else if let LfoRate::Clock { ticks } = l.rate
                     && let Some(n) = lfo::periods_of(&l.freq_text)
                     && ticks != (n * f64::from(period)) as f32
                 {
                     let change = LfoChange {
-                        freq: Some(((n * f64::from(period)) as f32, 0)),
+                        freq: Some(((n * f64::from(period)) as f32, 0, Curve::Lin)),
                         ..LfoChange::default()
                     };
                     let cmd = self.edit_lfo(id, change);
@@ -2187,7 +2358,7 @@ impl CmdProcessor {
         stmt: Span,
     ) -> Res<FeelSet> {
         let mut feel = base;
-        let mut glide = [Glide::Instant; 3];
+        let mut glide = [Glide::INSTANT; 3];
         if let Some(c) = checked.setting("chance")
             && let Value::Num(n) = c.value
         {
@@ -2253,6 +2424,10 @@ impl CmdProcessor {
             let Some(s) = checked.setting(spec.name) else {
                 continue;
             };
+            // a random value is lowered by `voice_randoms`
+            if matches!(s.value, Value::Random(_)) {
+                continue;
+            }
             let num = |v: &Value| -> Res<f64> {
                 match v {
                     // a bare number on pitch is a ratio
@@ -2310,6 +2485,52 @@ impl CmdProcessor {
             given.push((setting, s.span));
         }
         Ok(given)
+    }
+
+    /// The voice parameters that were set to `rand(…)` or `pick(…)`.
+    #[allow(clippy::type_complexity)]
+    fn voice_randoms<'a>(
+        checked: &Checked<'a>,
+    ) -> Vec<(VoiceParam, &'a Value, Option<&'a Over>, Span)> {
+        let mut out = Vec::new();
+        for spec in schema(Kind::Voice).settings {
+            let Some(s) = checked.setting(spec.name) else {
+                continue;
+            };
+            if matches!(s.value, Value::Random(_))
+                && let Some(p) = VoiceParam::from_name(spec.name)
+            {
+                out.push((p, s.value, s.over, s.span));
+            }
+        }
+        out
+    }
+
+    /// A voice parameter set to a random value (RNDc). True if it changed.
+    fn lower_voice_random(
+        &mut self,
+        voice: VoiceId,
+        p: VoiceParam,
+        value: &Value,
+        over: Option<&Over>,
+        span: Span,
+        out: &mut Out,
+    ) -> Res<bool> {
+        let name = p.name();
+        let set = random::RandomSet {
+            owner: ProcOwner::Voice(voice),
+            target: LfoTarget::Voice(p),
+            param: name.to_string(),
+            value,
+            over,
+            span,
+        };
+        self.lower_random_param(
+            set,
+            &mut |v| random::plain_param(name, v, span),
+            &mut |cp, x, frames, curve| cp.set_voice_param_raw(voice, p, x, frames, curve),
+            out,
+        )
     }
 
     /// E403 for settings that contradict each other once `given` is applied
@@ -2378,7 +2599,7 @@ impl CmdProcessor {
 
     /// A glide in frames, by the clock the voice is on right now.
     fn voice_glide_frames(&self, voice: VoiceId, g: Glide, at: Span) -> Res<u32> {
-        if g == Glide::Instant {
+        if g.is_instant() {
             return Ok(0);
         }
         let es = &self.engine_state;
@@ -2547,6 +2768,8 @@ impl CmdProcessor {
         out: &mut Out,
     ) -> Res<bool> {
         let given = Self::voice_settings(checked)?;
+        let randoms = Self::voice_randoms(checked);
+        let tuning = self.tuning_choice(checked)?;
 
         let Some(voice) = existing else {
             let has_waves = o.block.as_ref().is_some_and(|b| {
@@ -2573,7 +2796,7 @@ impl CmdProcessor {
                     match *setting {
                         VoiceSetting::Param(p, v, g) if v != defaults[p.index()] => {
                             let frames = self.voice_glide_frames(id, g, o.span)?;
-                            let cmd = self.set_voice_param(id, p, v, frames);
+                            let cmd = self.set_voice_param(id, p, v, frames, g.curve);
                             out.push(cmd);
                         }
                         VoiceSetting::Mode(m)
@@ -2601,6 +2824,17 @@ impl CmdProcessor {
                         }
                         _ => {}
                     }
+                }
+            }
+            if let Some(&id) = self.engine_state.voice_names.get(&name.name) {
+                for &(p, value, over, span) in &randoms {
+                    self.lower_voice_random(id, p, value, over, span, out)?;
+                }
+                // after its Load, in the same statement, so they stage together
+                if let Some(t) = tuning
+                    && let Some(cmd) = self.engine_state.assign_voice_tuning(id, t)
+                {
+                    out.push(cmd);
                 }
             }
             if let Some(block) = &o.block
@@ -2660,6 +2894,9 @@ impl CmdProcessor {
         }
         for (setting, span) in &given {
             let span = *span;
+            if let VoiceSetting::Param(p, ..) = *setting {
+                self.check_rnd_editable(ProcOwner::Voice(voice), LfoTarget::Voice(p), span)?;
+            }
             match *setting {
                 VoiceSetting::Window(g) => {
                     changed |= self.set_voice_window(voice, g, span, out)?;
@@ -2670,9 +2907,16 @@ impl CmdProcessor {
                         changed = true;
                     }
                 }
-                VoiceSetting::Param(p, v, g) if v != repr.params[p.index()] => {
+                // a plain value ends a random one, even if it is the same
+                VoiceSetting::Param(p, v, g)
+                    if v != repr.params[p.index()]
+                        || self
+                            .engine_state
+                            .rnd_on(ProcOwner::Voice(voice), LfoTarget::Voice(p))
+                            .is_some() =>
+                {
                     let frames = self.voice_glide_frames(voice, g, o.span)?;
-                    let cmd = self.set_voice_param(voice, p, v, frames);
+                    let cmd = self.set_voice_param(voice, p, v, frames, g.curve);
                     out.push(cmd);
                     changed = true;
                 }
@@ -2695,6 +2939,15 @@ impl CmdProcessor {
                 VoiceSetting::Param(..) => {}
             }
         }
+        for &(p, value, over, span) in &randoms {
+            changed |= self.lower_voice_random(voice, p, value, over, span, out)?;
+        }
+        if let Some(t) = tuning
+            && let Some(cmd) = self.engine_state.assign_voice_tuning(voice, t)
+        {
+            out.push(cmd);
+            changed = true;
+        }
         // the seqs in the block say for themselves if they changed anything
         if let Some(block) = &o.block {
             changed |= self.lower_voice_block(block, voice, &name.name, out)?;
@@ -2710,11 +2963,18 @@ impl CmdProcessor {
         existing: Option<GroupId>,
         out: &mut Out,
     ) -> Res<bool> {
+        // `gain=rand(…)` is lowered once the group exists
+        let gain_random = checked
+            .setting("gain")
+            .filter(|s| matches!(s.value, Value::Random(_)));
         let gain = match checked.setting("gain") {
-            Some(s) => Some((Self::group_gain_value(s)?, Glide::of(s.over)?, s.span)),
-            None => None,
+            Some(s) if gain_random.is_none() => {
+                Some((Self::group_gain_value(s)?, Glide::of(s.over)?, s.span))
+            }
+            _ => None,
         };
 
+        let tuning = self.tuning_choice(checked)?;
         let mut members: Vec<VoiceId> = Vec::new();
         // seqs written in a new group's block wait until the group exists
         let mut pending: Vec<Object> = Vec::new();
@@ -2747,7 +3007,18 @@ impl CmdProcessor {
                 && let Some(&id) = self.engine_state.group_names.get(&name.name)
             {
                 // a new group isn't playing, so the value lands at once
-                let cmd = self.set_group_gain(id, value, 0);
+                let cmd = self.set_group_gain(id, value, 0, Curve::Lin);
+                out.push(cmd);
+            }
+            if let Some(s) = gain_random
+                && let Some(&id) = self.engine_state.group_names.get(&name.name)
+            {
+                self.lower_group_random(id, s.value, s.over, s.span, out)?;
+            }
+            if let Some(t) = tuning
+                && let Some(&id) = self.engine_state.group_names.get(&name.name)
+                && let Some(cmd) = self.engine_state.assign_group_tuning(id, t)
+            {
                 out.push(cmd);
             }
             if let Some(&id) = self.engine_state.group_names.get(&name.name) {
@@ -2781,15 +3052,61 @@ impl CmdProcessor {
         if let Some(on) = checked.on {
             changed |= self.put_on_clock(TempoTarget::Group(group), &name.name, on, false, out)?;
         }
+        // a plain value ends a random one, even if it is the same
+        if let Some((_, _, span)) = gain {
+            self.check_rnd_editable(
+                ProcOwner::Group(group),
+                LfoTarget::Voice(VoiceParam::Gain),
+                span,
+            )?;
+        }
         if let Some((value, glide, span)) = gain
-            && value != self.engine_state.groups[&group].gain
+            && (value != self.engine_state.groups[&group].gain
+                || self
+                    .engine_state
+                    .rnd_on(ProcOwner::Group(group), LfoTarget::Voice(VoiceParam::Gain))
+                    .is_some())
         {
             let frames = self.group_glide_frames(group, glide, span)?;
-            let cmd = self.set_group_gain(group, value, frames);
+            let cmd = self.set_group_gain(group, value, frames, glide.curve);
+            out.push(cmd);
+            changed = true;
+        }
+        if let Some(s) = gain_random {
+            changed |= self.lower_group_random(group, s.value, s.over, s.span, out)?;
+        }
+        if let Some(t) = tuning
+            && let Some(cmd) = self.engine_state.assign_group_tuning(group, t)
+        {
             out.push(cmd);
             changed = true;
         }
         Ok(changed)
+    }
+
+    /// A group's `gain` set to a random value (RNDc). True if it changed.
+    fn lower_group_random(
+        &mut self,
+        group: GroupId,
+        value: &Value,
+        over: Option<&Over>,
+        span: Span,
+        out: &mut Out,
+    ) -> Res<bool> {
+        let set = random::RandomSet {
+            owner: ProcOwner::Group(group),
+            target: LfoTarget::Voice(VoiceParam::Gain),
+            param: "gain".to_string(),
+            value,
+            over,
+            span,
+        };
+        self.lower_random_param(
+            set,
+            &mut |v| random::plain_param("gain", v, span),
+            &mut |cp, x, frames, curve| cp.set_group_gain_raw(group, x, frames, curve),
+            out,
+        )
     }
 
     // the linear value of a group's `gain=` (decibels convert)
@@ -2803,7 +3120,7 @@ impl CmdProcessor {
 
     /// A glide in frames, by the clock the group is on right now.
     fn group_glide_frames(&self, group: GroupId, g: Glide, at: Span) -> Res<u32> {
-        if g == Glide::Instant {
+        if g.is_instant() {
             return Ok(0);
         }
         let es = &self.engine_state;
@@ -2939,6 +3256,8 @@ impl CmdProcessor {
         if in_group.is_some() {
             let cmd = self.leave_group(voice, true);
             out.push(cmd);
+        } else if let Some(cmd) = self.move_out(voice) {
+            out.push(cmd);
         }
         match group {
             Some(target) => {
@@ -2976,6 +3295,18 @@ impl CmdProcessor {
 
         if word == ActionWord::Remove {
             for t in list.map(Vec::as_slice).unwrap_or_default() {
+                if let Target::Path(path) = t
+                    && let Some(v) = morph_of(&self.engine_state, path)
+                {
+                    self.remove_morph(v, path)?;
+                    continue;
+                }
+                if let Target::Path(path) = t
+                    && let Ok(Named::Vis(v)) = lookup(&self.engine_state, path)
+                {
+                    self.engine_state.vis_do(VisOp::Remove(v));
+                    continue;
+                }
                 let cmd = self.remove_target(t)?;
                 out.push(cmd);
             }
@@ -2984,8 +3315,12 @@ impl CmdProcessor {
 
         // seq targets (`pause kick.beat`) become process commands
         let mut proc_cmds: Vec<Command> = Vec::new();
+        let mut vis: Vec<VisId> = Vec::new();
         let targets = match list {
-            None => self.every_target(),
+            None => {
+                vis.extend(self.engine_state.vis_list().iter().map(|v| v.id));
+                self.every_target()
+            }
             Some(list) => {
                 let mut targets = Vec::with_capacity(list.len());
                 for t in list {
@@ -3004,6 +3339,7 @@ impl CmdProcessor {
                                             targets.push(e);
                                         }
                                     }
+                                    vis.extend(self.engine_state.vis_on(t).map(|v| v.id));
                                     continue;
                                 }
                                 Named::Clock(t) => Eng::Tempo(t),
@@ -3012,6 +3348,21 @@ impl CmdProcessor {
                                 Named::Buffer(b) => {
                                     self.buffer_action(word, b, path_span(path), out)?;
                                     continue;
+                                }
+                                Named::Vis(v) => {
+                                    vis.push(v);
+                                    continue;
+                                }
+                                Named::Tuning(_) if word == ActionWord::Remove => {
+                                    // `remove` is lowered by `remove_target`
+                                    continue;
+                                }
+                                Named::Tuning(_) => {
+                                    return Err(wrong_type(
+                                        path_span(path),
+                                        "a tuning can't be started or stopped",
+                                    )
+                                    .into());
                                 }
                                 Named::Seq(p) | Named::Lfo(p) | Named::Env(p) => {
                                     for &op in seq_ops(word) {
@@ -3047,6 +3398,18 @@ impl CmdProcessor {
                 targets
             }
         };
+        if let Some(act) = vis_act(word) {
+            for &v in &vis {
+                self.engine_state.vis_do(VisOp::Act(v, act));
+                if act == VisAct::Start {
+                    self.note_vis_started(v);
+                }
+            }
+        }
+        // (the engine has nothing to do)
+        if list.is_some() && !vis.is_empty() && targets.is_empty() && proc_cmds.is_empty() {
+            return Ok(());
+        }
         // `start all` and `stop all` bring every paused seq back
         if list.is_none() && matches!(word, ActionWord::Start | ActionWord::Stop) {
             let paused: Vec<ProcId> = self
@@ -3129,6 +3492,12 @@ impl CmdProcessor {
     /// then every clock but `main`. Tracks stay. What a waiting line will
     /// make isn't there to remove.
     fn remove_all(&mut self, out: &mut Out) {
+        let vis: Vec<VisId> = (self.engine_state.vis_list().iter())
+            .map(|v| v.id)
+            .collect();
+        for v in vis {
+            self.engine_state.vis_do(VisOp::Remove(v));
+        }
         let es = &self.engine_state;
         let there = |id: AnyId| es.staging || !es.is_pending(id);
         // the session's own seqs first: nothing they name is gone yet
@@ -3196,6 +3565,20 @@ impl CmdProcessor {
                 out.push(cmd);
             }
         }
+        // tunings last: the voices and groups that used them are gone
+        let es = &self.engine_state;
+        let mut tunings: Vec<_> = es
+            .tunings
+            .values()
+            .map(|t| t.id)
+            .filter(|t| es.staging || !es.is_pending(AnyId::Tuning(*t)))
+            .filter(|t| !es.hidden(AnyId::Tuning(*t)))
+            .collect();
+        tunings.sort_unstable();
+        for t in tunings {
+            let cmd = self.engine_state.remove_tuning(t);
+            out.push(cmd);
+        }
     }
 
     /// A clock, then the top-level voices and groups that follow it, each in
@@ -3256,7 +3639,8 @@ impl CmdProcessor {
             .first()
             .zip(path.last())
             .map_or_else(Span::default, |(a, b)| a.span.to(b.span));
-        match lookup(&self.engine_state, path)? {
+        let named = lookup(&self.engine_state, path)?;
+        match named {
             Named::Clock(t) if Some(t) == self.engine_state.main_id() => Err(LangErr::new(
                 Code::MainNotRemovable,
                 span,
@@ -3265,18 +3649,37 @@ impl CmdProcessor {
             .into()),
             Named::Clock(t) => self.remove_clock(t).map_err(|users| {
                 let list = describe_users(&self.engine_state, &users);
-                in_use(span, "clock", path, &list)
+                let Errs(mut errs) = in_use(span, "clock", path, &list);
+                // the removal of its users waits, but may come later or never
+                let first = leaving_users(&self.engine_state, &users);
+                if !first.is_empty()
+                    && let (Some(e), Some(clock)) = (errs.pop(), path.last())
+                {
+                    errs.push(e.with_hint(format!(
+                        "remove both on one line: ... thenif remove {} thenif remove {}",
+                        first.join(" "),
+                        clock.name
+                    )));
+                }
+                Errs(errs)
             }),
             Named::Group(g) => self.remove_group(g).map_err(|users| {
                 let list = describe_users(&self.engine_state, &users);
                 in_use(span, "group", path, &list)
             }),
             Named::Buffer(b) => Ok(self.remove_buffer_target(b)),
+            Named::Tuning(t) => Ok(self.engine_state.remove_tuning(t)),
+            // (`lower_action` does it; the engine has nothing to do)
+            Named::Vis(v) => {
+                self.engine_state.vis_do(VisOp::Remove(v));
+                Ok(Command::Batch(BatchArgs { cmds: Vec::new() }))
+            }
             Named::Seq(p) | Named::Lfo(p) | Named::Env(p) => Ok(self.remove_proc(p)),
             Named::Fx { owner, id, .. } => {
                 // an lfo that modulated it goes first, with a warning
                 let mut cmds = self.drop_lfos_of_fx(owner, id);
                 cmds.extend(self.drop_envs_of_fx(owner, id));
+                cmds.extend(self.drop_rnds_of_fx(owner, id, span)?);
                 cmds.push(self.remove_fx(owner, id));
                 Ok(Command::Batch(BatchArgs { cmds }))
             }
@@ -3335,6 +3738,7 @@ impl CmdProcessor {
                 // an lfo or env that modulated it goes first, with a warning
                 let mut cmds = self.drop_lfos_of_wave(voice, id);
                 cmds.extend(self.drop_envs_of_wave(voice, id));
+                cmds.extend(self.drop_rnds_of_wave(voice, id, span)?);
                 cmds.push(self.remove_wave(voice, id));
                 Ok(Command::Batch(BatchArgs { cmds }))
             }
@@ -3501,7 +3905,12 @@ impl CmdProcessor {
                             .into());
                         }
                     };
-                    out.push(RecvSpec::melo(voice, melo_notes(&r.items, kind_span)?));
+                    let (notes, order, stray) = melo_notes(&r.items, kind_span)?;
+                    out.push(if order == MeloOrder::Seq && stray == 0.0 {
+                        RecvSpec::melo(voice, notes)
+                    } else {
+                        RecvSpec::melo_with(voice, notes, order, stray)
+                    });
                 }
             }
         }
@@ -3707,16 +4116,86 @@ impl CmdProcessor {
     }
 }
 
-/// The notes of a `melo`: plain numbers from 0 to 127 (MIDI; 60 is no
-/// shift).
-fn melo_notes(items: &[Item], at: Span) -> Res<Vec<f32>> {
-    if items.is_empty() {
-        return Err(
-            LangErr::new(Code::MissingItem, at, "melo needs notes: melo bass 36 43").into(),
-        );
-    }
+/// What a `melo` receiver says: plain numbers from -1024 to 1024 (MIDI notes
+/// on an untuned voice, 60 is no shift; degrees on a tuned one), then the settings `order=` and `rand=`.
+fn melo_notes(items: &[Item], at: Span) -> Res<(Vec<f32>, MeloOrder, f32)> {
+    let settings_late = |span: Span| -> LangErr {
+        LangErr::new(Code::WrongType, span, "melo settings go after the notes")
+            .with_hint("melo bass 36 43 order=urn")
+    };
     let mut notes = Vec::with_capacity(items.len());
+    let mut order: Option<MeloOrder> = None;
+    let mut stray: Option<f32> = None;
+    let mut seen_setting = false;
     for item in items {
+        if let Item::Setting(id, value, over) = item {
+            if notes.is_empty() {
+                return Err(settings_late(id.span).into());
+            }
+            seen_setting = true;
+            let Some(spec) = melo_setting(&id.name) else {
+                let e = LangErr::new(
+                    Code::UnknownSetting,
+                    id.span,
+                    format!("melo has no setting '{}'", id.name),
+                )
+                .with_suggestion(&id.name, MELO_SETTINGS.iter().map(|s| s.name));
+                return Err(if e.suggestion.is_some() {
+                    e
+                } else {
+                    e.with_hint("melo takes: order, rand")
+                }
+                .into());
+            };
+            if let Some(o) = over {
+                return Err(LangErr::new(
+                    Code::WrongType,
+                    o.span,
+                    format!("{} changes at once; 'over' isn't for melo", spec.name),
+                )
+                .into());
+            }
+            let taken = match spec.name {
+                "order" => order.is_some(),
+                _ => stray.is_some(),
+            };
+            if taken {
+                return Err(wrong_type(id.span, "a setting is given once").into());
+            }
+            if let Value::Random(r) = value {
+                return Err(not_here(r.span).into());
+            }
+            if spec.name == "order" {
+                let Value::Word(w) = value else {
+                    return Err(
+                        wrong_type(id.span, "order takes one of: seq, random, urn, walk").into(),
+                    );
+                };
+                let Some(o) = MeloOrder::ALL.into_iter().find(|o| o.word() == w.name) else {
+                    return Err(LangErr::new(
+                        Code::WrongType,
+                        w.span,
+                        format!(
+                            "order takes one of: seq, random, urn, walk, not '{}'",
+                            w.name
+                        ),
+                    )
+                    .with_suggestion(&w.name, MeloOrder::ALL.iter().map(|o| o.word()))
+                    .into());
+                };
+                order = Some(o);
+            } else {
+                check_melo_value(spec, value, id.span)?;
+                let (Value::Num(n) | Value::Typed(n, _)) = value else {
+                    return Err(wrong_type(id.span, "rand takes a number from 0 to 1").into());
+                };
+                stray = Some(eval_num(n)? as f32);
+            }
+            continue;
+        }
+        if seen_setting {
+            return Err(settings_late(item_span(item)).into());
+        }
         let Item::Step(s) = item else {
             return Err(wrong_type(item_span(item), "melo takes plain note numbers").into());
         };
@@ -3724,15 +4203,28 @@ fn melo_notes(items: &[Item], at: Span) -> Res<Vec<f32>> {
             return Err(wrong_type(s.span, "a note is a plain number").into());
         }
         let n = eval_num(&s.at)?;
-        if !(0.0..=127.0).contains(&n) {
+        if !(-1024.0..=1024.0).contains(&n) {
             return Err(LangErr::new(
                 Code::OutOfRange,
                 s.span,
-                format!("a note is from 0 to 127, not {n}"),
+                format!("a note is from -1024 to 1024, not {n}"),
             )
             .into());
         }
         notes.push(n as f32);
     }
-    Ok(notes)
+    if notes.is_empty() {
+        return Err(
+            LangErr::new(Code::MissingItem, at, "melo needs notes: melo bass 36 43").into(),
+        );
+    }
+    if notes.len() > usize::from(u16::MAX) {
+        return Err(LangErr::new(
+            Code::OutOfRange,
+            at,
+            format!("a melo takes at most {} notes", u16::MAX),
+        )
+        .into());
+    }
+    Ok((notes, order.unwrap_or_default(), stray.unwrap_or(0.0)))
 }

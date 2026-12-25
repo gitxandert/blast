@@ -13,9 +13,12 @@ Usage: blast [OPTIONS] [ASSETS_DIR]
        blast server [COMMAND] [OPTIONS]   serve the web UI (blast server --help)
 
 Arguments:
-  ASSETS_DIR        folder of audio files to load (default: the crate's assets/)
+  ASSETS_DIR        folder of audio files to load (default: the crate's assets/);
+                    the same as --audio
 
 Options:
+  --audio <DIR>     folder of audio files to load, instead of ASSETS_DIR
+  --images <DIR>    folder of images for `vis` (Ctrl-V shows them)
   --device <NAME>   output device: an id or a name from --list-devices
   --list-devices    print the output devices and exit
   --script <NAME>   run a script before the prompt (checked whole first;
@@ -50,8 +53,10 @@ Options:
 /// The parsed command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
-    /// Positional; defaults to `CARGO_MANIFEST_DIR/assets`.
+    /// Positional or `--audio <dir>`; defaults to `CARGO_MANIFEST_DIR/assets`.
     pub assets_dir: PathBuf,
+    /// `--images <dir>`: where `vis` finds pictures.
+    pub images_dir: Option<PathBuf>,
     /// `--device <name>`.
     pub device: Option<String>,
     /// `--list-devices`.
@@ -106,6 +111,11 @@ impl Length {
     }
 }
 
+/// The audio folder without an argument.
+pub fn default_assets() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets"))
+}
+
 fn custom(text: &str) -> CliErr {
     CliErr::Lexopt(lexopt::Error::Custom(text.into()))
 }
@@ -138,6 +148,7 @@ impl From<lexopt::Error> for CliErr {
 /// Parses the arguments after the program name.
 pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Options, CliErr> {
     let mut assets_dir = None;
+    let mut images_dir = None;
     let mut device = None;
     let mut list_devices = false;
     let mut script = None;
@@ -154,6 +165,15 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Options, 
     let mut parser = lexopt::Parser::from_args(args);
     while let Some(arg) = parser.next()? {
         match arg {
+            Long("audio") => {
+                let dir = PathBuf::from(parser.value()?);
+                if assets_dir.replace(dir).is_some() {
+                    return Err(custom(
+                        "there is one audio folder: --audio DIR or ASSETS_DIR",
+                    ));
+                }
+            }
+            Long("images") => images_dir = Some(PathBuf::from(parser.value()?)),
             Long("device") => device = Some(parser.value()?.string()?),
             Long("list-devices") => list_devices = true,
             Long("script") => script = Some(PathBuf::from(parser.value()?)),
@@ -217,8 +237,8 @@ pub fn parse_args<I: IntoIterator<Item = OsString>>(args: I) -> Result<Options, 
     }
 
     Ok(Options {
-        assets_dir: assets_dir
-            .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets"))),
+        assets_dir: assets_dir.unwrap_or_else(default_assets),
+        images_dir,
         device,
         list_devices,
         script,
@@ -401,6 +421,77 @@ mod tests {
             args.extend_from_slice(other);
             let e = parse(&args).unwrap_err().to_string();
             assert!(e.contains("renders without a device or a prompt"), "{e}");
+        }
+    }
+
+    #[test]
+    fn vis_images_flag_sets_the_folder() {
+        // none by default
+        assert_eq!(parse(&[]).unwrap().images_dir, None);
+        assert_eq!(parse(&["samples/"]).unwrap().images_dir, None);
+        // it takes its folder, and leaves the positional one alone
+        for args in [
+            ["--images", "pics/", "samples/"],
+            ["samples/", "--images", "pics/"],
+        ] {
+            let o = parse(&args).unwrap();
+            assert_eq!(o.images_dir, Some(PathBuf::from("pics/")));
+            assert_eq!(o.assets_dir, PathBuf::from("samples/"));
+        }
+        assert_eq!(
+            parse(&["--images=pics"]).unwrap().images_dir,
+            Some(PathBuf::from("pics"))
+        );
+        assert!(matches!(
+            parse(&["--images"]),
+            Err(CliErr::Lexopt(lexopt::Error::MissingValue { .. }))
+        ));
+    }
+
+    #[test]
+    fn audio_flag_is_the_positional_folder_by_another_name() {
+        assert_eq!(
+            parse(&["--audio", "samples/"]).unwrap(),
+            parse(&["samples/"]).unwrap()
+        );
+        assert!(matches!(
+            parse(&["--audio"]),
+            Err(CliErr::Lexopt(lexopt::Error::MissingValue { .. }))
+        ));
+        // without it, `blast` alone is as before
+        assert_eq!(
+            parse(&["--images", "pics"]).unwrap().assets_dir,
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets"))
+        );
+    }
+
+    #[test]
+    fn vis_and_audio_folders_go_with_agent_script_and_export() {
+        let both = ["--audio", "samples", "--images", "pics"];
+        for with in [
+            &["--agent"][..],
+            &["--script", "a.blast"],
+            &["--export", "a.blast"],
+            &["--export", "a.blast", "out.wav"],
+        ] {
+            let o = parse(&[&both[..], with].concat()).unwrap();
+            assert_eq!(o.assets_dir, PathBuf::from("samples"), "{with:?}");
+            assert_eq!(o.images_dir, Some(PathBuf::from("pics")), "{with:?}");
+            let out = with.contains(&"out.wav").then(|| PathBuf::from("out.wav"));
+            assert_eq!(o.export_out, out, "{with:?}");
+        }
+    }
+
+    #[test]
+    fn vis_and_audio_flags_are_in_the_help() {
+        assert!(USAGE.contains("--audio"), "{USAGE}");
+        assert!(USAGE.contains("--images"), "{USAGE}");
+    }
+
+    #[test]
+    fn audio_flag_and_a_positional_folder_are_two_folders() {
+        for args in [["--audio", "a", "b"], ["b", "--audio", "a"]] {
+            assert!(parse(&args).is_err(), "{args:?}");
         }
     }
 }

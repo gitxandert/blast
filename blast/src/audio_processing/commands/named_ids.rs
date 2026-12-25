@@ -4,12 +4,13 @@
 //! names; the engine uses it to drop a waiting line whose object was
 //! removed. It allocates nothing.
 
+use crate::audio_processing::engine::fx::KeyRef;
 use crate::audio_processing::engine::{BufSource, MAX_WAVES};
 
 use super::{
     BufOp, BufferId, Command, FxOp, FxOwner, GlideRef, GroupId, GroupOp, LoadSource, ProcId,
-    ProcOp, ProcOwner, RecvSpec, TapOwner, Target, TempoId, TempoTarget, TempoUse, TrackId,
-    TrigTarget, VoiceId, WaveOp, WhenSpec,
+    ProcOp, ProcOwner, ProcSetting, RecvSpec, TapOwner, Target, TempoId, TempoTarget, TempoUse,
+    TrackId, TrigTarget, TuningId, TuningOp, VoiceId, WaveOp, WhenSpec,
 };
 
 /// An ID of any kind, as a command names it.
@@ -21,6 +22,7 @@ pub enum AnyId {
     Proc(ProcId),
     Track(TrackId),
     Buffer(BufferId),
+    Tuning(TuningId),
     /// An effect of a voice or group, by its id within the owner.
     Fx {
         owner: FxOwner,
@@ -65,15 +67,23 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
             }
         }
         Command::GroupEdit(a) => {
-            f(AnyId::Group(a.group));
+            // a move leaves whatever group the voice is in: it names none
+            if !matches!(a.op, GroupOp::Move(_)) {
+                f(AnyId::Group(a.group));
+            }
             match a.op {
-                GroupOp::Join(v) | GroupOp::Leave(v) => f(AnyId::Voice(v)),
-                GroupOp::Remove => {}
+                GroupOp::Join { voice, .. }
+                | GroupOp::Leave { voice, .. }
+                | GroupOp::Move(voice) => f(AnyId::Voice(voice)),
+                GroupOp::Remove { .. } => {}
             }
         }
         Command::GroupGain(a) => f(AnyId::Group(a.group)),
         Command::Tc(a) => f(AnyId::Tempo(a.tempo.id)),
         Command::TempoSet(a) => f(AnyId::Tempo(a.id)),
+        // one that waits is for a clock of its own that its owner leaves: if it
+        // is gone by then there is nothing to do
+        Command::TempoFree(a) if a.waits => {}
         Command::TempoFree(a) => f(AnyId::Tempo(a.id)),
         Command::TempoAssign(a) => {
             match a.target {
@@ -83,6 +93,23 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
             }
             tempo_use(&a.tempo, f);
         }
+        Command::Tuning(a) => match &a.op {
+            TuningOp::Insert { .. } | TuningOp::Set { .. } | TuningOp::Remove => {
+                f(AnyId::Tuning(a.id))
+            }
+            TuningOp::AssignVoice { voice, tuning } => {
+                f(AnyId::Voice(*voice));
+                if let Some(t) = tuning {
+                    f(AnyId::Tuning(*t));
+                }
+            }
+            TuningOp::AssignGroup { group, tuning } => {
+                f(AnyId::Group(*group));
+                if let Some(t) = tuning {
+                    f(AnyId::Tuning(*t));
+                }
+            }
+        },
         Command::Seq(a) => {
             f(AnyId::Proc(a.proc));
             owner(a.owner, f);
@@ -101,11 +128,22 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
             owner(a.owner, f);
             tempo_use(&a.tempo, f);
         }
+        Command::Rnd(a) => {
+            f(AnyId::Proc(a.proc));
+            owner(a.owner, f);
+            tempo_use(&a.tempo, f);
+        }
         Command::EnvEdit(a) => f(AnyId::Proc(a.id)),
+        Command::RndEdit(a) => {
+            f(AnyId::Proc(a.id));
+            owner(a.owner, f);
+        }
         Command::SeqRecv(a) => {
             f(AnyId::Proc(a.id));
             recv(&a.recv, f);
         }
+        // (the join goes on without it)
+        Command::ProcEdit(a) if a.op == ProcOp::KeepClock => {}
         Command::ProcEdit(a) => f(AnyId::Proc(a.id)),
         Command::Fx(a) => {
             match a.owner {
@@ -117,6 +155,14 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
                 owner: a.owner,
                 id: a.id,
             });
+            // a comp's key: the line is dropped if it is removed first
+            if let FxOp::SetRef { target, .. } = a.op {
+                match target {
+                    KeyRef::Voice { index } => f(AnyId::Voice(VoiceId(index))),
+                    KeyRef::Group { index } => f(AnyId::Group(GroupId(index))),
+                    KeyRef::None => {}
+                }
+            }
         }
         Command::Wave(a) => {
             f(AnyId::Voice(a.voice));
@@ -196,7 +242,8 @@ pub fn fm_modulator_ids(cmd: &Command, out: &mut Vec<AnyId>) {
     }
 }
 
-fn glide_ids(g: GlideRef, f: &mut impl FnMut(AnyId)) {
+/// Calls `f` with the IDs of what `g` needs to still be there.
+pub fn glide_ids(g: GlideRef, f: &mut impl FnMut(AnyId)) {
     match g {
         GlideRef::Voice { voice, .. } => f(AnyId::Voice(voice)),
         GlideRef::Group(g) => f(AnyId::Group(g)),
@@ -212,7 +259,8 @@ fn glide_ids(g: GlideRef, f: &mut impl FnMut(AnyId)) {
             f(AnyId::Voice(voice));
             f(AnyId::Wave { voice, id });
         }
-        GlideRef::Proc(p) => f(AnyId::Proc(p)),
+        GlideRef::Proc { id, .. } => f(AnyId::Proc(id)),
+        GlideRef::Object(id) => f(id),
     }
 }
 
@@ -261,13 +309,47 @@ pub fn glide_refs(cmd: &Command, out: &mut Vec<GlideRef>) {
         }
         Command::LfoEdit(a) => {
             let glides = |e: &Option<super::FeelEdit>| e.is_some_and(|e| e.frames > 0);
-            if glides(&a.depth) || glides(&a.offset) || glides(&a.freq) {
-                add(GlideRef::Proc(a.id));
+            let range = a.set.filter(|_| a.over.frames > 0).map(|set| set.setting());
+            for (edit, setting) in [
+                (&a.depth, ProcSetting::Depth),
+                (&a.offset, ProcSetting::Offset),
+                (&a.freq, ProcSetting::Freq),
+            ] {
+                if glides(edit) || range == Some(setting) {
+                    add(GlideRef::Proc { id: a.id, setting });
+                }
             }
         }
         Command::SeqEdit(a) => {
-            if a.feel.iter().flatten().any(|e| e.frames > 0) {
-                add(GlideRef::Proc(a.id));
+            for (edit, setting) in a.feel.iter().zip(ProcSetting::FEEL) {
+                if edit.is_some_and(|e| e.frames > 0) {
+                    add(GlideRef::Proc { id: a.id, setting });
+                }
+            }
+        }
+        Command::EnvEdit(a) => {
+            if a.over.frames > 0
+                && let Some(setting) = a.set.and_then(|s| s.setting())
+            {
+                add(GlideRef::Proc { id: a.id, setting });
+            }
+        }
+        // a range glide is watched on its process: every draw sets the
+        // parameter
+        Command::Rnd(a) => {
+            if a.over.is_some_and(|o| o.frames > 0) {
+                add(GlideRef::Proc {
+                    id: a.proc,
+                    setting: ProcSetting::Rnd(a.owner),
+                });
+            }
+        }
+        Command::RndEdit(a) => {
+            if a.over.frames > 0 {
+                add(GlideRef::Proc {
+                    id: a.id,
+                    setting: ProcSetting::Rnd(a.owner),
+                });
             }
         }
         Command::Batch(a) => {
@@ -275,6 +357,11 @@ pub fn glide_refs(cmd: &Command, out: &mut Vec<GlideRef>) {
                 glide_refs(c, out);
             }
         }
+        // a random value this removes can't be watched: its range glide
+        // ends here, as a set ends a plain one before the wait starts
+        Command::ProcEdit(a) if matches!(a.op, ProcOp::Remove) => out.retain(
+            |g| !matches!(g, GlideRef::Proc { id, setting: ProcSetting::Rnd(_) } if *id == a.id),
+        ),
         Command::Load(_)
         | Command::Start(_)
         | Command::Pause(_)
@@ -294,11 +381,11 @@ pub fn glide_refs(cmd: &Command, out: &mut Vec<GlideRef>) {
         | Command::TempoSet(_)
         | Command::TempoFree(_)
         | Command::TempoAssign(_)
+        | Command::Tuning(_)
         | Command::Seq(_)
         | Command::SeqRecv(_)
         | Command::Lfo(_)
         | Command::Env(_)
-        | Command::EnvEdit(_)
         | Command::ProcEdit(_)
         | Command::Buffer(_)
         | Command::BufferEdit(_)
@@ -395,14 +482,17 @@ pub fn creates_or_removes(cmd: &Command) -> bool {
         | Command::Seq(_)
         | Command::Lfo(_)
         | Command::Env(_)
+        | Command::Rnd(_)
         // a buffer takes a slot of the engine's table
         | Command::Buffer(_) => true,
+        // a tuning takes or frees an id
+        Command::Tuning(a) => matches!(a.op, TuningOp::Insert { .. } | TuningOp::Remove),
         // what waits inside it may create or remove
         Command::Schedule(a) => creates_or_removes(&a.cmd),
         Command::MarkGlides(_) | Command::SetMark(_) | Command::CancelScript(_) => false,
         // a move onto a clock of its own makes one
         Command::TempoAssign(a) => matches!(a.tempo, TempoUse::Own(_)),
-        Command::GroupEdit(a) => matches!(a.op, GroupOp::Remove),
+        Command::GroupEdit(a) => matches!(a.op, GroupOp::Remove { .. }),
         Command::ProcEdit(a) => matches!(a.op, ProcOp::Remove),
         Command::BufferEdit(a) => matches!(a.op, BufOp::Remove),
         // an insert picks the lowest free id and the chain's room; a removal
@@ -425,6 +515,7 @@ pub fn creates_or_removes(cmd: &Command) -> bool {
         | Command::SeqRecv(_)
         | Command::LfoEdit(_)
         | Command::EnvEdit(_)
+        | Command::RndEdit(_)
         | Command::SetTaps(_)
         | Command::SetSource(_)
         | Command::Quit(_) => false,
@@ -465,6 +556,10 @@ pub fn created_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
             f(AnyId::Proc(a.proc));
             own(&a.tempo, f);
         }
+        Command::Rnd(a) => {
+            f(AnyId::Proc(a.proc));
+            own(&a.tempo, f);
+        }
         Command::Fx(a) => {
             if matches!(a.op, FxOp::Insert { .. }) {
                 f(AnyId::Fx {
@@ -474,6 +569,11 @@ pub fn created_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
             }
         }
         Command::Buffer(a) => f(AnyId::Buffer(BufferId(a.slot))),
+        Command::Tuning(a) => {
+            if matches!(a.op, TuningOp::Insert { .. }) {
+                f(AnyId::Tuning(a.id));
+            }
+        }
         Command::AddTrack(a) => f(AnyId::Track(a.id)),
         Command::Wave(a) => {
             if matches!(a.op, WaveOp::Insert { .. }) {
@@ -507,6 +607,7 @@ pub fn created_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
         | Command::SeqRecv(_)
         | Command::LfoEdit(_)
         | Command::EnvEdit(_)
+        | Command::RndEdit(_)
         | Command::ProcEdit(_)
         | Command::BufferEdit(_)
         | Command::SetTaps(_)
@@ -523,79 +624,6 @@ pub fn creates_id(cmd: &Command, id: AnyId) -> bool {
     let mut found = false;
     created_ids(cmd, &mut |made| found |= made == id);
     found
-}
-
-/// Adds to `out` the objects `cmd` itself makes, removes or moves by name, not those
-/// in the entries it holds: the key under which the mirror files what a
-/// waiting statement did (PKb2). Written out for every variant.
-pub fn effect_ids(cmd: &Command, out: &mut Vec<AnyId>) {
-    match cmd {
-        Command::Load(a) => out.push(AnyId::Voice(a.voice)),
-        Command::Unload(a) => out.push(AnyId::Voice(a.voice)),
-        Command::Group(a) => out.push(AnyId::Group(a.group)),
-        Command::GroupEdit(a) => match a.op {
-            GroupOp::Remove => out.push(AnyId::Group(a.group)),
-            // a voice moving in or out of a group is filed under the voice
-            GroupOp::Join(v) | GroupOp::Leave(v) => out.push(AnyId::Voice(v)),
-        },
-        Command::Tc(a) => out.push(AnyId::Tempo(a.tempo.id)),
-        Command::TempoFree(a) => out.push(AnyId::Tempo(a.id)),
-        Command::Seq(a) => out.push(AnyId::Proc(a.proc)),
-        Command::Lfo(a) => out.push(AnyId::Proc(a.proc)),
-        Command::Env(a) => out.push(AnyId::Proc(a.proc)),
-        Command::ProcEdit(a) => {
-            if matches!(a.op, ProcOp::Remove) {
-                out.push(AnyId::Proc(a.id));
-            }
-        }
-        Command::Fx(a) => {
-            if matches!(a.op, FxOp::Insert { .. } | FxOp::Remove) {
-                out.push(AnyId::Fx {
-                    owner: a.owner,
-                    id: a.id,
-                });
-            }
-        }
-        Command::Wave(a) => {
-            if matches!(a.op, WaveOp::Insert { .. } | WaveOp::Remove) {
-                out.push(AnyId::Wave {
-                    voice: a.voice,
-                    id: a.id,
-                });
-            }
-        }
-        Command::Batch(a) => {
-            for c in &a.cmds {
-                effect_ids(c, out);
-            }
-        }
-        Command::Start(_)
-        | Command::Pause(_)
-        | Command::Resume(_)
-        | Command::Stop(_)
-        | Command::SetParam(_)
-        | Command::SetMode(_)
-        | Command::SetTrack(_)
-        | Command::SetShifters(_)
-        | Command::AddTrack(_)
-        | Command::DropTrack(_)
-        | Command::GroupGain(_)
-        | Command::TempoSet(_)
-        | Command::TempoAssign(_)
-        | Command::SeqEdit(_)
-        | Command::SeqRecv(_)
-        | Command::LfoEdit(_)
-        | Command::EnvEdit(_)
-        | Command::Buffer(_)
-        | Command::BufferEdit(_)
-        | Command::SetTaps(_)
-        | Command::SetSource(_)
-        | Command::Schedule(_)
-        | Command::MarkGlides(_)
-        | Command::SetMark(_)
-        | Command::CancelScript(_)
-        | Command::Quit(_) => {}
-    }
 }
 
 /// Whether `cmd` (or an entry in it) changes something the mirror can't
@@ -627,13 +655,16 @@ pub fn cannot_stage(cmd: &Command) -> bool {
         | Command::Tc(_)
         | Command::TempoSet(_)
         | Command::TempoFree(_)
+        | Command::Tuning(_)
         | Command::Seq(_)
         | Command::SeqEdit(_)
         | Command::SeqRecv(_)
         | Command::Lfo(_)
         | Command::LfoEdit(_)
         | Command::Env(_)
+        | Command::Rnd(_)
         | Command::EnvEdit(_)
+        | Command::RndEdit(_)
         | Command::ProcEdit(_)
         | Command::SetTaps(_)
         | Command::SetSource(_)

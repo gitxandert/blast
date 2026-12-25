@@ -4,26 +4,40 @@
 //! and relations that follow the parent are left out; steps print 1-based.
 //! Wave 5 adds what it builds (voice settings, receivers) to this file.
 
+use std::path::Path;
+
 use super::ast::{Ident, PitchUnit};
 use super::errors::{LangErr, Span};
 use super::names::{Named, fx_language_kind, lookup};
 use super::schema::{db_to_linear, kind_word, pitch_semitones};
 use crate::audio_processing::blast_time::blast_time::TempoUnit;
 use crate::audio_processing::commands::procs::env::curve_word;
+use crate::audio_processing::commands::procs::rnd::RndRepr;
+use crate::audio_processing::commands::procs::seq::MeloOrder;
 use crate::audio_processing::commands::reprs::{DEFAULT_PERIOD, EngineState, MAIN};
-use crate::audio_processing::commands::track::engine_rate;
+use crate::audio_processing::commands::track::{engine_rate, resolve_track_path};
+use crate::audio_processing::commands::tuning::{
+    Bare, DEFAULT_PERIOD as DEFAULT_TUNING_PERIOD, DEFAULT_ROOT as DEFAULT_TUNING_ROOT, TuningSrc,
+};
 use crate::audio_processing::commands::{
     AnyId, BufferRepr, Bypass, CmdErr, CmdProcessor, CmdResult, DEFAULT_TABLE_FRAMES,
-    DEFAULT_TABLE_SLICES, FxOwner, FxRepr, GroupId, LenSpec, PacketRepr, ProcId, ProcOwner,
-    RecvSpec, ResampleMode, SeqStep, ShiftMode, TempoId, TempoLink, TrigTarget, VoiceId, VoiceRepr,
-    VoiceSrc, WaveFrom, WaveRepr,
+    DEFAULT_TABLE_SLICES, FxOwner, FxRepr, GroupId, KeyTarget, LenSpec, PacketRepr, ProcId,
+    ProcOwner, RecvSpec, ResampleMode, SeqStep, ShiftMode, TempoId, TempoLink, TrigTarget,
+    TuningId, TuningRepr, VisMode, VisRepr, VoiceId, VoiceRepr, VoiceSrc, WaveFrom, WaveRepr,
 };
 use crate::audio_processing::engine::default_bounce;
 use crate::audio_processing::engine::fx::{defaults, own_settings, spec};
 use crate::audio_processing::engine::shift::default_window;
 use crate::audio_processing::engine::{BufSource, ChoirMode, LoopMode, VoiceParam};
 use crate::audio_processing::engine::{WaveParam, WaveShape, wave_defaults};
-use crate::audio_processing::processes::{EnvCurve, LfoShape};
+use crate::audio_processing::processes::{Draw, EnvCurve, LfoShape, LfoTarget};
+
+/// The text a random value was written as, for the parameter `target`.
+fn rnd_text<'a>(rnds: &[&'a RndRepr], target: LfoTarget) -> Option<&'a str> {
+    rnds.iter()
+        .find(|r| r.target == target)
+        .map(|r| r.text.as_str())
+}
 
 /// The default rate of `main` (G2); `state` omits it.
 const MAIN_BPM: f32 = 120.0;
@@ -152,7 +166,7 @@ fn gain_text(g: f32) -> String {
 
 /// ` name=value` for each setting that isn't at its default, in schema
 /// order (gain in decibels when that reads better; `slice` counts from 1).
-fn voice_settings_text(r: &VoiceRepr) -> String {
+fn voice_settings_text(r: &VoiceRepr, rnds: &[&RndRepr]) -> String {
     let param = |p: VoiceParam| r.params[p.index()];
     let mut out = String::new();
     let mut put = |name: &str, value: String| out.push_str(&format!(" {name}={value}"));
@@ -165,7 +179,10 @@ fn voice_settings_text(r: &VoiceRepr) -> String {
         VoiceParam::Start,
         VoiceParam::End,
     ] {
-        if param(p) != p.default_value() {
+        // a random value is printed as written, whatever its first draw was
+        if let Some(text) = rnd_text(rnds, LfoTarget::Voice(p)) {
+            put(p.name(), text.to_string());
+        } else if param(p) != p.default_value() {
             let text = match p {
                 VoiceParam::Pitch => pitch_text(param(p)),
                 VoiceParam::Gain => gain_text(param(p)),
@@ -182,7 +199,9 @@ fn voice_settings_text(r: &VoiceRepr) -> String {
         put("loop", word.into());
     }
     for p in [VoiceParam::LoopStart, VoiceParam::LoopEnd] {
-        if param(p) != p.default_value() {
+        if let Some(text) = rnd_text(rnds, LfoTarget::Voice(p)) {
+            put(p.name(), text.to_string());
+        } else if param(p) != p.default_value() {
             put(p.name(), param(p).to_string());
         }
     }
@@ -237,7 +256,7 @@ fn voice_settings_text(r: &VoiceRepr) -> String {
 
 /// `filter lo type=hp cutoff=800`: an effect with the settings that differ
 /// from the defaults, in schema order (gain and base through `gain_text`).
-fn fx_line(f: &FxRepr) -> String {
+fn fx_line(f: &FxRepr, rnds: &[&RndRepr]) -> String {
     let mut out = format!("{} {}", kind_word(fx_language_kind(f.kind)), f.name);
     let defaults = defaults(f.kind.ty);
     if f.kind.variant != 0
@@ -246,10 +265,17 @@ fn fx_line(f: &FxRepr) -> String {
         out.push_str(&format!(" type={word}"));
     }
     for (i, s) in own_settings(f.kind.ty).iter().enumerate() {
-        if f.params[i] != defaults[i] {
-            let value = match s.db {
-                true => gain_text(f.params[i]),
-                false => f.params[i].to_string(),
+        let target = LfoTarget::Fx {
+            id: f.id,
+            param: i as u8,
+        };
+        if let Some(text) = rnd_text(rnds, target) {
+            out.push_str(&format!(" {}={text}", s.name));
+        } else if f.params[i] != defaults[i] {
+            let value = match (s.db, s.ms) {
+                (true, _) => gain_text(f.params[i]),
+                (_, true) => format!("{}ms", f.params[i]),
+                _ => f.params[i].to_string(),
             };
             out.push_str(&format!(" {}={value}", s.name));
         }
@@ -274,7 +300,8 @@ impl EngineState {
             .map(|m| m.name.as_str())
             .collect();
         let fm = (!names.is_empty()).then(|| names.join("+"));
-        let mut out = wave_line(w, fm.as_deref());
+        let rnds = self.rnds_of(ProcOwner::Voice(r.id));
+        let mut out = wave_line(w, fm.as_deref(), &rnds);
         if w.shape != WaveShape::Table {
             return out;
         }
@@ -409,7 +436,7 @@ impl EngineState {
 
 // the part of a wave line that doesn't need the mirror (`fm`: the name of its
 // modulator, if it has one a script can write)
-fn wave_line(w: &WaveRepr, fm: Option<&str>) -> String {
+fn wave_line(w: &WaveRepr, fm: Option<&str>, rnds: &[&RndRepr]) -> String {
     let mut out = format!("wave {}", w.name);
     if w.shape != WaveShape::Sine {
         out.push_str(&format!(" shape={}", w.shape.name()));
@@ -426,6 +453,13 @@ fn wave_line(w: &WaveRepr, fm: Option<&str>) -> String {
         WaveParam::Fb,
     ] {
         let v = w.params[p.index()];
+        let random = rnd_text(
+            rnds,
+            LfoTarget::Wave {
+                id: w.id,
+                param: p.index() as u8,
+            },
+        );
         // a position means something to a table only; in ratio mode the
         // frequency is the ratio, which is always said (it is the mode)
         let shown = match p {
@@ -434,7 +468,9 @@ fn wave_line(w: &WaveRepr, fm: Option<&str>) -> String {
             WaveParam::Ratio => w.ratio_mode,
             _ => v != defaults[p.index()],
         };
-        if shown {
+        if let Some(text) = random {
+            out.push_str(&format!(" {}={text}", p.name()));
+        } else if shown {
             let text = match p {
                 WaveParam::Gain => gain_text(v),
                 WaveParam::Ratio if w.ratio_text.is_some() => {
@@ -484,6 +520,39 @@ impl EngineState {
         lines
     }
 
+    /// `pads.c sidechain=kick tap=pre` for each effect of `v` that listens
+    /// to something, or keeps a `tap=pre`: written by path, after every voice
+    /// exists.
+    fn fx_key_lines(&self, v: VoiceId) -> Vec<String> {
+        let Some(name) = self.display_name(v) else {
+            return Vec::new();
+        };
+        if self.voice_hidden(v) {
+            return Vec::new();
+        }
+        self.key_lines(&name, &self.voices[&v].fx)
+    }
+
+    // the same for a list of effects under `name`
+    fn key_lines(&self, name: &str, fx: &[FxRepr]) -> Vec<String> {
+        fx.iter()
+            .filter_map(|f| {
+                let mut line = format!("{name}.{}", f.name);
+                if let Some(t) = f.sidechain {
+                    let target = match t {
+                        KeyTarget::Voice(v) => self.name_of(AnyId::Voice(v)),
+                        KeyTarget::Group(g) => self.name_of(AnyId::Group(g)),
+                    };
+                    line.push_str(&format!(" sidechain={target}"));
+                }
+                if f.tap_pre {
+                    line.push_str(" tap=pre");
+                }
+                (f.sidechain.is_some() || f.tap_pre).then_some(line)
+            })
+            .collect()
+    }
+
     // the same for a list of effects under `name`
     fn bypass_lines(name: &str, fx: &[FxRepr]) -> Vec<String> {
         fx.iter()
@@ -506,12 +575,12 @@ impl EngineState {
         }
         let r = self.procs.get(&p)?;
         let l = r.lfo.as_ref()?;
-        let mut out = format!(
-            "lfo {} to={} depth={}",
-            r.name,
-            l.target_text,
-            depth_text(&l.target_text, l.depth)
-        );
+        // a random setting is printed as it was written
+        let depth = match l.depth_text.is_empty() {
+            true => depth_text(&l.target_text, l.depth),
+            false => l.depth_text.clone(),
+        };
+        let mut out = format!("lfo {} to={} depth={depth}", r.name, l.target_text);
         if !l.freq_text.is_empty() {
             out.push_str(&format!(" freq={}", l.freq_text));
         }
@@ -525,7 +594,9 @@ impl EngineState {
             };
             out.push_str(&format!(" shape={word}"));
         }
-        if l.offset != 0.0 {
+        if !l.offset_text.is_empty() {
+            out.push_str(&format!(" offset={}", l.offset_text));
+        } else if l.offset != 0.0 {
             out.push_str(&format!(" offset={}", l.offset));
         }
         if l.phase != 0.0 {
@@ -552,8 +623,11 @@ impl EngineState {
                 out.push_str(&format!(" {name}={text}"));
             }
         }
-        if e.shape.sustain != 1.0 {
-            out.push_str(&format!(" sustain={}", e.shape.sustain));
+        match e.shape.sustain {
+            Draw::Fix(v) if v != 1.0 => out.push_str(&format!(" sustain={v}")),
+            Draw::Fix(_) => {}
+            // a random one, as written
+            _ => out.push_str(&format!(" sustain={}", e.text.sustain)),
         }
         if !e.text.hold.is_empty() && e.text.hold != "retrigger" {
             out.push_str(&format!(" hold={}", e.text.hold));
@@ -564,11 +638,18 @@ impl EngineState {
         if e.target_text != "gain" {
             out.push_str(&format!(" to={}", e.target_text));
         }
-        if e.depth != 1.0 {
-            out.push_str(&format!(" depth={}", depth_text(&e.target_text, e.depth)));
+        match e.shape.depth {
+            Draw::Fix(v) if v != 1.0 => {
+                out.push_str(&format!(" depth={}", depth_text(&e.target_text, v)));
+            }
+            Draw::Fix(_) => {}
+            _ => out.push_str(&format!(" depth={}", e.text.depth)),
         }
         if e.shape.curve != EnvCurve::Exp {
             out.push_str(&format!(" curve={}", curve_word(e.shape.curve)));
+        }
+        if let Some(seed) = e.seed {
+            out.push_str(&format!(" seed={seed}"));
         }
         Some(out)
     }
@@ -713,7 +794,8 @@ impl EngineState {
         if r.period != DEFAULT_PERIOD {
             out.push_str(&format!(" in {}", r.period));
         }
-        out.push_str(&voice_settings_text(r));
+        out.push_str(&voice_settings_text(r, &self.rnds_of(ProcOwner::Voice(v))));
+        out.push_str(&self.own_tuning_text(r.tuning));
         if r.source == VoiceSrc::Waves {
             let waves: Vec<String> = self
                 .writable_waves(r)
@@ -731,9 +813,13 @@ impl EngineState {
         if r.period != DEFAULT_PERIOD {
             out.push_str(&format!(" in {}", r.period));
         }
-        if r.gain != 1.0 {
+        let rnds = self.rnds_of(ProcOwner::Group(g));
+        if let Some(text) = rnd_text(&rnds, LfoTarget::Voice(VoiceParam::Gain)) {
+            out.push_str(&format!(" gain={text}"));
+        } else if r.gain != 1.0 {
             out.push_str(&format!(" gain={}", gain_text(r.gain)));
         }
+        out.push_str(&self.own_tuning_text(r.tuning));
         // the group's own seqs follow its members in the block; the ones
         // with a pipe of their own come after every voice (`owner_extras`),
         // since the pipe may name a voice that isn't printed yet
@@ -743,7 +829,7 @@ impl EngineState {
             .filter(|&&p| self.plain_seq(p))
             .filter_map(|&p| self.seq_text(p, None))
             .collect();
-        let mut fx: Vec<String> = r.fx.iter().map(fx_line).collect();
+        let mut fx: Vec<String> = r.fx.iter().map(|f| fx_line(f, &rnds)).collect();
         // after the effects: an lfo may target one
         fx.extend(self.lfo_lines(ProcOwner::Group(g)));
         if !r.members.is_empty() || !seqs.is_empty() || !fx.is_empty() {
@@ -785,9 +871,22 @@ impl EngineState {
                     "trig {}",
                     self.groups.get(g).map_or("", |g| g.name.as_str())
                 ),
-                RecvSpec::Melo { target, notes, .. } => {
+                RecvSpec::Melo {
+                    target,
+                    notes,
+                    order,
+                    stray,
+                    ..
+                } => {
                     let notes: Vec<String> = notes.iter().map(|n| n.to_string()).collect();
-                    format!("melo {} {}", voice(target), notes.join(" "))
+                    let mut line = format!("melo {} {}", voice(target), notes.join(" "));
+                    if *order != MeloOrder::Seq {
+                        line.push_str(&format!(" order={}", order.word()));
+                    }
+                    if *stray > 0.0 {
+                        line.push_str(&format!(" rand={stray}"));
+                    }
+                    line
                 }
             })
             .collect();
@@ -921,7 +1020,8 @@ impl EngineState {
         if let ProcOwner::Voice(v) = owner
             && let Some(r) = self.voices.get(&v)
         {
-            lines.extend(r.fx.iter().map(fx_line));
+            let rnds = self.rnds_of(owner);
+            lines.extend(r.fx.iter().map(|f| fx_line(f, &rnds)));
             // a voice of waves only writes them in its own statement
             if r.source != VoiceSrc::Waves {
                 lines.extend(self.writable_waves(r).map(|w| self.wave_line(r, w)));
@@ -963,6 +1063,7 @@ impl EngineState {
         };
         let mut lines = Vec::new();
         lines.extend(Self::bypass_lines(&group.name, &group.fx));
+        lines.extend(self.key_lines(&group.name, &group.fx));
         lines.extend(self.lfo_bypass_lines(ProcOwner::Group(g), &group.name));
         for &p in group.procs.values() {
             let in_packet = self.procs.get(&p).is_some_and(|r| r.packet.is_some());
@@ -1003,7 +1104,16 @@ impl EngineState {
         tracks
             .into_iter()
             .map(|(name, src)| {
-                let mut line = format!("track {} from {}", quoted(name), quoted(&src.written));
+                // written from an audio folder that isn't it any more: in full
+                let home = std::env::var_os("HOME");
+                let from = match resolve_track_path(self.assets_dir(), &src.written, home) {
+                    path if path == src.path => src.written.clone(),
+                    _ => std::path::absolute(&src.path)
+                        .unwrap_or_else(|_| src.path.clone())
+                        .to_string_lossy()
+                        .into_owned(),
+                };
+                let mut line = format!("track {} from {}", quoted(name), quoted(&from));
                 if let Some(f) = &src.format {
                     line.push_str(&format!(" format={f}"));
                 }
@@ -1016,6 +1126,33 @@ impl EngineState {
                 line
             })
             .collect()
+    }
+
+    /// `tuning t19 edo=19`: the source as typed, then a period and a root
+    /// that aren't the defaults.
+    fn tuning_line(t: &TuningRepr) -> String {
+        let mut out = format!("tuning {}", t.name);
+        match &t.source {
+            TuningSrc::Edo(n) => out.push_str(&format!(" edo={n}")),
+            src => {
+                if let Some((word, items)) = src.list_text() {
+                    out.push_str(&format!(" {word}={}", quoted(&items)));
+                }
+            }
+        }
+        if t.period != DEFAULT_TUNING_PERIOD {
+            out.push_str(&format!(" period={}", t.period.text(Bare::Ratio)));
+        }
+        if t.root != DEFAULT_TUNING_ROOT {
+            out.push_str(&format!(" root={}", t.root.text(Bare::Ratio)));
+        }
+        out
+    }
+
+    /// ` tuning=NAME`, if the voice or group has a tuning of its own.
+    fn own_tuning_text(&self, own: Option<TuningId>) -> String {
+        own.and_then(|t| self.tuning_by_id(t))
+            .map_or_else(String::new, |t| format!(" tuning={}", t.name))
     }
 
     fn clock_line(&self, t: TempoId, name: &str) -> Option<String> {
@@ -1084,8 +1221,95 @@ impl EngineState {
             .collect()
     }
 
+    /// The images folder and the vis objects. One made from a folder that was
+    /// the images folder before is found there again.
+    fn vis_lines(&self) -> Vec<String> {
+        let folder = |dir: &Path| format!("images from {}", quoted(&dir.to_string_lossy()));
+        let mut lines = Vec::new();
+        let mut dir: Option<&Path> = None;
+        for v in self.vis_list() {
+            if dir != Some(&v.dir) {
+                dir = Some(&v.dir);
+                lines.push(folder(&v.dir));
+            }
+            lines.push(self.vis_line(v));
+            lines.extend(Self::morph_line(v));
+        }
+        if let Some(now) = self.images_dir()
+            && dir != Some(now)
+        {
+            lines.push(folder(now));
+        }
+        lines
+    }
+
+    fn vis_line(&self, v: &VisRepr) -> String {
+        let mut out = format!("vis {} from {}", v.name, quoted(&v.source));
+        if Some(v.tempo) != self.main_id()
+            && let Some(c) = self.clock_name(v.tempo)
+        {
+            out.push_str(&format!(" on {c}"));
+        }
+        if v.period != DEFAULT_PERIOD {
+            out.push_str(&format!(" in {}", v.period));
+        }
+        if v.mode == VisMode::Ascii {
+            out.push_str(" mode=ascii");
+        }
+        if !v.color {
+            out.push_str(" color=no");
+        }
+        out
+    }
+
+    fn morph_line(v: &VisRepr) -> Option<String> {
+        let m = v.morph?;
+        let mut out = format!("morph {} every={} over={}", v.name, m.every, m.over);
+        let plain = blast_vis::morph::Morph::default();
+        if m.look.curve != plain.curve {
+            out.push_str(&format!(" curve={}", m.look.curve.name()));
+        }
+        if m.look.pattern != plain.pattern {
+            out.push_str(&format!(" pattern={}", m.look.pattern.name()));
+        }
+        let d = m.look.disorder;
+        for (name, share) in [
+            ("scatter", d.scatter),
+            ("stutter", d.stutter),
+            ("glitch", d.glitch),
+            ("scramble", d.scramble),
+        ] {
+            if share != 0.0 {
+                out.push_str(&format!(" {name}={share}"));
+            }
+        }
+        Some(out)
+    }
+
+    /// The mirror without the effects, waves and packets that a waiting line
+    /// will make (REQ-163). The other kinds are left out where they are
+    /// printed.
+    fn without_unmade(&self) -> EngineState {
+        let mut made = self.clone();
+        for (&voice, v) in &mut made.voices {
+            let owner = FxOwner::Voice(voice);
+            v.fx.retain(|f| !self.is_pending(AnyId::Fx { owner, id: f.id }));
+            v.waves
+                .retain(|w| !self.is_pending(AnyId::Wave { voice, id: w.id }));
+        }
+        for (&group, g) in &mut made.groups {
+            let owner = FxOwner::Group(group);
+            g.fx.retain(|f| !self.is_pending(AnyId::Fx { owner, id: f.id }));
+        }
+        made.packets.retain(|p, _| !self.packet_pending(*p));
+        made
+    }
+
     fn state_all(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
+        for dir in &self.audio_dirs {
+            lines.push(format!("audio from {}", quoted(&dir.to_string_lossy())));
+        }
 
         // clocks: main when it isn't the default, then the others
         let mut clocks: Vec<(&String, &TempoId)> = self
@@ -1104,6 +1328,15 @@ impl EngineState {
                 lines.push(line);
             }
         }
+
+        // tunings next: voices and groups name them
+        let mut tunings: Vec<&TuningRepr> = self
+            .tunings
+            .values()
+            .filter(|t| !self.is_pending(AnyId::Tuning(t.id)))
+            .collect();
+        tunings.sort_by_key(|t| t.id);
+        lines.extend(tunings.into_iter().map(Self::tuning_line));
 
         // tracks first: the voices read them
         lines.extend(self.track_lines());
@@ -1134,6 +1367,7 @@ impl EngineState {
             lines.extend(self.seqs_text(v));
             lines.extend(self.table_notes(v));
             lines.extend(self.fx_bypass_lines(v));
+            lines.extend(self.fx_key_lines(v));
             lines.extend(self.lfo_bypass_lines_of(v));
         }
         for &g in &groups {
@@ -1141,6 +1375,7 @@ impl EngineState {
         }
         lines.extend(self.buffer_source_lines());
         lines.extend(self.session_lines());
+        lines.extend(self.vis_lines());
 
         if lines.is_empty() {
             return "# nothing here yet".to_string();
@@ -1163,6 +1398,7 @@ impl EngineState {
                 let mut parts: Vec<String> = self.voice_text(v).into_iter().collect();
                 parts.extend(self.seqs_text(v));
                 parts.extend(self.fx_bypass_lines(v));
+                parts.extend(self.fx_key_lines(v));
                 parts.extend(self.lfo_bypass_lines_of(v));
                 Some(parts.join("\n"))
             }
@@ -1196,12 +1432,14 @@ impl EngineState {
                 ..
             } => self.groups.get(&g).and_then(|owner| {
                 let f = owner.fx.iter().find(|f| f.id == id)?;
-                let mut parts = vec![format!("{} {{ {} }}", owner.name, fx_line(f))];
+                let rnds = self.rnds_of(ProcOwner::Group(g));
+                let mut parts = vec![format!("{} {{ {} }}", owner.name, fx_line(f, &rnds))];
                 parts.extend(
                     Self::bypass_lines(&owner.name, &owner.fx)
                         .into_iter()
                         .filter(|l| l.ends_with(&format!(".{}", f.name))),
                 );
+                parts.extend(self.key_lines(&owner.name, std::slice::from_ref(f)));
                 Some(parts.join("\n"))
             }),
             Named::Fx {
@@ -1210,12 +1448,16 @@ impl EngineState {
                 ..
             } => self.voices.get(&v).and_then(|owner| {
                 let f = owner.fx.iter().find(|f| f.id == id)?;
-                let mut parts = vec![format!("{} {{ {} }}", owner.name, fx_line(f))];
+                let rnds = self.rnds_of(ProcOwner::Voice(v));
+                let mut parts = vec![format!("{} {{ {} }}", owner.name, fx_line(f, &rnds))];
                 parts.extend(
                     self.fx_bypass_lines(v)
                         .into_iter()
                         .filter(|l| l.ends_with(&format!(".{}", f.name))),
                 );
+                if let Some(name) = self.display_name(v) {
+                    parts.extend(self.key_lines(&name, std::slice::from_ref(f)));
+                }
                 Some(parts.join("\n"))
             }),
             Named::Wave { voice, id } => self.voices.get(&voice).and_then(|owner| {
@@ -1253,6 +1495,11 @@ impl EngineState {
                 }
             }),
             Named::Packet(k) => self.packets.get(&k).map(|pk| self.packet_text(pk)),
+            Named::Tuning(t) => self.tuning_by_id(t).map(Self::tuning_line),
+            Named::Vis(v) => self.vis_by_id(v).map(|v| {
+                let morph = Self::morph_line(v).map(|m| format!("\n{m}"));
+                self.vis_line(v) + &morph.unwrap_or_default()
+            }),
             Named::Buffer(b) => self.buffer_by_id(b).map(|r| {
                 let mut parts = vec![self.buffer_line(r)];
                 parts.extend(
@@ -1297,12 +1544,13 @@ impl CmdProcessor {
 
     pub(super) fn state_text(&self, path: Option<&[Ident]>) -> Result<String, LangErr> {
         let es = &self.engine_state;
+        let made = es.without_unmade();
         let Some(path) = path else {
-            return Ok(es.state_all());
+            return Ok(made.state_all());
         };
         let named = lookup(es, path)?;
         let name = path.last().map_or("", |i| i.name.as_str());
-        Ok(es.state_named(named, name))
+        Ok(made.state_named(named, name))
     }
 }
 

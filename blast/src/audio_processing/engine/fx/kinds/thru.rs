@@ -1,7 +1,7 @@
 //! A test-only effect: a pass-through with one setting, `amt`. It proves that
 //! adding an effect is this file and one line in `fx_kinds!`.
 
-use super::{Effect, FxSpec, FxType};
+use super::{Effect, FxCtx, FxSpec, FxType};
 use crate::audio_processing::commands::lang::schema::{
     FX_GAIN, FX_MIX, SettingSpec, SettingType, setting,
 };
@@ -38,5 +38,5 @@ impl Effect for Thru {
         Thru
     }
 
-    fn run(&mut self, _variant: u8, _p: &[f32], _frame: &mut [f32], _sr: f32) {}
+    fn run(&mut self, _variant: u8, _p: &[f32], _frame: &mut [f32], _ctx: &FxCtx) {}
 }

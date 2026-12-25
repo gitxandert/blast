@@ -3,17 +3,29 @@
 //! actions (`pause`, `stop`, …) and `remove` are in `lower_action` and
 //! `remove_target`, as for a seq.
 
+use super::random::{lower_draw, value_text};
 use super::*;
 use crate::audio_processing::commands::procs::lfo::{LfoChange, NewLfo};
 use crate::audio_processing::engine::WaveParam;
 use crate::audio_processing::engine::fx::{own_settings, param_of};
-use crate::audio_processing::processes::{LfoRate, LfoShape, LfoTarget};
+use crate::audio_processing::processes::{Draw, LfoDraws, LfoRate, LfoShape, LfoTarget, RangeOver};
 
 /// The speed an lfo statement asked for: the rate, and the text `state`
 /// prints for it.
 struct Speed {
+    /// For a random speed: its kind, with the first bound.
     rate: LfoRate,
     text: String,
+    /// `Fix` of the rate's number, or what is drawn each cycle.
+    draw: Draw<f32>,
+}
+
+fn fixed_speed(rate: LfoRate, text: String) -> Speed {
+    Speed {
+        rate,
+        text,
+        draw: Draw::Fix(rate.value()),
+    }
 }
 
 fn shape_of(word: &str) -> LfoShape {
@@ -49,6 +61,35 @@ pub(super) fn periods_of(text: &str) -> Option<f64> {
         return Some(1.0);
     }
     text.parse().ok()
+}
+
+/// A random speed written in bare periods (`pick(1, 2)`, `rand(0.5, 2, 0.5)`),
+/// drawn over cycle lengths of `period` ticks each; `None` for any other.
+pub(super) fn random_periods(text: &str, period: u32) -> Option<Draw<f32>> {
+    let (word, rest) = text.split_once('(')?;
+    let nums: Option<Vec<f64>> = rest
+        .strip_suffix(')')?
+        .split(", ")
+        .map(|n| n.parse().ok())
+        .collect();
+    let ticks: Vec<f32> = nums?
+        .iter()
+        .map(|n| (n * f64::from(period)) as f32)
+        .collect();
+    match (word, ticks.as_slice()) {
+        ("pick", v) => Draw::pick(v),
+        ("rand", [a, b]) => Some(Draw::Range {
+            lo: a.min(*b),
+            hi: a.max(*b),
+            step: None,
+        }),
+        ("rand", [a, b, step]) => Some(Draw::Range {
+            lo: a.min(*b),
+            hi: a.max(*b),
+            step: Some(*step),
+        }),
+        _ => None,
+    }
 }
 
 // the value a restated setting changes to, if it differs from `now`
@@ -163,34 +204,85 @@ impl CmdProcessor {
         }
     }
 
-    /// The speed a `freq=` value asks for, on `owner`.
+    /// The speed a `freq=` value asks for, on `owner`. A random one is
+    /// drawn each cycle: all its values are the same kind (rates, or cycle
+    /// lengths).
     fn lfo_speed(&self, value: &Value, owner: ProcOwner, at: Span) -> Res<Speed> {
+        let Value::Random(r) = value else {
+            return self.lfo_speed_one(value, owner, at);
+        };
+        // a step is a difference in the number the lfo holds (hz, or ticks),
+        // which a time length isn't
+        if let RandomKind::Rand {
+            lo,
+            hi,
+            step: Some(step),
+        } = &r.kind
+            && [lo, hi, step].iter().any(|v| {
+                matches!(
+                    v,
+                    Value::Duration(
+                        _,
+                        DurUnit::S | DurUnit::Ms | DurUnit::Us | DurUnit::Ns | DurUnit::Frames
+                    )
+                )
+            })
+        {
+            return Err(wrong_type(
+                r.span,
+                "a stepped rand on freq is in hz, beats or bare periods, not a time",
+            )
+            .into());
+        }
+        let mut kind: Option<bool> = None;
+        let mut one = |v: &Value| -> Res<f32> {
+            let s = self.lfo_speed_one(v, owner, at)?;
+            let clock = is_clock(s.rate);
+            if *kind.get_or_insert(clock) != clock {
+                return Err(LangErr::new(
+                    Code::WrongType,
+                    r.span,
+                    "freq can't mix a rate (hz, ms, …) and a cycle length (periods, b) in one rand/pick",
+                )
+                .into());
+            }
+            Ok(s.rate.value())
+        };
+        let draw = lower_draw(value, &mut one)?;
+        let first = draw.bounds().0;
+        Ok(Speed {
+            rate: if kind == Some(true) {
+                LfoRate::Clock { ticks: first }
+            } else {
+                LfoRate::Hz(first)
+            },
+            text: value_text(value)?,
+            draw,
+        })
+    }
+
+    // the speed one plain value asks for
+    fn lfo_speed_one(&self, value: &Value, owner: ProcOwner, at: Span) -> Res<Speed> {
         match value {
             Value::Num(n) => {
                 let v = eval_num(n)?;
                 let ticks = v * f64::from(self.lfo_owner_period(owner));
-                Ok(Speed {
-                    rate: LfoRate::Clock {
+                Ok(fixed_speed(
+                    LfoRate::Clock {
                         ticks: ticks as f32,
                     },
-                    text: format!("{v}"),
-                })
+                    format!("{v}"),
+                ))
             }
             Value::Duration(n, unit) => {
                 let v = eval_num(n)?;
                 let text = format!("{v}{}", unit_text(*unit));
                 let secs = match unit {
                     DurUnit::Ticks => {
-                        return Ok(Speed {
-                            rate: LfoRate::Clock { ticks: v as f32 },
-                            text,
-                        });
+                        return Ok(fixed_speed(LfoRate::Clock { ticks: v as f32 }, text));
                     }
                     DurUnit::Hz => {
-                        return Ok(Speed {
-                            rate: LfoRate::Hz(v as f32),
-                            text,
-                        });
+                        return Ok(fixed_speed(LfoRate::Hz(v as f32), text));
                     }
                     DurUnit::S => v,
                     DurUnit::Ms => v / 1e3,
@@ -207,10 +299,7 @@ impl CmdProcessor {
                     )
                     .into());
                 }
-                Ok(Speed {
-                    rate: LfoRate::Hz(hz as f32),
-                    text,
-                })
+                Ok(fixed_speed(LfoRate::Hz(hz as f32), text))
             }
             _ => Err(wrong_type(at, "freq takes a rate or a cycle length").into()),
         }
@@ -290,19 +379,34 @@ impl CmdProcessor {
         }
         let checked = check_items(schema(Kind::Lfo), &name.name, &o.items, creating, o.span)?;
 
-        // the settings that were written
-        let num = |s: &str| -> Res<Option<f32>> {
-            match checked.setting(s).map(|c| c.value) {
-                Some(Value::Num(n)) => Ok(Some(eval_num(n)? as f32)),
+        // the settings that were written; depth and offset may be
+        // `rand(…)`/`pick(…)` (the text of a random one is kept, for `state`)
+        let plain = |v: &Value| -> Res<f32> {
+            Ok(match v {
+                Value::Num(n) => eval_num(n)? as f32,
                 // a depth on pitch: semitones (7st) or cents (50c)
-                Some(Value::Pitch(n, unit)) => {
-                    let st = pitch_semitones(eval_num(n)?, *unit);
-                    Ok(st.map(|v| v as f32))
+                Value::Pitch(n, unit) => {
+                    pitch_semitones(eval_num(n)?, *unit).map_or(0.0, |v| v as f32)
                 }
-                _ => Ok(None),
+                _ => 0.0,
+            })
+        };
+        let num = |s: &str| -> Res<Option<(Draw<f32>, String)>> {
+            let Some(c) = checked.setting(s) else {
+                return Ok(None);
+            };
+            if !matches!(c.value, Value::Random(_) | Value::Num(_) | Value::Pitch(..)) {
+                return Ok(None);
             }
+            let draw = lower_draw(c.value, &mut |v| plain(v))?;
+            let text = match c.value {
+                Value::Random(_) => value_text(c.value)?,
+                _ => String::new(),
+            };
+            Ok(Some((draw, text)))
         };
         let (depth, offset, phase) = (num("depth")?, num("offset")?, num("phase")?);
+        let phase = phase.map(|p| p.0.bounds().0);
         let shape = match checked.setting("shape").map(|c| c.value) {
             Some(Value::Word(w)) => Some(shape_of(&w.name)),
             _ => None,
@@ -337,30 +441,38 @@ impl CmdProcessor {
         };
 
         let Some(id) = existing else {
-            let (Some((target, target_text)), Some(depth)) = (target, depth) else {
+            let (Some((target, target_text)), Some((depth_draw, depth_text))) = (target, depth)
+            else {
                 // check_items said so already
                 return Err(wrong_type(o.span, "an lfo needs to= and depth=").into());
             };
             let (tempo, link) = self.lfo_clock(owner, o.span)?;
-            let (rate, freq_text) = match speed {
-                Some(s) => (s.rate, s.text),
-                None => (
-                    LfoRate::Clock {
-                        ticks: self.lfo_owner_period(owner) as f32,
-                    },
-                    String::new(),
-                ),
+            let (rate, freq_text, freq) = match speed {
+                Some(s) => (s.rate, s.text, s.draw),
+                None => {
+                    let ticks = self.lfo_owner_period(owner) as f32;
+                    (LfoRate::Clock { ticks }, String::new(), Draw::Fix(ticks))
+                }
             };
+            let (offset_draw, offset_text) =
+                offset.unwrap_or_else(|| (Draw::Fix(0.0), String::new()));
             let new = NewLfo {
                 shape: shape.unwrap_or(LfoShape::Sine),
                 target,
                 target_text,
-                depth,
-                offset: offset.unwrap_or(0.0),
+                depth: depth_draw.bounds().0,
+                offset: offset_draw.bounds().0,
                 phase: phase.unwrap_or(0.0),
                 seed,
                 rate,
                 freq_text,
+                draws: LfoDraws {
+                    depth: depth_draw,
+                    offset: offset_draw,
+                    freq,
+                },
+                depth_text,
+                offset_text,
             };
             let cmd = self
                 .make_lfo(owner, &name.name, &new, tempo, link)
@@ -377,14 +489,48 @@ impl CmdProcessor {
         let glide_of = |name: &str| -> Res<Glide> {
             Ok(Glide::of(checked.setting(name).and_then(|s| s.over))?)
         };
-        let frames = |cp: &CmdProcessor, g: Glide| cp.proc_glide_frames(id, g, period, o.span);
+        let frames = |cp: &CmdProcessor, g: Glide| {
+            cp.proc_glide_frames(id, g, period, o.span)
+                .map(|f| (f, g.curve))
+        };
+
+        // the frames of a drawn setting's range glide
+        let range_over = |name: &str| -> Res<RangeOver> {
+            let (frames, curve) = frames(self, glide_of(name)?)?;
+            Ok(RangeOver { frames, curve })
+        };
 
         let mut change = LfoChange::default();
-        if let Some(v) = changed(depth, repr.depth) {
-            change.depth = Some((v, frames(self, glide_of("depth")?)?));
+        // a drawn setting: a new text is a change, drawn again from the next
+        // cycle. A fixed value after a drawn one is a change even when the
+        // number is the same, and glides from the value it has now.
+        if let Some((d, text)) = depth {
+            let drawn = !repr.depth_text.is_empty();
+            let v = d.bounds().0;
+            if d.fixed().is_some() && (drawn || v != repr.depth) {
+                let (f, c) = frames(self, glide_of("depth")?)?;
+                change.depth = Some((v, f, c));
+            }
+            if (drawn || !text.is_empty()) && text != repr.depth_text {
+                if d.fixed().is_none() {
+                    change.draw_over[0] = range_over("depth")?;
+                }
+                change.depth_draw = Some((d, text));
+            }
         }
-        if let Some(v) = changed(offset, repr.offset) {
-            change.offset = Some((v, frames(self, glide_of("offset")?)?));
+        if let Some((d, text)) = offset {
+            let drawn = !repr.offset_text.is_empty();
+            let v = d.bounds().0;
+            if d.fixed().is_some() && (drawn || v != repr.offset) {
+                let (f, c) = frames(self, glide_of("offset")?)?;
+                change.offset = Some((v, f, c));
+            }
+            if (drawn || !text.is_empty()) && text != repr.offset_text {
+                if d.fixed().is_none() {
+                    change.draw_over[1] = range_over("offset")?;
+                }
+                change.offset_draw = Some((d, text));
+            }
         }
         if let Some(v) = changed(phase, repr.phase) {
             change.phase = Some(v);
@@ -406,7 +552,7 @@ impl CmdProcessor {
         if let Some(s) = speed {
             let glide = glide_of("freq")?;
             let same_kind = is_clock(s.rate) == is_clock(repr.rate);
-            if !same_kind && glide != Glide::Instant {
+            if !same_kind && !glide.is_instant() {
                 return Err(LangErr::new(
                     Code::WrongType,
                     checked.setting("freq").map_or(o.span, |c| c.span),
@@ -414,14 +560,33 @@ impl CmdProcessor {
                 )
                 .into());
             }
-            if !same_kind {
+            let drawn = repr.draws.freq.fixed().is_none();
+            let random = s.draw.fixed().is_none();
+            if random {
+                // drawn from the next cycle; the other kind starts over
+                if !same_kind {
+                    change.rate = Some(s.rate);
+                }
+                if !same_kind || s.text != repr.freq_text {
+                    change.draw_over[2] = range_over("freq")?;
+                    change.freq_draw = Some(s.draw);
+                    change.freq_text = Some(s.text);
+                }
+            } else if !same_kind {
                 change.rate = Some(s.rate);
                 change.freq_text = Some(s.text);
-            } else if s.rate != repr.rate {
+                if drawn {
+                    change.freq_draw = Some(s.draw);
+                }
+            } else if s.rate != repr.rate || drawn {
+                if drawn {
+                    change.freq_draw = Some(s.draw);
+                }
                 let value = match s.rate {
                     LfoRate::Hz(v) | LfoRate::Clock { ticks: v } => v,
                 };
-                change.freq = Some((value, frames(self, glide)?));
+                let (f, c) = frames(self, glide)?;
+                change.freq = Some((value, f, c));
                 change.freq_text = Some(s.text);
             } else if s.text != repr.freq_text {
                 // another way to write the same speed
@@ -437,7 +602,10 @@ impl CmdProcessor {
             && change.target.is_none()
             && change.freq.is_none()
             && change.rate.is_none()
-            && change.freq_text.is_none();
+            && change.freq_text.is_none()
+            && change.depth_draw.is_none()
+            && change.offset_draw.is_none()
+            && change.freq_draw.is_none();
         if nothing_new {
             out.warn_unchanged(o.span, &format!("'{}'", name.name));
             return Ok(false);

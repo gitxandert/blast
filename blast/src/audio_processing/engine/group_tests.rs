@@ -1,5 +1,6 @@
 use super::*;
 use crate::audio_processing::blast_time::sample_rate;
+use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::test_util::{
     ctx, gid, pcm, render, render_i16, run, setup, setup_with, to_i16, track, vid,
 };
@@ -1181,4 +1182,34 @@ fn bus_mix_with_more_channels_doesnt_panic() {
     c.render(&mut out, 2);
     // the members mixed into the group's bus, which reached the first channel
     assert!(out.chunks(2).all(|f| f[0] > 0.0));
+}
+
+#[test]
+fn group_gain_takes_a_curve() {
+    sample_rate::set(48000);
+    let (mut cp, mut c) = setup(1, vec![track("kick", 1, 16)]);
+    boot(&mut cp, &mut c);
+    run(&mut cp, &mut c, "voice kick from \"kick\"");
+    run(&mut cp, &mut c, "group g { kick }");
+    run(&mut cp, &mut c, "start g");
+    let gain = |c: &Conductor| c.groups.get(0).unwrap().state.gain;
+    run(&mut cp, &mut c, "g gain=0 over 1000f exp");
+    assert_eq!(gain(&c), 1.0);
+    let curve = Curve::Exp(4.0);
+    let mut done = 0;
+    for at in [250, 500, 750] {
+        render_i16(&mut c, 1, at - done);
+        done = at;
+        let want = 1.0 - curve.at(at as f32 / 1000.0);
+        assert!((gain(&c) - want).abs() < 1e-6, "at {at}: {}", gain(&c));
+    }
+    render_i16(&mut c, 1, 250);
+    assert_eq!(gain(&c), 0.0);
+    // a straight line is a quarter of the way at a quarter
+    run(&mut cp, &mut c, "g gain=1");
+    run(&mut cp, &mut c, "g gain=0 over 1000f");
+    render_i16(&mut c, 1, 250);
+    assert!((gain(&c) - 0.75).abs() < 1e-5, "{}", gain(&c));
+    render_i16(&mut c, 1, 750);
+    assert_eq!(gain(&c), 0.0);
 }

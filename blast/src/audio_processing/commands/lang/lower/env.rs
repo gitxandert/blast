@@ -3,23 +3,14 @@
 //! `remove` are in `lower_action` and `remove_target`, as for a seq. The
 //! target rules are the lfo's.
 
-use super::lfo::unit_text;
+use super::random::{lower_draw, value_text};
 use super::*;
+use crate::audio_processing::commands::ProcSetting;
 use crate::audio_processing::commands::procs::env::{EnvChange, EnvText, NewEnv};
-use crate::audio_processing::processes::{EnvCurve, EnvShape, LfoTarget};
+use crate::audio_processing::processes::{Draw, EnvCurve, EnvShape, LfoTarget, RangeOver};
 
 // the default target
 const GAIN: LfoTarget = LfoTarget::Voice(VoiceParam::Gain);
-
-/// A duration as it was written: `200ms`, `0.5`.
-fn dur_text(value: &Value) -> Res<String> {
-    Ok(match value {
-        Value::Num(n) => format!("{}", eval_num(n)?),
-        Value::Duration(n, unit) => format!("{}{}", eval_num(n)?, unit_text(*unit)),
-        Value::Word(w) => w.name.clone(),
-        _ => String::new(),
-    })
-}
 
 fn curve_of(word: &str) -> EnvCurve {
     match word {
@@ -124,31 +115,47 @@ impl CmdProcessor {
         }
         let checked = check_items(schema(Kind::Env), &name.name, &o.items, creating, o.span)?;
 
-        // the settings that were written
-        let num = |s: &str| -> Res<Option<f32>> {
-            match checked.setting(s).map(|c| c.value) {
-                Some(Value::Num(n)) => Ok(Some(eval_num(n)? as f32)),
-                // a depth on pitch: semitones (7st) or cents (50c)
-                Some(Value::Pitch(n, unit)) => {
-                    let st = pitch_semitones(eval_num(n)?, *unit);
-                    Ok(st.map(|v| v as f32))
+        // the settings that were written; each may be `rand(…)`/`pick(…)`
+        // (the text of a random one is kept as written, for `state`)
+        let seed = match checked.setting("seed").map(|c| c.value) {
+            Some(Value::Num(n)) => Some(eval_num(n)? as u64),
+            _ => None,
+        };
+        // a number, or a depth on pitch in semitones (7st) or cents (50c)
+        let mut plain = |v: &Value| -> Res<f32> {
+            Ok(match v {
+                Value::Num(n) => eval_num(n)? as f32,
+                Value::Pitch(n, unit) => {
+                    pitch_semitones(eval_num(n)?, *unit).map_or(0.0, |v| v as f32)
                 }
-                _ => Ok(None),
-            }
+                _ => 0.0,
+            })
+        };
+        let mut num = |s: &str| -> Res<Option<(Draw<f32>, String)>> {
+            let Some(c) = checked.setting(s) else {
+                return Ok(None);
+            };
+            let draw = lower_draw(c.value, &mut plain)?;
+            let text = match draw.fixed() {
+                Some(_) => String::new(),
+                None => value_text(c.value)?,
+            };
+            Ok(Some((draw, text)))
         };
         let (sustain, depth) = (num("sustain")?, num("depth")?);
         let curve = match checked.setting("curve").map(|c| c.value) {
             Some(Value::Word(w)) => Some(curve_of(&w.name)),
             _ => None,
         };
-        // frames and text of a duration setting
-        let dur = |s: &str| -> Res<Option<(u32, String)>> {
+        // draw and text of a duration setting
+        let dur = |s: &str| -> Res<Option<(Draw<u32>, String)>> {
             let Some(c) = checked.setting(s) else {
                 return Ok(None);
             };
+            let mut frames = |v: &Value| self.env_frames(v, owner, c.span);
             Ok(Some((
-                self.env_frames(c.value, owner, c.span)?,
-                dur_text(c.value)?,
+                lower_draw(c.value, &mut frames)?,
+                value_text(c.value)?,
             )))
         };
         let (attack, decay, release) = (dur("attack")?, dur("decay")?, dur("release")?);
@@ -156,7 +163,10 @@ impl CmdProcessor {
         let hold = match checked.setting("hold") {
             Some(c) => Some(match c.value {
                 Value::Word(_) => (None, "retrigger".to_string()),
-                v => (Some(self.env_frames(v, owner, c.span)?), dur_text(v)?),
+                v => {
+                    let mut frames = |v: &Value| self.env_frames(v, owner, c.span);
+                    (Some(lower_draw(v, &mut frames)?), value_text(v)?)
+                }
             }),
             None => None,
         };
@@ -182,27 +192,43 @@ impl CmdProcessor {
         )?;
 
         // what an env being made starts from, or what a restated one is now
-        let (now_shape, now_text, now_target, now_depth) = match existing {
+        let (now_shape, now_text, now_target) = match existing {
             Some(id) => {
                 let r = self.engine_state.procs[&id].env.clone().unwrap_or_else(|| {
                     unreachable!("checked above that the process is an env");
                 });
-                (r.shape, r.text, (r.target, r.target_text), r.depth)
+                (r.shape, r.text, (r.target, r.target_text))
             }
             None => (
                 EnvShape {
-                    attack: 0,
-                    decay: 0,
-                    sustain: 1.0,
+                    attack: Draw::Fix(0),
+                    decay: Draw::Fix(0),
+                    sustain: Draw::Fix(1.0),
                     hold: None,
-                    release: 0,
+                    release: Draw::Fix(0),
+                    depth: Draw::Fix(1.0),
                     curve: EnvCurve::Exp,
                 },
                 EnvText::default(),
                 (GAIN, "gain".to_string()),
-                1.0,
             ),
         };
+
+        // `over` on a hold needs a length to glide to, and one to glide from
+        if let Some(c) = checked.setting("hold")
+            && let Some(o) = c.over
+        {
+            if matches!(c.value, Value::Word(_)) {
+                return Err(wrong_type(o.span, "hold=retrigger can't glide").into());
+            }
+            if existing.is_some() && now_shape.hold.is_none() {
+                return Err(
+                    wrong_type(o.span, "hold=retrigger has no length to glide from")
+                        .with_hint("set a hold length first")
+                        .into(),
+                );
+            }
+        }
 
         let mut shape = now_shape;
         let mut text = now_text.clone();
@@ -218,18 +244,24 @@ impl CmdProcessor {
         if let Some((f, t)) = hold {
             (shape.hold, text.hold) = (f, t);
         }
-        shape.sustain = sustain.unwrap_or(shape.sustain);
+        if let Some((f, t)) = sustain {
+            (shape.sustain, text.sustain) = (f, t);
+        }
+        if let Some((f, t)) = depth {
+            (shape.depth, text.depth) = (f, t);
+        }
         shape.curve = curve.unwrap_or(shape.curve);
         let (target_now, target_text) = target.clone().unwrap_or(now_target.clone());
-        let depth_now = depth.unwrap_or(now_depth);
 
         // on gain the depth is a mix toward silence
-        if target_now == GAIN && !(0.0..=1.0).contains(&depth_now) {
+        let (dmin, dmax) = shape.depth.bounds();
+        if target_now == GAIN && (dmin < 0.0 || dmax > 1.0) {
             let span = checked.setting("depth").map_or(o.span, |c| c.span);
+            let bad = if dmin < 0.0 { dmin } else { dmax };
             return Err(LangErr::new(
                 Code::OutOfRange,
                 span,
-                format!("depth on gain is between 0 and 1, not {depth_now}"),
+                format!("depth on gain is between 0 and 1, not {bad}"),
             )
             .with_hint("elsewhere an env adds depth times its level (to=pitch depth=12)")
             .into());
@@ -241,12 +273,12 @@ impl CmdProcessor {
                 text,
                 target: target_now,
                 target_text,
-                depth: depth_now,
+                seed,
             };
-            if shape.attack == 0
-                && shape.decay == 0
-                && shape.sustain == 1.0
-                && (shape.hold.is_none() || shape.release == 0)
+            if shape.attack == Draw::Fix(0)
+                && shape.decay == Draw::Fix(0)
+                && shape.sustain == Draw::Fix(1.0)
+                && (shape.hold.is_none() || shape.release == Draw::Fix(0))
             {
                 out.warns.push(LangErr::new(
                     Code::ChangesNothing,
@@ -267,6 +299,23 @@ impl CmdProcessor {
 
         // restated: only what differs from the env's values changes
         let mut change = EnvChange::default();
+        let period = self.lfo_owner_period(owner);
+        for (name, setting) in [
+            ("attack", ProcSetting::Attack),
+            ("decay", ProcSetting::Decay),
+            ("sustain", ProcSetting::Sustain),
+            ("hold", ProcSetting::Hold),
+            ("release", ProcSetting::Release),
+            ("depth", ProcSetting::EnvDepth),
+        ] {
+            if let Some(o) = checked.setting(name).and_then(|c| c.over) {
+                let glide = Glide::of(Some(o))?;
+                change.over[setting.slot()] = RangeOver {
+                    frames: self.proc_glide_frames(id, glide, period, o.span)?,
+                    curve: glide.curve,
+                };
+            }
+        }
         if shape != now_shape {
             change.shape = Some(shape);
         }
@@ -279,9 +328,11 @@ impl CmdProcessor {
             // the same target, spelled another way: only the text changes
             change.target_text = Some(target_text);
         }
-        if depth_now != now_depth {
-            change.depth = Some(depth_now);
-        }
+        let now_seed = self.engine_state.procs[&id]
+            .env
+            .as_ref()
+            .and_then(|r| r.seed);
+        change.seed = seed.filter(|s| now_seed != Some(*s));
         if change.is_empty() {
             out.warn_unchanged(o.span, &format!("'{}'", name.name));
             return Ok(false);

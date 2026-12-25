@@ -6,5 +6,6 @@ mod group;
 mod process;
 mod tempo;
 mod track;
+mod tuning;
 mod voice;
 mod wave;

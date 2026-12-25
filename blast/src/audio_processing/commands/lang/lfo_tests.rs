@@ -5,7 +5,7 @@ use crate::audio_processing::blast_time::sample_rate;
 use crate::audio_processing::commands::testing::*;
 use crate::audio_processing::commands::*;
 use crate::audio_processing::engine::VoiceParam;
-use crate::audio_processing::processes::{LfoRate, LfoShape, LfoTarget};
+use crate::audio_processing::processes::{LfoRate, LfoSet, LfoShape, LfoTarget};
 use crate::audio_processing::test_util::{pcm, render, run, setup, track};
 use crate::file_parsing::decode_helpers::AudioFile;
 
@@ -510,6 +510,205 @@ fn state_round_trip_lfo() {
     assert!(cp.state(Some("kick.q")).unwrap().contains("stop kick.q"));
 }
 
+// ---- random settings (RNDd) ----
+
+fn first_err(cp: &mut CmdProcessor, line: &str) -> super::LangErr {
+    lerr(cp, line).remove(0)
+}
+
+#[test]
+fn lfo_random_lowers_and_keeps_text() {
+    let mut cp = session();
+    let args = lfo_args(lok(
+        &mut cp,
+        "kick { lfo wob to=pan depth=rand(0.2, 0.8) freq=pick(1b, 2b, 4b) offset=rand(-0.2, 0.2, 0.1) seed=4 }",
+    ));
+    assert_eq!(args.draws.depth.bounds(), (0.2, 0.8));
+    assert_eq!(args.draws.freq.bounds(), (1.0, 4.0));
+    assert_eq!(args.draws.offset.bounds(), (-0.2, 0.2));
+    assert!(matches!(args.rate, LfoRate::Clock { .. }));
+    let r = lfo_of(&cp, "kick", "wob");
+    assert_eq!(r.depth_text, "rand(0.2, 0.8)");
+    assert_eq!(r.freq_text, "pick(1b, 2b, 4b)");
+    // rand(…) in hz is the other kind
+    let args = lfo_args(lok(
+        &mut cp,
+        "kick { lfo hz to=gain depth=0.1 freq=rand(0.5hz, 2hz) }",
+    ));
+    assert!(matches!(args.rate, LfoRate::Hz(_)));
+    assert_eq!(args.draws.freq.bounds(), (0.5, 2.0));
+}
+
+#[test]
+fn lfo_random_with_over_refused() {
+    let mut cp = session();
+    lok(&mut cp, "kick { lfo wob to=pan depth=0.5 }");
+    for line in [
+        "kick.wob depth=(rand(0.2, 0.8) over 2b)",
+        "kick.wob depth=pick(0.2, 0.8) over 2b",
+        "kick.wob freq=(pick(1b, 2b) every 4b)",
+        "kick.wob offset=(rand(0, 1) every 1b over 1b)",
+    ] {
+        let e = first_err(&mut cp, line);
+        assert!(
+            matches!(e.code, Code::RandomNotHere | Code::WrongType),
+            "{line}: {e:?}"
+        );
+    }
+    let e = first_err(&mut cp, "kick.wob depth=(rand(0.2, 0.8) every 1b)");
+    assert_eq!(e.code, Code::RandomNotHere);
+    assert_eq!(
+        e.suggestion.as_deref(),
+        Some("an lfo draws once per cycle: drop every/over")
+    );
+}
+
+#[test]
+fn lfo_random_freq_kinds_dont_mix() {
+    let mut cp = session();
+    for line in [
+        "kick { lfo a to=pan depth=1 freq=pick(1b, 2hz) }",
+        "kick { lfo a to=pan depth=1 freq=rand(1b, 2hz) }",
+        "kick { lfo a to=pan depth=1 freq=pick(1, 2hz) }",
+        "kick { lfo a to=pan depth=1 freq=rand(250ms, 1b) }",
+    ] {
+        let e = first_err(&mut cp, line);
+        assert_eq!(e.code, Code::WrongType, "{line}: {e:?}");
+    }
+    // times are rates; a stepped rand on a time isn't
+    lok(
+        &mut cp,
+        "kick { lfo a to=pan depth=1 freq=pick(250ms, 500ms) }",
+    );
+    let e = first_err(
+        &mut cp,
+        "kick { lfo b to=pan depth=1 freq=rand(250ms, 1s, 250ms) }",
+    );
+    assert_eq!(e.code, Code::WrongType);
+}
+
+#[test]
+fn lfo_random_not_on_phase_shape_to() {
+    let mut cp = session();
+    lok(&mut cp, "kick { lfo wob to=pan depth=0.5 }");
+    for line in [
+        "kick.wob phase=rand(0, 1)",
+        "kick.wob shape=pick(sine, saw)",
+        "kick.wob to=pick(pan, gain)",
+        "kick.wob seed=rand(1, 9)",
+    ] {
+        let e = first_err(&mut cp, line);
+        assert_eq!(e.code, Code::RandomNotHere, "{line}: {e:?}");
+    }
+}
+
+#[test]
+fn lfo_random_edits() {
+    use crate::audio_processing::processes::Draw;
+    let mut cp = session();
+    lok(&mut cp, "kick { lfo wob to=pan depth=0.5 freq=2b }");
+    // fixed -> random: one draw, no glide
+    let e = edit_args(lok(&mut cp, "kick.wob depth=rand(0.2, 0.8)"));
+    assert!(matches!(e.set, Some(LfoSet::Depth(_))));
+    assert!(e.depth.is_none());
+    // the same text again changes nothing
+    let out = local(&mut cp, "kick.wob depth=rand(0.2, 0.8)");
+    assert!(out.contains("W101"), "{out}");
+    // random -> random with new text
+    let e = edit_args(lok(&mut cp, "kick.wob depth=rand(0.3, 0.9)"));
+    assert!(matches!(e.set, Some(LfoSet::Depth(_))));
+    // random -> fixed: glides from where it is, even to the first bound
+    let e = edit_args(lok(&mut cp, "kick.wob depth=0.3 over 2b"));
+    assert_eq!(e.set, Some(LfoSet::Depth(Draw::Fix(0.3))));
+    let d = e.depth.unwrap();
+    assert_eq!(d.value, 0.3);
+    assert!(d.frames > 0);
+    assert_eq!(lfo_of(&cp, "kick", "wob").depth_text, "");
+    // several at once are a batch, one setting each
+    match lok(
+        &mut cp,
+        "kick.wob depth=pick(1, 2) offset=rand(0, 1) freq=pick(1b, 2b)",
+    ) {
+        Command::Batch(b) => assert_eq!(b.cmds.len(), 3),
+        other => panic!("expected a Batch, got a {}", name_of(&other)),
+    }
+    // a random freq of the other kind starts the cycle over
+    let e = edit_args(lok(&mut cp, "kick.wob freq=pick(1hz, 2hz)"));
+    assert!(matches!(e.rate, Some(LfoRate::Hz(_))));
+    // and back to a fixed one
+    let e = edit_args(lok(&mut cp, "kick.wob freq=3hz"));
+    assert_eq!(e.set, Some(LfoSet::Freq(Draw::Fix(3.0))));
+    assert_eq!(e.freq.unwrap().value, 3.0);
+}
+
+#[test]
+fn lfo_random_freq_follows_period() {
+    let mut cp = session();
+    // kick's period is 4 beats
+    let args = lfo_args(lok(
+        &mut cp,
+        "kick { lfo b depth=1 to=gain freq=pick(1, 2) }",
+    ));
+    assert_eq!(args.draws.freq.bounds(), (4.0, 8.0));
+    let cmd = lok(&mut cp, "kick in 2");
+    let sets = |c: Command| -> Vec<LfoSet> {
+        match c {
+            Command::LfoEdit(e) => e.set.into_iter().collect(),
+            Command::Batch(b) => b
+                .cmds
+                .into_iter()
+                .flat_map(|c| match c {
+                    Command::LfoEdit(e) => e.set,
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let found = sets(cmd);
+    assert!(
+        found
+            .iter()
+            .any(|s| matches!(s, LfoSet::Freq(d) if d.bounds() == (2.0, 4.0))),
+        "{found:?}"
+    );
+    assert_eq!(lfo_of(&cp, "kick", "b").draws.freq.bounds(), (2.0, 4.0));
+    // a state round trip reloads the same draws
+    let text = cp.state(None).unwrap();
+    assert!(text.contains("freq=pick(1, 2)"), "{text}");
+    let mut fresh = lang_processor();
+    lok(&mut fresh, &text);
+    assert_eq!(lfo_of(&fresh, "kick", "b").draws.freq.bounds(), (2.0, 4.0));
+    // beats don't follow the period
+    lok(&mut cp, "kick { lfo c depth=1 to=pan freq=pick(1b, 2b) }");
+    lok(&mut cp, "kick in 3");
+    assert_eq!(lfo_of(&cp, "kick", "c").draws.freq.bounds(), (1.0, 2.0));
+}
+
+#[test]
+fn state_prints_random_lfo_as_written() {
+    let mut cp = session();
+    lok(
+        &mut cp,
+        "kick { lfo wob to=pan depth=rand(0.2, 0.8) freq=pick(1b, 2b, 4b) offset=rand(-0.2, 0.2, 0.1) seed=4 }",
+    );
+    let text = cp.state(None).unwrap();
+    assert!(
+        text.contains(
+            "lfo wob to=pan depth=rand(0.2, 0.8) freq=pick(1b, 2b, 4b) offset=rand(-0.2, 0.2, 0.1) seed=4"
+        ),
+        "{text}"
+    );
+    let mut fresh = lang_processor();
+    lok(&mut fresh, &text);
+    assert_eq!(fresh.state(None).unwrap(), text);
+    // back to a fixed one
+    lok(&mut cp, "kick.wob depth=0.5 offset=0");
+    let text = cp.state(None).unwrap();
+    assert!(text.contains("depth=0.5 freq=pick(1b, 2b, 4b)"), "{text}");
+    assert!(!text.contains("offset="), "{text}");
+}
+
 // ---- the engine, end to end ----
 
 const SR_FRAMES: usize = 4800;
@@ -774,7 +973,7 @@ fn depth_on_pitch_takes_semitones_and_cents() {
         Command::Env(a) => a,
         _ => panic!("not an Env"),
     };
-    assert_eq!(args.depth, 7.0);
+    assert_eq!(args.shape.depth.fixed(), Some(7.0));
     // but not on another target, and a ratio is no depth
     assert_eq!(
         lerr(&mut cp, "kick { lfo q depth=7st to=pan }")[0].code,

@@ -1,6 +1,6 @@
 //! The drive: `tanh(g·x) / tanh(g)` saturation.
 
-use super::{Effect, FxSpec, FxType};
+use super::{Effect, FxCtx, FxSpec, FxType};
 use crate::audio_processing::commands::lang::schema::{
     FX_GAIN, FX_MIX, SettingSpec, SettingType, setting,
 };
@@ -60,7 +60,7 @@ impl Effect for Drive {
         }
     }
 
-    fn run(&mut self, _variant: u8, p: &[f32], frame: &mut [f32], _sr: f32) {
+    fn run(&mut self, _variant: u8, p: &[f32], frame: &mut [f32], _ctx: &FxCtx) {
         let db = p[0];
         if db != self.db {
             self.db = db;

@@ -3,7 +3,7 @@
 //! setting, type or range come from here, where the kind is known.
 
 use super::ast::*;
-use super::errors::{Code, LangErr, Span};
+use super::errors::{Code, LangErr, Span, not_here};
 use crate::audio_processing::engine::fx::spec;
 
 /// The type and range of a setting's value.
@@ -26,6 +26,8 @@ pub enum SettingType {
     /// A bare number is ticks; `b` is ticks too; `s`, `ms`, `us`, `ns` and
     /// `f` are converted with the object's clock.
     Ticks,
+    /// Beats (`2b`) or periods (a bare number): a morph has no other unit.
+    Beats,
     /// The speed of an lfo: a bare number (cycle length in periods), `b`,
     /// `s`, `ms`, `us`, `ns` or `f` (a cycle length), or `hz` (cycles a
     /// second, 0.001..=200).
@@ -46,6 +48,9 @@ pub enum SettingType {
     Bool,
     /// A quoted string.
     Str,
+    /// A tuning's period or root: a ratio (`3/2`, `1.5x`), cents (`700c`),
+    /// semitones (`7st`), Hz (`220hz`) or a note (`a3`).
+    Interval,
 }
 
 /// One `name=value` setting of a kind.
@@ -63,6 +68,12 @@ pub struct SettingSpec {
     pub glides: bool,
     /// Whether it takes decibels (`-6db`) as well as a linear number.
     pub db: bool,
+    /// Whether it is a time in milliseconds: a bare number is ms, and `5ms`
+    /// or `0.2s` are accepted.
+    pub ms: bool,
+    /// Whether it takes `rand(…)`/`pick(…)` (RND): drawn when the setting is
+    /// used, not when the line is read.
+    pub random: bool,
 }
 
 /// Whether a relation or positional item is allowed.
@@ -125,31 +136,31 @@ pub struct ActionSpec {
 pub const ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         word: "start",
-        takes: "voices, groups, clocks, seqs, `all`",
+        takes: "voices, groups, clocks, seqs, vis, `all`",
         doc: "plays from the top (a clock: everything on it)",
         built: None,
     },
     ActionSpec {
         word: "stop",
-        takes: "voices, groups, clocks, seqs, `all`",
+        takes: "voices, groups, clocks, seqs, vis, `all`",
         doc: "stops and rewinds",
         built: None,
     },
     ActionSpec {
         word: "pause",
-        takes: "voices, groups, clocks, seqs, `all`",
+        takes: "voices, groups, clocks, seqs, vis, `all`",
         doc: "holds in place",
         built: None,
     },
     ActionSpec {
         word: "resume",
-        takes: "voices, groups, clocks, seqs, `all`",
+        takes: "voices, groups, clocks, seqs, vis, `all`",
         doc: "continues after pause",
         built: None,
     },
     ActionSpec {
         word: "remove",
-        takes: "voices, groups, clocks, seqs, tracks (quoted), `all`",
+        takes: "voices, groups, clocks, seqs, vis, tracks (quoted), `all`",
         doc: "deletes an object (a seq too); a group goes with its members, a track must be unused, `all` removes everything but main",
         built: None,
     },
@@ -162,7 +173,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         word: "rescan",
         takes: "nothing",
-        doc: "imports files new in the assets folder",
+        doc: "imports files new in the audio folder",
         built: None,
     },
 ];
@@ -184,6 +195,8 @@ pub const fn setting(
         built,
         glides: false,
         db: false,
+        ms: false,
+        random: false,
     }
 }
 
@@ -191,6 +204,19 @@ impl SettingSpec {
     /// The same setting, marked as one that also takes decibels.
     pub const fn db(mut self) -> Self {
         self.db = true;
+        self
+    }
+
+    /// The same setting, marked as a time in milliseconds (`5ms`, `0.2s`, or
+    /// a bare number of ms).
+    pub const fn ms(mut self) -> Self {
+        self.ms = true;
+        self
+    }
+
+    /// The same setting, marked as one that takes `rand(…)` and `pick(…)`.
+    pub const fn random(mut self) -> Self {
+        self.random = true;
         self
     }
 
@@ -202,6 +228,17 @@ impl SettingSpec {
 }
 
 pub const UNIT: SettingType = SettingType::Number { min: 0.0, max: 1.0 };
+
+/// `tuning=NAME` on a voice or a group (TUNa): the tuning melo plays degrees
+/// of; a group's reaches the members that have none.
+const TUNING_SETTING: SettingSpec = setting(
+    "tuning",
+    'y',
+    SettingType::Word(&[]),
+    "none",
+    "the tuning melo plays degrees of (a name; none takes it away); a group's reaches members without their own",
+    None,
+);
 
 const VOICE_SETTINGS: &[SettingSpec] = &[
     setting(
@@ -354,18 +391,22 @@ const VOICE_SETTINGS: &[SettingSpec] = &[
         "fade at a ping-pong turnaround, to stop the click (0 = off; 0..5ms)",
         None,
     ),
+    TUNING_SETTING,
 ];
 
-const GROUP_SETTINGS: &[SettingSpec] = &[setting(
-    "gain",
-    'g',
-    SettingType::Number { min: 0.0, max: 8.0 },
-    "1",
-    "scales the members' level; glides with `over`",
-    None,
-)
-.glides()
-.db()];
+const GROUP_SETTINGS: &[SettingSpec] = &[
+    setting(
+        "gain",
+        'g',
+        SettingType::Number { min: 0.0, max: 8.0 },
+        "1",
+        "scales the members' level; glides with `over`",
+        None,
+    )
+    .glides()
+    .db(),
+    TUNING_SETTING,
+];
 
 /// The sample formats of raw PCM (`file_parsing::raw::SampleEncoding`).
 const RAW_FORMATS: &[&str] = &[
@@ -600,19 +641,21 @@ const LFO_SETTINGS: &[SettingSpec] = &[
             max: 1000.0,
         },
         "(required)",
-        "peak deviation in the target's units (a cutoff: octaves; pitch: semitones, so 7, 7st or 50c)",
+        "peak deviation in the target's units (a cutoff: octaves; pitch: semitones, so 7, 7st or 50c); rand(…) or pick(…) draws it again every cycle",
         None,
     )
-    .glides(),
+    .glides()
+    .random(),
     setting(
         "freq",
         'f',
         SettingType::Rate,
         "1",
-        "speed: 5hz is five cycles a second; any other value is how long one cycle lasts: a bare number in periods of the owner (0.5 is two a period), 4b in beats, 250ms, 2s or 4800f in time",
+        "speed: 5hz is five cycles a second; any other value is how long one cycle lasts: a bare number in periods of the owner (0.5 is two a period), 4b in beats, 250ms, 2s or 4800f in time; pick(1b, 2b, 4b) or rand(…) draws a new one every cycle (all rates or all lengths)",
         None,
     )
-    .glides(),
+    .glides()
+    .random(),
     setting(
         "shape",
         's',
@@ -629,10 +672,11 @@ const LFO_SETTINGS: &[SettingSpec] = &[
             max: 1000.0,
         },
         "0",
-        "added to the wave (depth=0.5 offset=0.5 swings 0..1)",
+        "added to the wave (depth=0.5 offset=0.5 swings 0..1); rand(…) or pick(…) draws it again every cycle",
         None,
     )
-    .glides(),
+    .glides()
+    .random(),
     setting(
         "phase",
         'p',
@@ -673,9 +717,10 @@ const ENV_SETTINGS: &[SettingSpec] = &[
         'a',
         SettingType::Duration,
         "0",
-        "the rise from the current level to 1: a bare number is a fraction of the owner's period; 5ms, 2b, 480f",
+        "the rise from the current level to 1: a bare number is a fraction of the owner's period; 5ms, 2b, 480f; rand(5ms, 20ms) or pick(…) draws on every hit (so do decay, sustain, hold, release and depth)",
         None,
-    ),
+    ).glides()
+    .random(),
     setting(
         "decay",
         'd',
@@ -683,7 +728,8 @@ const ENV_SETTINGS: &[SettingSpec] = &[
         "0",
         "the fall from 1 to sustain",
         None,
-    ),
+    ).glides()
+    .random(),
     setting(
         "sustain",
         's',
@@ -691,7 +737,8 @@ const ENV_SETTINGS: &[SettingSpec] = &[
         "1",
         "the level held after the decay, 0..1",
         None,
-    ),
+    ).glides()
+    .random(),
     setting(
         "hold",
         'h',
@@ -699,7 +746,8 @@ const ENV_SETTINGS: &[SettingSpec] = &[
         "retrigger",
         "how long the sustain lasts before the release; retrigger = until the next trigger (there is no note-off)",
         None,
-    ),
+    ).glides()
+    .random(),
     setting(
         "release",
         'r',
@@ -707,7 +755,8 @@ const ENV_SETTINGS: &[SettingSpec] = &[
         "0",
         "the fall from sustain to 0, after the hold",
         None,
-    ),
+    ).glides()
+    .random(),
     setting(
         "to",
         't',
@@ -726,13 +775,25 @@ const ENV_SETTINGS: &[SettingSpec] = &[
         "1",
         "the amount: on gain 0..1 (1 is silence between envelopes); elsewhere added at full level (a cutoff: octaves; pitch: semitones, so 7, 7st or 50c)",
         None,
-    ),
+    ).glides()
+    .random(),
     setting(
         "curve",
         'c',
         SettingType::Word(&["lin", "exp"]),
         "exp",
         "how decay and release fall: exp is -60 dB at the stage's end; the attack is always linear",
+        None,
+    ),
+    setting(
+        "seed",
+        'e',
+        SettingType::Int {
+            min: 0,
+            max: i64::MAX,
+        },
+        "random",
+        "makes the rand(…)/pick(…) draws repeat",
         None,
     ),
 ];
@@ -961,6 +1022,200 @@ static BUFFER: KindSchema = KindSchema {
     update_built: None,
 };
 
+const TUNING_SETTINGS: &[SettingSpec] = &[
+    setting(
+        "edo",
+        'e',
+        SettingType::Int { min: 1, max: 311 },
+        "(one source)",
+        "equal steps of the period (19 is 19-EDO)",
+        None,
+    )
+    .glides(),
+    setting(
+        "ratios",
+        'q',
+        SettingType::Str,
+        "(one source)",
+        "one period's pitches above the root, in quotes: \"9/8 5/4 4/3 3/2\"; a bare number is a ratio, or 701.955c, 7st, 330hz",
+        None,
+    )
+    .glides(),
+    setting(
+        "cents",
+        'c',
+        SettingType::Str,
+        "(one source)",
+        "the same in quotes, where a bare number is cents: \"204 386 498 702\"",
+        None,
+    )
+    .glides(),
+    setting(
+        "period",
+        'p',
+        SettingType::Interval,
+        "2",
+        "the interval that repeats: 2 (an octave), 3, 3/2, 1200c, 12st",
+        None,
+    )
+    .glides(),
+    setting(
+        "root",
+        'r',
+        SettingType::Interval,
+        "1",
+        "degree 0's pitch: 1 (no shift), 7st, a ratio, a note (a3) or Hz (220hz); Hz values in the list are measured from it",
+        None,
+    )
+    .glides(),
+];
+
+static TUNING: KindSchema = KindSchema {
+    kind: Kind::Tuning,
+    doc: "a set of pitches: `tuning t19 edo=19`, `tuning ji ratios=\"9/8 5/4 4/3 3/2 5/3 15/8\"`, or cents=; a voice or group takes it with `tuning=NAME` (none removes it), and melo then plays degrees (0 is the root, negative goes below, 3.5 is halfway); `t19 edo=24 over 8b` glides it, sounding notes with it; remove NAME",
+    from: Req::No,
+    on: Req::No,
+    period: Req::No,
+    positional: Positional::No,
+    settings: TUNING_SETTINGS,
+    block: BlockUse::No,
+    pipe: false,
+    built: None,
+    update_built: None,
+};
+
+const VIS_SETTINGS: &[SettingSpec] = &[
+    setting(
+        "mode",
+        'm',
+        SettingType::Word(&["half", "ascii"]),
+        "half",
+        "how it is drawn: half blocks (two pixels a character) or ascii characters",
+        None,
+    ),
+    setting(
+        "color",
+        'c',
+        SettingType::Bool,
+        "yes",
+        "whether ascii characters have the picture's colors",
+        None,
+    ),
+];
+
+static VIS: KindSchema = KindSchema {
+    kind: Kind::Vis,
+    doc: "a picture on the screen (Ctrl-V shows it): from an image or a collection of the images folder; `images` lists them; start, pause, resume, stop, remove act on it, and the one started last is seen",
+    from: Req::RequiredOnCreate,
+    on: Req::Optional,
+    period: Req::Optional,
+    positional: Positional::No,
+    settings: VIS_SETTINGS,
+    block: BlockUse::No,
+    pipe: false,
+    built: None,
+    update_built: None,
+};
+
+const PRESETS: &[&str] = &[
+    "instant", "gradual", "smooth", "log", "exp", "wipe", "dissolve", "stutter", "glitch",
+    "scramble",
+];
+const CURVES: &[&str] = &["linear", "ease", "log", "exp"];
+const PATTERNS: &[&str] = &[
+    "fade", "wipe", "iris", "clock", "blinds", "dissolve", "pixelate",
+];
+const SHARE: SettingType = SettingType::Number { min: 0.0, max: 1.0 };
+
+const MORPH_SETTINGS: &[SettingSpec] = &[
+    setting(
+        "every",
+        'e',
+        SettingType::Beats,
+        "1",
+        "a change on each multiple of this",
+        None,
+    ),
+    setting(
+        "over",
+        'o',
+        SettingType::Beats,
+        "1b",
+        "how long a change takes: at most every, 0 is instant",
+        None,
+    ),
+    setting(
+        "preset",
+        'p',
+        SettingType::Word(PRESETS),
+        "smooth",
+        "sets the ones below at once (instant: over=0 too); what else the line names goes on top",
+        None,
+    ),
+    setting(
+        "curve",
+        'c',
+        SettingType::Word(CURVES),
+        "ease",
+        "how a change moves through its length",
+        None,
+    ),
+    setting(
+        "pattern",
+        't',
+        SettingType::Word(PATTERNS),
+        "fade",
+        "where in the picture a change comes first",
+        None,
+    ),
+    setting(
+        "scatter",
+        's',
+        SHARE,
+        "0",
+        "parts of the picture change at different times",
+        None,
+    ),
+    setting(
+        "stutter",
+        'u',
+        SHARE,
+        "0",
+        "a change goes in jerks, on parts of the beat",
+        None,
+    ),
+    setting(
+        "glitch",
+        'g',
+        SHARE,
+        "0",
+        "blocks and colors slip during a change",
+        None,
+    ),
+    setting(
+        "scramble",
+        'r',
+        SHARE,
+        "0",
+        "random characters during a change",
+        None,
+    ),
+];
+
+static MORPH: KindSchema = KindSchema {
+    kind: Kind::Morph,
+    doc: "morph VIS every=2b over=1b: the images of a collection turn into each other on the beat; remove VIS.morph ends it",
+    from: Req::No,
+    on: Req::No,
+    period: Req::No,
+    positional: Positional::No,
+    settings: MORPH_SETTINGS,
+    block: BlockUse::No,
+    pipe: false,
+    built: None,
+    update_built: None,
+};
+
 /// The schema of `kind`.
 pub fn schema(kind: Kind) -> &'static KindSchema {
     match kind {
@@ -975,6 +1230,9 @@ pub fn schema(kind: Kind) -> &'static KindSchema {
         Kind::Fx(t) => &spec(t).schema,
         Kind::Wave => &WAVE,
         Kind::Buffer => &BUFFER,
+        Kind::Tuning => &TUNING,
+        Kind::Vis => &VIS,
+        Kind::Morph => &MORPH,
     }
 }
 
@@ -992,6 +1250,9 @@ pub fn kind_word(kind: Kind) -> &'static str {
         Kind::Fx(t) => spec(t).word,
         Kind::Wave => "wave",
         Kind::Buffer => "buffer",
+        Kind::Tuning => "tuning",
+        Kind::Vis => "vis",
+        Kind::Morph => "morph",
     }
 }
 
@@ -1165,7 +1426,132 @@ fn value_span(v: &Value) -> Option<Span> {
         | Value::Pitch(n, _) => Some(n.span()),
         Value::Word(id) => Some(id.span),
         Value::Words(w) => w.first().map(|f| f.span.to(w[w.len() - 1].span)),
+        Value::Random(r) => Some(r.span),
         Value::Str(_) => None,
+    }
+}
+
+/// The settings a `melo` receiver takes after its notes (RNDa).
+pub static MELO_SETTINGS: [SettingSpec; 2] = [
+    setting(
+        "order",
+        'o',
+        SettingType::Word(&["seq", "random", "urn", "walk"]),
+        "seq",
+        "the order of the notes: seq (the list, wrapping), random (a draw each bang), urn (each note once per pass), walk (a step up or down the list)",
+        None,
+    ),
+    setting(
+        "rand",
+        'r',
+        SettingType::Number { min: 0.0, max: 1.0 },
+        "0",
+        "the chance that a note drawn from the whole list plays in place of the one the order chose",
+        None,
+    ),
+];
+
+/// The `melo` setting a written name stands for (the name or its letter).
+pub fn melo_setting(name: &str) -> Option<&'static SettingSpec> {
+    MELO_SETTINGS
+        .iter()
+        .find(|s| s.name == name || (name.len() == 1 && name.starts_with(s.short)))
+}
+
+/// Checks the value of a `melo` setting against its type and range.
+pub fn check_melo_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(), LangErr> {
+    check_value(spec, value, at)
+}
+
+/// Whether setting `spec` of `kind` takes `rand(…)`/`pick(…)`: the env
+/// settings marked `random`, and every voice, group, effect and wave
+/// parameter that glides (a wave's `ratio` is a mode, not a value to draw).
+pub fn takes_random(kind: Kind, spec: &SettingSpec) -> bool {
+    spec.random
+        || (spec.glides
+            && matches!(kind, Kind::Voice | Kind::Group | Kind::Fx(_) | Kind::Wave)
+            && !(kind == Kind::Wave && spec.name == "ratio"))
+}
+
+/// Checks a `rand(…)` or `pick(…)` for `spec`: the setting must take one,
+/// and each argument is checked as the setting's plain value would be (so
+/// `sustain=rand(0, 2)` is out of range, and a duration setting refuses
+/// `5st`). Words (`retrigger`) and nested random values aren't arguments.
+/// The count of arguments was checked by the parser.
+fn check_random(kind: Kind, spec: &SettingSpec, r: &RandomValue, at: Span) -> Result<(), LangErr> {
+    if !takes_random(kind, spec) {
+        return Err(not_here(r.span));
+    }
+    // `every` and `over` are for parameters; an env draws on its own hits and
+    // an lfo once per cycle
+    if let Some(t) = &r.timing {
+        if kind == Kind::Lfo {
+            return Err(not_here(r.span).with_hint("an lfo draws once per cycle: drop every/over"));
+        }
+        if kind == Kind::Env {
+            return Err(not_here(r.span));
+        }
+        for (word, v) in [("every", &t.every), ("over", &t.over)] {
+            let Some(v) = v else { continue };
+            if matches!(v, Value::Duration(_, DurUnit::Hz)) {
+                return Err(hz_is_a_rate(value_span(v).unwrap_or(r.span)));
+            }
+            if let Value::Num(n) | Value::Duration(n, _) = v
+                && eval_num(n)? <= 0.0
+            {
+                return Err(LangErr::new(
+                    Code::OutOfRange,
+                    n.span(),
+                    format!("{word} must be above 0"),
+                ));
+            }
+        }
+    }
+    let (args, step): (Vec<&Value>, Option<&Value>) = match &r.kind {
+        RandomKind::Rand { lo, hi, step } => (vec![lo, hi], step.as_ref()),
+        RandomKind::Pick(values) => (values.iter().collect(), None),
+    };
+    for arg in args.iter().copied().chain(step) {
+        if matches!(arg, Value::Random(_) | Value::Word(_) | Value::Words(_)) {
+            return Err(not_here(value_span(arg).unwrap_or(r.span)));
+        }
+        check_value(spec, arg, at)?;
+    }
+    // bare numbers (periods) and unit durations don't mix
+    let bare = |v: &Value| matches!(v, Value::Num(_));
+    let united = |v: &Value| matches!(v, Value::Duration(..));
+    let all: Vec<&Value> = args.iter().copied().chain(step).collect();
+    if all.iter().any(|v| bare(v)) && all.iter().any(|v| united(v)) {
+        return Err(wrong_type(
+            r.span,
+            spec.name,
+            "every value of rand/pick the same kind: all bare numbers or all durations",
+        ));
+    }
+    if let Some(Value::Num(n) | Value::Duration(n, _) | Value::Pitch(n, _)) = step
+        && eval_num(n)? <= 0.0
+    {
+        return Err(LangErr::new(
+            Code::OutOfRange,
+            n.span(),
+            "the step of rand(…) must be above 0",
+        ));
+    }
+    Ok(())
+}
+
+/// A tuning's `period=` or `root=`: any pitch unit, or a note name.
+fn check_interval(name: &str, value: &Value, span: Span) -> Result<(), LangErr> {
+    match value {
+        Value::Num(n) | Value::Pitch(n, _) | Value::Duration(n, DurUnit::Hz) => {
+            eval_num(n).map(|_| ())
+        }
+        Value::Word(w) if super::lower::note_hz(&w.name).is_some() => Ok(()),
+        _ => Err(wrong_type(
+            span,
+            name,
+            "a ratio (3/2, 1.5x), cents (700c), semitones (7st), Hz (220hz) or a note (a3)",
+        )),
     }
 }
 
@@ -1174,8 +1560,15 @@ fn check_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(), LangEr
     if let Value::Typed(n, _) = value {
         return check_value(spec, &Value::Num(n.clone()), at);
     }
+    // only `check_random` lets one through, for a setting marked `random`
+    if let Value::Random(r) = value {
+        return Err(not_here(r.span));
+    }
     let span = value_span(value).unwrap_or(at);
     let name = spec.name;
+    if matches!(spec.ty, SettingType::Interval) {
+        return check_interval(name, value, span);
+    }
     // a bare number on `pitch` is a ratio
     let pitch = match value {
         Value::Num(n) if name == "pitch" => Some((n, PitchUnit::Ratio)),
@@ -1223,6 +1616,9 @@ fn check_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(), LangEr
     }
     match (spec.ty, value) {
         (SettingType::Word([]), Value::Word(_)) => Ok(()),
+        // (`lower_morph` has the ranges)
+        (SettingType::Beats, Value::Num(_) | Value::Duration(_, DurUnit::Ticks)) => Ok(()),
+        (SettingType::Beats, _) => Err(wrong_type(span, name, "beats (2b) or periods (1)")),
         (SettingType::Rate, Value::Duration(n, DurUnit::Hz)) => {
             let v = eval_num(n)?;
             if !(0.001..=200.0).contains(&v) {
@@ -1279,18 +1675,29 @@ fn check_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(), LangEr
         )),
         (SettingType::Number { min, max }, Value::Num(n))
         | (SettingType::Number { min, max }, Value::Db(n))
-            if matches!(value, Value::Num(_)) || spec.db =>
+        | (SettingType::Number { min, max }, Value::Duration(n, DurUnit::Ms | DurUnit::S))
+            if matches!(value, Value::Num(_))
+                || (spec.db && matches!(value, Value::Db(_)))
+                || (spec.ms && matches!(value, Value::Duration(..))) =>
         {
             let v = match value {
                 Value::Db(_) => db_to_linear(eval_num(n)?),
+                Value::Duration(_, DurUnit::S) => eval_num(n)? * 1000.0,
                 _ => eval_num(n)?,
             };
             if v < min || v > max {
-                return Err(LangErr::new(
+                let err = LangErr::new(
                     Code::OutOfRange,
                     span,
                     format!("{name} must be between {min} and {max}, not {v}"),
-                ));
+                );
+                // a bare number on a decibel setting is linear
+                return Err(match value {
+                    Value::Num(n) if spec.db && eval_num(n)? < 0.0 => {
+                        err.with_hint(format!("{name} is linear or decibels: {}db", eval_num(n)?))
+                    }
+                    _ => err,
+                });
             }
             Ok(())
         }
@@ -1344,6 +1751,7 @@ fn check_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(), LangEr
             }
         }
         (SettingType::Bool, Value::Word(w)) if w.name == "yes" || w.name == "no" => Ok(()),
+        (SettingType::Interval, _) => Ok(()), // handled above
         (SettingType::Str, Value::Str(_)) => Ok(()),
         (SettingType::Str, _) => Err(wrong_type(span, name, "a quoted string (\"name.wav\")")),
         (SettingType::DurationOr(words), Value::Word(w)) => {
@@ -1386,9 +1794,15 @@ fn check_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(), LangEr
             }
             Ok(())
         }
+        (SettingType::Number { .. }, _) if spec.ms => Err(wrong_type(
+            span,
+            name,
+            "a number of milliseconds, or a time (5ms, 0.2s)",
+        )),
         (SettingType::Number { .. } | SettingType::Int { .. }, _) => {
             Err(wrong_type(span, name, "a number"))
         }
+        (SettingType::Word([]), _) => Err(wrong_type(span, name, "a name")),
         (SettingType::Word(words), _) => Err(wrong_type(
             span,
             name,
@@ -1534,7 +1948,11 @@ pub fn check_items<'a>(
                         continue;
                     }
                 }
-                match check_value(spec, value, id.span) {
+                let checked = match value {
+                    Value::Random(r) => check_random(sc.kind, spec, r, id.span),
+                    _ => check_value(spec, value, id.span),
+                };
+                match checked {
                     Ok(()) => out.settings.push(CheckedSetting {
                         spec,
                         value,

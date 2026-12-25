@@ -4,6 +4,7 @@ members = [
   "blast",
   "blast_macros",
   "blast_server",
+  "blast_vis",
 ]
 
 # No debug info for dependencies: keeps target/ small; own crates keep full debug info.

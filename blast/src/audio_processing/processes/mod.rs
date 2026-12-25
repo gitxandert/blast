@@ -3,14 +3,18 @@
 use crate::audio_processing::{
     blast_time::blast_time::TempoState,
     commands::{GroupId, ProcOwner, RecvSpec, SeqEditArgs, SeqVecs, VoiceId},
-    engine::{Group, Voice, arena::Arena},
+    engine::{Group, Tuning, Voice, arena::Arena},
 };
 
+mod draw;
 pub mod env;
 pub mod lfo;
+pub mod rnd;
 pub mod seq;
+pub use draw::{Draw, Ends, RangeGlide, RangeOver};
 pub use env::*;
 pub use lfo::*;
+pub use rnd::*;
 pub use seq::*;
 
 // Processes
@@ -34,10 +38,11 @@ macro_rules! processes {
                 groups: &mut Arena<Group>,
                 owner: ProcOwner,
                 tempo: &TempoState,
+                tunings: &Arena<Tuning>,
             ) {
                 match self {
                     $(
-                        Process::$variant(inner) => inner.process(voices, groups, owner, tempo),
+                        Process::$variant(inner) => inner.process(voices, groups, owner, tempo, tunings),
                     )*
                 }
             }
@@ -128,6 +133,7 @@ processes! {
     Seq,
     Lfo,
     Env,
+    Rnd,
 }
 
 #[cfg(test)]

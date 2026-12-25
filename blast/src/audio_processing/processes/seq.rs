@@ -1,13 +1,15 @@
 //! The step sequencer.
 
+use crate::audio_processing::engine::glide::{Curve, Glide};
 use crate::audio_processing::{
     blast_rand::X128P,
     blast_time::blast_time::TempoState,
+    commands::procs::seq::MeloOrder,
     commands::{
         FOLLOWS_CHANCE, FOLLOWS_JITTER, GroupId, Pending, ProcOwner, RecvSpec, SeqArgs,
         SeqEditArgs, SeqVecs, TrigTarget, VoiceId,
     },
-    engine::{Group, Voice, VoiceParam, arena::Arena, voice_is_running},
+    engine::{Group, Tuning, Voice, VoiceParam, arena::Arena, effective_tuning, voice_is_running},
 };
 
 /// Retriggers its Voice (or every Voice in its Group) on steps of a tempo.
@@ -20,46 +22,30 @@ pub struct Seq {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ramp {
     pub value: f32,
-    from: f32,
-    to: f32,
-    pos: u32,
-    len: u32,
+    glide: Glide,
 }
 
 impl Ramp {
     pub(super) fn at(value: f32) -> Self {
         Self {
             value,
-            from: value,
-            to: value,
-            pos: 0,
-            len: 0,
+            glide: Glide::IDLE,
         }
     }
 
     /// Heads for `target`: at once for 0 frames, else over that many frames
-    /// from where it is now.
-    pub(super) fn set(&mut self, target: f32, frames: u32) {
+    /// from where it is now, along `curve`.
+    pub(super) fn set(&mut self, target: f32, frames: u32, curve: Curve) {
         if frames == 0 {
             *self = Self::at(target);
         } else {
-            self.from = self.value;
-            self.to = target;
-            self.pos = 0;
-            self.len = frames;
+            self.glide.set(self.value, target, frames, curve);
         }
     }
 
     // one frame
     pub(super) fn advance(&mut self) {
-        if self.pos < self.len {
-            self.pos += 1;
-            self.value = if self.pos == self.len {
-                self.to
-            } else {
-                self.from + (self.to - self.from) * (self.pos as f32 / self.len as f32)
-            };
-        }
+        self.value = self.glide.advance_exact(self.value);
     }
 }
 
@@ -141,13 +127,15 @@ impl Seq {
         groups: &Arena<Group>,
         owner: ProcOwner,
         tempo: &TempoState,
+        tunings: &Arena<Tuning>,
     ) {
         self.advance_feel();
         if !self.fire(tempo) {
             return;
         }
-        for i in 0..self.state.recv.len() {
-            match &mut self.state.recv[i] {
+        let SeqState { recv, rng, .. } = &mut self.state;
+        for r in recv.iter_mut() {
+            match r {
                 RecvSpec::Trig(TrigTarget::Owner) => match owner {
                     ProcOwner::Voice(v) => hit(voices, groups, v),
                     ProcOwner::Group(g) => hit_members(voices, groups, g),
@@ -156,15 +144,83 @@ impl Seq {
                 },
                 RecvSpec::Trig(TrigTarget::Voice(v)) => hit(voices, groups, *v),
                 RecvSpec::Trig(TrigTarget::Group(g)) => hit_members(voices, groups, *g),
-                RecvSpec::Melo { target, notes, idx } => {
-                    if notes.is_empty() {
+                RecvSpec::Melo {
+                    target,
+                    notes,
+                    idx,
+                    order,
+                    stray,
+                    bag,
+                    left,
+                } => {
+                    let n = notes.len();
+                    if n == 0 {
                         continue;
                     }
-                    let note = notes[*idx % notes.len()];
-                    *idx = (*idx + 1) % notes.len();
-                    // pure pitch: 60 is no shift, and the note lands at once
+                    let mut i = match order {
+                        MeloOrder::Seq => {
+                            let i = *idx % n;
+                            *idx = (i + 1) % n;
+                            i
+                        }
+                        MeloOrder::Random => rng.next_i64_range(0, n as i64) as usize,
+                        MeloOrder::Urn => {
+                            if *left == 0 || *left > bag.len() {
+                                *left = bag.len();
+                            }
+                            let j = rng.next_i64_range(0, *left as i64) as usize;
+                            let i = bag[j] as usize;
+                            bag.swap(j, *left - 1);
+                            *left -= 1;
+                            i
+                        }
+                        MeloOrder::Walk => {
+                            let i = *idx % n;
+                            // at an end the move is inward; one note stays
+                            *idx = if n == 1 {
+                                0
+                            } else if i == 0 || (i != n - 1 && rng.next_i64_range(0, 2) == 1) {
+                                i + 1
+                            } else {
+                                i - 1
+                            };
+                            i
+                        }
+                    };
+                    // a stray note replaces the one chosen; the order has
+                    // already moved on
+                    if *stray > 0.0 && rng.next_f32() < *stray {
+                        i = rng.next_i64_range(0, n as i64) as usize;
+                    }
+                    let note = notes[i];
                     if let Some(voice) = voices.get_mut(target.index()) {
-                        voice.state.set_param(VoiceParam::Pitch, note - 60.0, 0);
+                        let tuning = effective_tuning(voice, groups)
+                            .and_then(|id| Some((id, tunings.get(id.index())?)));
+                        match tuning {
+                            // a tuned voice plays the note as a degree
+                            Some((id, t)) => {
+                                let from = t.from.cents(note);
+                                voice.state.degree = Some((id, note));
+                                voice.state.from_cents = from;
+                                let cents = t.cents_now(note, from);
+                                voice.state.set_param(
+                                    VoiceParam::Pitch,
+                                    cents / 100.0,
+                                    0,
+                                    Curve::Lin,
+                                );
+                            }
+                            // pure pitch: 60 is no shift, and the note lands at once
+                            None => {
+                                voice.state.degree = None;
+                                voice.state.set_param(
+                                    VoiceParam::Pitch,
+                                    note - 60.0,
+                                    0,
+                                    Curve::Lin,
+                                );
+                            }
+                        }
                     }
                     hit(voices, groups, *target);
                 }
@@ -421,8 +477,12 @@ impl Seq {
         self.state.idx = 0;
         // a melo starts over at its first note
         for r in &mut self.state.recv {
-            if let RecvSpec::Melo { idx, .. } = r {
+            if let RecvSpec::Melo {
+                idx, notes, left, ..
+            } = r
+            {
                 *idx = 0;
+                *left = notes.len();
             }
         }
         self.state.last = None;
@@ -480,7 +540,7 @@ impl Seq {
         }
         for (ramp, edit) in state.feel.iter_mut().zip(args.feel) {
             if let Some(e) = edit {
-                ramp.set(e.value, if instant { 0 } else { e.frames });
+                ramp.set(e.value, if instant { 0 } else { e.frames }, e.curve);
             }
         }
         old
@@ -832,6 +892,7 @@ mod tests {
             param: VoiceParam::Rate,
             value: -1.0,
             frames: 0,
+            curve: Curve::Lin,
         }));
         start_kick(&mut c);
         assert!(c.voices.get(0).unwrap().state.inst[0].position >= LEN as f64);

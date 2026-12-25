@@ -187,7 +187,7 @@ fn wave_restate_edits_in_place() {
     let ops = wave_ops(cmds);
     assert!(matches!(
         ops[0],
-        WaveOp::Set { param: 0, value, frames } if value == 330.0 && frames > 0
+        WaveOp::Set { param: 0, value, frames, .. } if value == 330.0 && frames > 0
     ));
     assert_eq!(waves(&cp, "organ")[0].params[0], 330.0);
     // the same statement again changes nothing

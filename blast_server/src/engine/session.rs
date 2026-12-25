@@ -265,7 +265,9 @@ impl Session {
                     } else {
                         "warn"
                     };
-                    self.hub.print(kind, &text, None);
+                    if !text.is_empty() {
+                        self.hub.print(kind, &text, None);
+                    }
                 }
             }
         }

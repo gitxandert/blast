@@ -219,6 +219,7 @@ impl Engine {
         let (mut tx, cmd_rx) = cmd_queue(256);
         let mut processor = CmdProcessor::new(engine_state);
         processor.set_sources_dir(ecfg.sources_dir.clone());
+        processor.no_screen();
         let _ = tx.try_push(processor.boot());
 
         let old = self.shared.swap_core(

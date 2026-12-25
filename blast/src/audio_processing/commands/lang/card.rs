@@ -99,14 +99,19 @@ BLAST: live audio by statements about named things.
   (from 1). `bounce=2ms` fades a ping-pong turnaround to stop the click
   (0 = off). `kick from \"snare\"` swaps a voice's track.
 - Tracks: the assets folder's files are tracks at startup. `track \"bass\" from
-  \"~/s/bass.wav\"` imports one (a relative path starts in the assets folder;
+  \"~/s/bass.wav\"` imports one (a relative path starts in the audio folder;
   raw PCM takes `format=s16le rate=44100 channels=2`); restating it with another
   file swaps the samples under every voice playing it. `rescan` imports files
-  new in the assets folder; `remove \"bass\"` drops a track no voice uses.
+  new in the audio folder; `remove \"bass\"` drops a track no voice uses.
 - Choirs: `choir=4` sings with four instances; `choirmode=seq` (a round,
   each step takes the next) or `choirmode=sim` (each step starts all);
   `intonation=0.8` (1 = exact) lets each instance drift in pitch, pan, level
   and onset.
+- Tunings: `tuning t19 edo=19` (or `ratios=\"9/8 5/4 3/2\"`, `cents=`); a voice or
+  group with `tuning=t19` makes `melo` play degrees (0 = root, -2, 3.5);
+  `t19 edo=24 over 8b` glides it, sounding notes with it; `remove t19`.
+- Pictures: `images from \"~/pics\"`, `vis sky from \"space\"` (a folder in it),
+  `start sky`, `morph sky every=2b over=1b`. `audio from \"~/x\"`: audio folder.
 - Blocks mean \"belongs to\": `kick { seq pat 1 2 3 4 }` makes kick.pat;
   `group drums { kick; hat }` puts voices in a group (restate a voice to move
   it, `ungroup drums.hat` takes it out, `drums gain=0.5 over 2` fades it).
@@ -123,6 +128,8 @@ BLAST: live audio by statements about named things.
 - Glides: `over D` after a voice setting moves it there gradually:
   `snare r=2 over 1`, `snare pitch=2 over 1 gain=0.5 over 3b` (a bare number
   is periods, `b` beats, or `250ms`). Without `over` a change is instant.
+- `rand(lo, hi)` as a value draws on each hit; `over D` after it glides the
+  range: `lead.lo cutoff=rand(800, 3000) over 300s log` (env and lfo too).
 Statement: [kind] name [from \"track\"] [on clock] [in N (cycle/period, beats)]
   [setting=value...] [{...}] [| receiver, ...] [at N | after N [by clock]]
 Join with `and` to apply in the same instant. End with newline or `;`.

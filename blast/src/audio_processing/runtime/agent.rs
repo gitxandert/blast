@@ -128,7 +128,9 @@ pub fn notice_line(kind: &str, message: &str) -> String {
 pub fn event_line(event: &Event, names: &EngineState) -> Option<String> {
     match event {
         Event::ScheduleFired { .. } | Event::BufferEnded { .. } | Event::Quit => None,
-        _ => Some(notice_line("warn", &describe(event, names))),
+        _ => Some(describe(event, names))
+            .filter(|text| !text.is_empty())
+            .map(|text| notice_line("warn", &text)),
     }
 }
 
@@ -571,6 +573,12 @@ mod tests {
             parse(QUIT_LINE).unwrap().get("event"),
             Some(&Json::Str("quit".into()))
         );
+        // an entry the mirror has no record of has no text, so no line
+        let dropped = Event::ChainDropped {
+            seq_no: 999,
+            watch: 0,
+        };
+        assert_eq!(event_line(&dropped, names), None);
         // a buffer notice
         let j = parse(&notice_line("buf", "buf b: wrote \"x\".wav")).unwrap();
         assert_eq!(j.get("event"), Some(&Json::Str("buf".into())));

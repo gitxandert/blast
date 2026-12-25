@@ -8,7 +8,10 @@ use crate::audio_processing::commands::procs::seq::FeelEdit;
 use crate::audio_processing::commands::reprs::{ProcId, ProcOwner, TempoId, TempoLink, alloc};
 use crate::audio_processing::commands::tempo::TempoUse;
 use crate::audio_processing::commands::{BatchArgs, CmdProcessor, Command};
-use crate::audio_processing::processes::{LfoRate, LfoShape, LfoTarget};
+use crate::audio_processing::engine::glide::Curve;
+use crate::audio_processing::processes::{
+    Draw, LfoDraws, LfoRate, LfoSet, LfoShape, LfoTarget, RangeOver,
+};
 
 /// Arguments for `Command::Lfo`.
 pub struct LfoArgs {
@@ -23,6 +26,9 @@ pub struct LfoArgs {
     pub phase: f32,
     pub depth: f32,
     pub offset: f32,
+    /// The settings drawn at each new cycle (`Fix` if not). Boxed so that a
+    /// command stays small; it moves into the lfo as it is.
+    pub draws: Box<LfoDraws>,
     pub rng: X128P,
     /// Frames per second, for a free-running lfo.
     pub sample_rate: f32,
@@ -41,8 +47,13 @@ pub struct LfoEditArgs {
     /// The other kind of speed: the cycle starts over at `phase`.
     pub rate: Option<LfoRate>,
     pub phase: Option<f32>,
-    /// Re-seeds `sh`.
+    /// One setting that is drawn now (or, as `Fix`, isn't any more). Its
+    /// ramp holds until the next draw or the glide in the same edit.
+    pub set: Option<LfoSet>,
+    /// Re-seeds `sh` and the draws.
     pub rng: Option<X128P>,
+    /// `over` after `set`'s value: the range glides there.
+    pub over: RangeOver,
 }
 
 /// What the mirror keeps of an lfo, for `state` and the no-op check.
@@ -56,9 +67,16 @@ pub struct LfoRepr {
     pub(crate) offset: f32,
     pub(crate) phase: f32,
     pub(crate) seed: Option<u64>,
+    /// With a random `freq`, its kind and first bound.
     pub(crate) rate: LfoRate,
-    /// The speed as written (`4b`, `2`, `5hz`); empty for the default.
+    /// The speed as written (`4b`, `2`, `5hz`, `pick(1b, 2b)`); empty for
+    /// the default.
     pub(crate) freq_text: String,
+    /// What is drawn each cycle. `depth` and `offset` above are then the
+    /// first bounds, and their text is kept below (empty if fixed).
+    pub(crate) draws: LfoDraws,
+    pub(crate) depth_text: String,
+    pub(crate) offset_text: String,
     pub(crate) paused: bool,
     pub(crate) stopped: bool,
 }
@@ -74,16 +92,26 @@ pub(crate) struct NewLfo {
     pub seed: Option<u64>,
     pub rate: LfoRate,
     pub freq_text: String,
+    pub draws: LfoDraws,
+    pub depth_text: String,
+    pub offset_text: String,
 }
 
 /// What a restated lfo changes (`edit_lfo`).
 #[derive(Default)]
 pub(crate) struct LfoChange {
     /// New values, with the frames of their glides.
-    pub depth: Option<(f32, u32)>,
-    pub offset: Option<(f32, u32)>,
-    pub freq: Option<(f32, u32)>,
+    pub depth: Option<(f32, u32, Curve)>,
+    pub offset: Option<(f32, u32, Curve)>,
+    pub freq: Option<(f32, u32, Curve)>,
     pub freq_text: Option<String>,
+    /// A setting drawn from now on, or (`Fix`) not any more, with its text
+    /// as written (empty if fixed).
+    pub depth_draw: Option<(Draw<f32>, String)>,
+    pub offset_draw: Option<(Draw<f32>, String)>,
+    pub freq_draw: Option<Draw<f32>>,
+    /// The range glides of `depth_draw`, `offset_draw` and `freq_draw`.
+    pub draw_over: [RangeOver; 3],
     pub shape: Option<LfoShape>,
     pub target: Option<(LfoTarget, String)>,
     /// The other kind of speed.
@@ -152,6 +180,9 @@ impl CmdProcessor {
                     seed: new.seed,
                     rate: new.rate,
                     freq_text: new.freq_text.clone(),
+                    draws: new.draws,
+                    depth_text: new.depth_text.clone(),
+                    offset_text: new.offset_text.clone(),
                     paused: false,
                     stopped: false,
                 }),
@@ -170,6 +201,7 @@ impl CmdProcessor {
             phase: new.phase,
             depth: new.depth,
             offset: new.offset,
+            draws: Box::new(new.draws),
             rng: X128P::new(new.seed.unwrap_or_else(fast_seed)),
             sample_rate: sample_rate::get() as f32,
         }))
@@ -190,17 +222,18 @@ impl CmdProcessor {
         else {
             return Command::Batch(BatchArgs { cmds: Vec::new() });
         };
-        let edit = |v: (f32, u32)| FeelEdit {
+        let edit = |v: (f32, u32, Curve)| FeelEdit {
             value: v.0,
             frames: v.1,
+            curve: v.2,
         };
-        if let Some((v, _)) = change.depth {
+        if let Some((v, ..)) = change.depth {
             lfo.depth = v;
         }
-        if let Some((v, _)) = change.offset {
+        if let Some((v, ..)) = change.offset {
             lfo.offset = v;
         }
-        if let Some((v, _)) = change.freq {
+        if let Some((v, ..)) = change.freq {
             lfo.rate = match lfo.rate {
                 LfoRate::Hz(_) => LfoRate::Hz(v),
                 LfoRate::Clock { .. } => LfoRate::Clock { ticks: v },
@@ -208,6 +241,22 @@ impl CmdProcessor {
         }
         if let Some(rate) = change.rate {
             lfo.rate = rate;
+        }
+        // one command per drawn setting (the first carries the rest)
+        let mut sets = Vec::new();
+        if let Some((d, text)) = &change.depth_draw {
+            lfo.draws.depth = *d;
+            lfo.depth_text = text.clone();
+            sets.push((LfoSet::Depth(*d), change.draw_over[0]));
+        }
+        if let Some((d, text)) = &change.offset_draw {
+            lfo.draws.offset = *d;
+            lfo.offset_text = text.clone();
+            sets.push((LfoSet::Offset(*d), change.draw_over[1]));
+        }
+        if let Some(d) = change.freq_draw {
+            lfo.draws.freq = d;
+            sets.push((LfoSet::Freq(d), change.draw_over[2]));
         }
         if let Some(text) = &change.freq_text {
             lfo.freq_text = text.clone();
@@ -225,7 +274,11 @@ impl CmdProcessor {
         if let Some(seed) = change.seed {
             lfo.seed = Some(seed);
         }
-        Command::LfoEdit(LfoEditArgs {
+        let mut sets = sets.into_iter();
+        let (set, over) = sets
+            .next()
+            .map_or((None, RangeOver::default()), |(s, o)| (Some(s), o));
+        let first = Command::LfoEdit(LfoEditArgs {
             id,
             depth: change.depth.map(edit),
             offset: change.offset.map(edit),
@@ -234,7 +287,32 @@ impl CmdProcessor {
             target: change.target.map(|t| t.0),
             rate: change.rate,
             phase: change.phase,
+            set,
             rng: change.seed.map(X128P::new),
-        })
+            over,
+        });
+        let rest: Vec<Command> = sets
+            .map(|(set, over)| {
+                Command::LfoEdit(LfoEditArgs {
+                    id,
+                    depth: None,
+                    offset: None,
+                    freq: None,
+                    shape: None,
+                    target: None,
+                    rate: None,
+                    phase: None,
+                    set: Some(set),
+                    rng: None,
+                    over,
+                })
+            })
+            .collect();
+        if rest.is_empty() {
+            return first;
+        }
+        let mut cmds = vec![first];
+        cmds.extend(rest);
+        Command::Batch(BatchArgs { cmds })
     }
 }

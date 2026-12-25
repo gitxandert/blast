@@ -6,7 +6,10 @@
 use super::errors::{CmdErr, CmdResult};
 use super::reprs::{EngineState, GroupId, ProcOwner, VoiceId};
 use super::{CmdProcessor, Command};
+use crate::audio_processing::engine::fx::KeyRef;
+use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::{FX_PARAMS, FxKind, FxSlot};
+use crate::audio_processing::processes::LfoTarget;
 
 /// Whose chain a command acts on: a voice's own, or a group's mix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +39,7 @@ pub enum FxOp {
         param: u8,
         value: f32,
         frames: u32,
+        curve: Curve,
     },
     /// `stop`: `(true, true)`; `pause`: `(true, false)`; `start`:
     /// `(false, true)`; `resume`: `(false, false)`.
@@ -44,6 +48,18 @@ pub enum FxOp {
         clear: bool,
     },
     Remove,
+    /// Points reference `which` of the effect (a `comp`'s `sidechain=`) at an
+    /// object, or at none. The engine counts which objects are keys again.
+    SetRef {
+        which: u8,
+        target: KeyRef,
+    },
+    /// Where the effect reads what its reference `which` names: the pre key
+    /// (`tap=pre`) or the post key. Names no object.
+    SetTap {
+        which: u8,
+        pre: bool,
+    },
 }
 
 /// Arguments for `Command::Fx`.
@@ -62,6 +78,23 @@ pub enum Bypass {
     Paused,
 }
 
+/// What an effect's `sidechain=` names: a voice or a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyTarget {
+    Voice(VoiceId),
+    Group(GroupId),
+}
+
+impl KeyTarget {
+    /// The engine's reference to it.
+    pub fn key_ref(self) -> KeyRef {
+        match self {
+            KeyTarget::Voice(v) => KeyRef::Voice { index: v.0 },
+            KeyTarget::Group(g) => KeyRef::Group { index: g.0 },
+        }
+    }
+}
+
 /// An effect in the mirror.
 #[derive(Clone)]
 pub struct FxRepr {
@@ -72,6 +105,19 @@ pub struct FxRepr {
     /// target), whether or not the kind uses it.
     pub(crate) params: [f32; FX_PARAMS],
     pub(crate) bypass: Option<Bypass>,
+    /// What its `sidechain=` names (a comp), if anything.
+    pub(crate) sidechain: Option<KeyTarget>,
+    /// Its `tap=pre`; kept with no sidechain too, for when one is set.
+    pub(crate) tap_pre: bool,
+    /// What the engine's reference names right now. `sidechain` is what the
+    /// mirror says, which a line that waits has already changed; this is set
+    /// when a `SetRef` goes out at once, or when the waiting line carrying
+    /// one runs. W110 is for what the engine held.
+    pub(crate) held: Option<KeyTarget>,
+    /// `held` isn't known: reports of waiting lines were lost, and the order
+    /// the lines ran in can't be told. No W110 until a `SetRef` makes it
+    /// known again.
+    pub(crate) held_unknown: bool,
 }
 
 /// The most effects a voice can have: ids are 16 bits.
@@ -95,6 +141,73 @@ impl EngineState {
 }
 
 impl EngineState {
+    /// A removed voice or group (`name` is how it was called) is no longer
+    /// listened to: every effect that named it goes back to its own input,
+    /// and says so (W110, in `key_gone` until `settle_warnings`). The engine clears its own
+    /// references when it applies the removal.
+    pub(crate) fn drop_key_refs(&mut self, gone: KeyTarget, name: &str) {
+        let owners: Vec<FxOwner> = self
+            .voices
+            .keys()
+            .map(|v| FxOwner::Voice(*v))
+            .chain(self.groups.keys().map(|g| FxOwner::Group(*g)))
+            .collect();
+        let mut said = Vec::new();
+        for owner in owners {
+            let owner_name = match owner {
+                FxOwner::Voice(v) => self.display_name(v),
+                FxOwner::Group(g) => self.groups.get(&g).map(|r| r.name.clone()),
+            }
+            .unwrap_or_default();
+            if let Some((list, _)) = self.fx_list_mut(owner) {
+                for f in list.iter_mut() {
+                    // W110 is for what the engine held; a name only a waiting
+                    // line gave it (not run yet) is forgotten quietly
+                    if f.held == Some(gone) && !f.held_unknown {
+                        said.push((
+                            owner,
+                            f.id,
+                            format!(
+                                "{owner_name}.{}: {name} is gone; it listens to its own input",
+                                f.name
+                            ),
+                        ));
+                        f.held = None;
+                    }
+                    if f.sidechain == Some(gone) {
+                        f.sidechain = None;
+                    }
+                }
+            }
+        }
+        self.key_gone.extend(said);
+    }
+
+    /// Every effect that named `gone` names nothing, with no warning (what
+    /// it was is forgotten, not removed: a dropped waiting line made it).
+    pub(crate) fn clear_sidechains(&mut self, gone: KeyTarget) {
+        for r in self.voices.values_mut() {
+            for f in r.fx.iter_mut() {
+                if f.sidechain == Some(gone) {
+                    f.sidechain = None;
+                }
+                if f.held == Some(gone) {
+                    f.held = None;
+                }
+            }
+        }
+        for r in self.groups.values_mut() {
+            for f in r.fx.iter_mut() {
+                if f.sidechain == Some(gone) {
+                    f.sidechain = None;
+                }
+                if f.held == Some(gone) {
+                    f.held = None;
+                }
+            }
+        }
+    }
+
     /// The effects of an owner, in chain order (none if it doesn't exist).
     pub(crate) fn fx_list(&self, owner: FxOwner) -> &[FxRepr] {
         match owner {
@@ -171,6 +284,10 @@ impl CmdProcessor {
             kind,
             params,
             bypass: None,
+            sidechain: None,
+            tap_pre: false,
+            held: None,
+            held_unknown: false,
         });
         Ok(Command::Fx(FxArgs {
             owner,
@@ -180,7 +297,7 @@ impl CmdProcessor {
     }
 
     /// Sets a parameter in the mirror and returns the command; `frames > 0`
-    /// is a glide to `value`.
+    /// is a glide to `value`. A random value on the parameter ends (RNDc).
     pub(crate) fn set_fx_param(
         &mut self,
         owner: FxOwner,
@@ -188,6 +305,35 @@ impl CmdProcessor {
         param: usize,
         value: f32,
         frames: u32,
+        curve: Curve,
+    ) -> Command {
+        let proc_owner = match owner {
+            FxOwner::Voice(v) => ProcOwner::Voice(v),
+            FxOwner::Group(g) => ProcOwner::Group(g),
+        };
+        let removed = self.engine_state.remove_rnd_on(
+            proc_owner,
+            LfoTarget::Fx {
+                id,
+                param: param as u8,
+            },
+        );
+        let set = self.set_fx_param_raw(owner, id, param, value, frames, curve);
+        match removed {
+            Some(r) => super::procs::rnd::batch(vec![r, set]),
+            None => set,
+        }
+    }
+
+    /// `set_fx_param` that leaves a random value alone: its first value.
+    pub(crate) fn set_fx_param_raw(
+        &mut self,
+        owner: FxOwner,
+        id: u16,
+        param: usize,
+        value: f32,
+        frames: u32,
+        curve: Curve,
     ) -> Command {
         if let Some(r) = self.fx_repr_mut(owner, id) {
             r.params[param] = value;
@@ -199,6 +345,7 @@ impl CmdProcessor {
                 param: param as u8,
                 value,
                 frames,
+                curve,
             },
         })
     }
@@ -239,6 +386,54 @@ impl CmdProcessor {
                 clear,
             },
         })
+    }
+
+    /// Sets what effect `id` listens to and where it reads it (`None` leaves
+    /// that part alone), in the mirror. Answers whether anything changed, and
+    /// the commands: a `SetRef` when the sidechain moves, a `SetTap` when the
+    /// tap does. A tap never names an object, so a waiting line's sidechain
+    /// (which the engine doesn't have yet) is never sent early by it. A line
+    /// typed now compares with what the engine holds (`held`), a waiting one
+    /// with what the mirror says.
+    pub(crate) fn set_fx_key(
+        &mut self,
+        owner: FxOwner,
+        id: u16,
+        sidechain: Option<Option<KeyTarget>>,
+        tap_pre: Option<bool>,
+    ) -> (bool, Vec<Command>) {
+        let staging = self.engine_state.staging;
+        let Some(r) = self.fx_repr_mut(owner, id) else {
+            return (false, Vec::new());
+        };
+        let before = (r.sidechain, r.tap_pre);
+        let mut cmds = Vec::new();
+        let op = |op| Command::Fx(FxArgs { owner, id, op });
+        let mut differs = false;
+        if let Some(s) = sidechain {
+            // a line that gives `sidechain=` always sends it: a repeat is
+            // harmless, and it names its target, so a waiting line is
+            // dropped with it
+            differs = !staging && (s != r.held || r.held_unknown);
+            r.sidechain = s;
+            cmds.push(op(FxOp::SetRef {
+                which: 0,
+                target: s.map_or(KeyRef::None, KeyTarget::key_ref),
+            }));
+            // a reference that goes out now is held now; a waiting
+            // line's is held when it runs (`note_schedule_fired`)
+            if !staging {
+                r.held = s;
+                r.held_unknown = false;
+            }
+        }
+        if let Some(t) = tap_pre
+            && t != r.tap_pre
+        {
+            r.tap_pre = t;
+            cmds.push(op(FxOp::SetTap { which: 0, pre: t }));
+        }
+        ((r.sidechain, r.tap_pre) != before || differs, cmds)
     }
 
     /// Takes an effect out of the chain, in the mirror, and returns the

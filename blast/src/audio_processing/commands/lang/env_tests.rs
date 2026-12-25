@@ -1,11 +1,12 @@
 //! ENV's tests: the language, the mirror, and the engine end to end.
 
-use super::Code;
+use super::{Code, LangErr};
 use crate::audio_processing::blast_time::sample_rate;
+use crate::audio_processing::commands::procs::env::EnvSet;
 use crate::audio_processing::commands::testing::*;
 use crate::audio_processing::commands::*;
 use crate::audio_processing::engine::{Conductor, VoiceParam};
-use crate::audio_processing::processes::{EnvCurve, EnvShape, LfoTarget, Process};
+use crate::audio_processing::processes::{Draw, EnvCurve, EnvShape, LfoTarget, Process};
 use crate::audio_processing::test_util::{pcm, render, run, setup, track};
 use crate::file_parsing::decode_helpers::AudioFile;
 
@@ -35,11 +36,18 @@ fn env_args(cmd: Command) -> EnvArgs {
     }
 }
 
-fn edit_args(cmd: Command) -> EnvEditArgs {
+// the EnvEdits a restatement made: one, or a batch of them
+fn edits(cmd: Command) -> Vec<EnvEditArgs> {
     match cmd {
-        Command::EnvEdit(args) => args,
-        _ => panic!("expected an EnvEdit"),
+        Command::EnvEdit(args) => vec![args],
+        Command::Batch(b) => b.cmds.into_iter().flat_map(edits).collect(),
+        _ => panic!("expected EnvEdits"),
     }
+}
+
+// the settings of those edits
+fn sets(cmd: Command) -> Vec<EnvSet> {
+    edits(cmd).into_iter().filter_map(|e| e.set).collect()
 }
 
 #[test]
@@ -49,15 +57,15 @@ fn env_defaults() {
     let kick = cp.engine_state.voice_id("kick").unwrap();
     assert_eq!(args.owner, ProcOwner::Voice(kick));
     assert_eq!(args.target, LfoTarget::Voice(VoiceParam::Gain));
-    assert_eq!(args.depth, 1.0);
     assert_eq!(
-        args.shape,
+        *args.shape,
         EnvShape {
-            attack: 0,
-            decay: 20,
-            sustain: 0.0,
+            attack: Draw::Fix(0),
+            decay: Draw::Fix(20),
+            sustain: Draw::Fix(0.0),
             hold: None,
-            release: 0,
+            release: Draw::Fix(0),
+            depth: Draw::Fix(1.0),
             curve: EnvCurve::Exp,
         }
     );
@@ -72,15 +80,15 @@ fn env_defaults() {
         "kick { env e2 a=2f d=4f s=0.5 h=6f r=8f t=pan p=0.25 c=lin }",
     ));
     assert_eq!(args.target, LfoTarget::Voice(VoiceParam::Pan));
-    assert_eq!(args.depth, 0.25);
     assert_eq!(
-        args.shape,
+        *args.shape,
         EnvShape {
-            attack: 2,
-            decay: 4,
-            sustain: 0.5,
-            hold: Some(6),
-            release: 8,
+            attack: Draw::Fix(2),
+            decay: Draw::Fix(4),
+            sustain: Draw::Fix(0.5),
+            hold: Some(Draw::Fix(6)),
+            release: Draw::Fix(8),
+            depth: Draw::Fix(0.25),
             curve: EnvCurve::Lin,
         }
     );
@@ -101,18 +109,18 @@ fn env_durations_fraction_of_period() {
         &mut cp,
         "kick { env a attack=0.5 decay=1b release=5ms }",
     ));
-    assert_eq!(args.shape.attack, 200);
-    assert_eq!(args.shape.decay, 100);
-    assert_eq!(args.shape.release, 240);
+    assert_eq!(args.shape.attack, Draw::Fix(200));
+    assert_eq!(args.shape.decay, Draw::Fix(100));
+    assert_eq!(args.shape.release, Draw::Fix(240));
     assert_eq!(env_of(&cp, "kick", "a").text.attack, "0.5");
     // a longer period stretches the fractions, not the other units
     lok(&mut cp, "voice pad from \"hat\" on 100f in 8");
     let args = env_args(lok(&mut cp, "pad { env a attack=0.5 decay=1b }"));
-    assert_eq!(args.shape.attack, 400);
-    assert_eq!(args.shape.decay, 100);
+    assert_eq!(args.shape.attack, Draw::Fix(400));
+    assert_eq!(args.shape.decay, Draw::Fix(100));
     // a later clock change doesn't stretch what was written
     local(&mut cp, "kick in 8");
-    assert_eq!(env_of(&cp, "kick", "a").shape.attack, 200);
+    assert_eq!(env_of(&cp, "kick", "a").shape.attack, Draw::Fix(200));
 }
 
 #[test]
@@ -124,10 +132,14 @@ fn env_hold_retrigger_word() {
     ));
     assert_eq!(args.shape.hold, None);
     // a duration, and back
-    let edit = edit_args(lok(&mut cp, "kick.a hold=10f"));
-    assert_eq!(edit.shape.unwrap().hold, Some(10));
-    let edit = edit_args(lok(&mut cp, "kick.a hold=retrigger"));
-    assert_eq!(edit.shape.unwrap().hold, None);
+    assert_eq!(
+        sets(lok(&mut cp, "kick.a hold=10f")),
+        [EnvSet::Hold(Some(Draw::Fix(10)))]
+    );
+    assert_eq!(
+        sets(lok(&mut cp, "kick.a hold=retrigger")),
+        [EnvSet::Hold(None)]
+    );
     let errs = lerr(&mut cp, "kick.a hold=now");
     assert_eq!(errs[0].code, Code::WrongType);
     // hit is gone, not an alias
@@ -161,17 +173,19 @@ fn env_unknown_target_e401() {
 }
 
 #[test]
-fn env_over_is_e402() {
+fn env_over_takes_no_in_or_on() {
     let mut cp = session();
     lok(&mut cp, "kick { env a decay=4f }");
     for line in [
-        "kick.a decay=8f over 4",
         "kick { env b decay=4f in 4 }",
         "kick { env b decay=4f on 93b }",
+        "kick.a hold=retrigger over 4",
     ] {
         assert_eq!(lerr(&mut cp, line)[0].code, Code::WrongType, "{line}");
     }
-    assert_eq!(env_of(&cp, "kick", "a").shape.decay, 4);
+    // `over` itself glides the setting
+    lok(&mut cp, "kick.a decay=8f over 4");
+    assert_eq!(env_of(&cp, "kick", "a").shape.decay, Draw::Fix(8));
 }
 
 #[test]
@@ -197,15 +211,17 @@ fn env_same_restatement_noop() {
     let out = local(&mut cp, "kick.a decay=4f sustain=0.2 to=pan depth=0.5");
     assert!(out.contains("W101"), "{out}");
     // the same length written another way changes only what `state` prints
-    let edit = edit_args(lok(&mut cp, "kick.a decay=0.04b"));
-    assert!(edit.shape.is_none());
+    // (nothing for the engine; the mirror's text changes)
+    let out = local(&mut cp, "kick.a decay=0.04b");
+    assert!(!out.contains("W101"), "{out}");
+    assert_eq!(env_of(&cp, "kick", "a").text.decay, "0.04b");
     // restating one setting leaves the others
-    let edit = edit_args(lok(&mut cp, "kick.a sustain=0.4"));
-    let shape = edit.shape.unwrap();
-    assert_eq!((shape.sustain, shape.decay), (0.4, 4));
-    assert!(edit.target.is_none() && edit.depth.is_none());
-    let edit = edit_args(lok(&mut cp, "kick.a depth=0.25 to=gain"));
-    assert_eq!(edit.depth, Some(0.25));
+    let cmd = lok(&mut cp, "kick.a sustain=0.4");
+    assert_eq!(sets(cmd), [EnvSet::Sustain(Draw::Fix(0.4))]);
+    let edit = edits(lok(&mut cp, "kick.a depth=0.25 to=gain"));
+    assert_eq!(edit[0].set, Some(EnvSet::Depth(Draw::Fix(0.25))));
+    assert!(edit[0].target.is_none() && edit[0].rng.is_none());
+    let edit = &edit[1];
     assert_eq!(edit.target, Some(LfoTarget::Voice(VoiceParam::Gain)));
 }
 
@@ -638,4 +654,187 @@ fn env_on_a_group_effect() {
     let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
     // two octaves up at the hit (2 kHz), back to 500 Hz after the decay
     assert!(rms(&out[100..300]) > 5.0 * rms(&out[8000..8200]));
+}
+
+// ---- random values (RNDb) ----
+
+fn codes(errs: &[LangErr]) -> Vec<&'static str> {
+    errs.iter().map(|e| e.code.as_str()).collect()
+}
+
+#[test]
+fn random_parses() {
+    let mut cp = session();
+    // 100 frames to the tick: 1b = 100f, 0.5b = 50f, 5ms = 240f at 48 kHz
+    let args = env_args(lok(
+        &mut cp,
+        "kick { env a decay=rand(0.5b, 2b) hold=pick(0.5b, 1b, 2b) release=rand(5ms, 20ms, 5ms) }",
+    ));
+    assert_eq!(
+        args.shape.decay,
+        Draw::Range {
+            lo: 50,
+            hi: 200,
+            step: None
+        }
+    );
+    assert_eq!(args.shape.hold, Some(Draw::pick(&[50, 100, 200]).unwrap()));
+    assert_eq!(
+        args.shape.release,
+        Draw::Range {
+            lo: 240,
+            hi: 960,
+            step: Some(240)
+        }
+    );
+    // numbers, db-free, variables, nested parentheses, either way round
+    local(&mut cp, "let top = 0.9");
+    let args = env_args(lok(
+        &mut cp,
+        "kick { env b sustain=rand($top, (0.1 + 0.2)) depth=pick(0.5, ((1 - 0.5))) decay=10f }",
+    ));
+    assert_eq!(
+        args.shape.sustain,
+        Draw::Range {
+            lo: 0.3,
+            hi: 0.9,
+            step: None
+        }
+    );
+    assert_eq!(args.shape.depth.bounds(), (0.5, 0.5));
+    // pitch depth in semitones and cents
+    let args = env_args(lok(
+        &mut cp,
+        "kick { env c to=pitch depth=rand(0, 7st) decay=10f }",
+    ));
+    assert_eq!(args.shape.depth.bounds(), (0.0, 7.0));
+}
+
+#[test]
+fn random_not_allowed_here() {
+    let mut cp = session();
+    for line in [
+        "let x = rand(1, 2)",
+        "kick.s 1 2 rand(1, 2) in 4",
+        "kick { seq s 1 2 3 4 in 4 | melo kick 60 pick(1, 2) }",
+        "kick { lfo w to=pan depth=0.5 phase=rand(0, 1) }",
+        "kick { env a decay=4f curve=pick(lin, exp) }",
+        "kick { env a decay=4f hold=pick(retrigger, 1b) }",
+        "kick gain=0.5 over rand(1, 2)",
+        "kick { env a decay=4f to=pick(pan, gain) }",
+        "kick { env a decay=rand(pick(1, 2), 3) }",
+    ] {
+        let errs = lerr(&mut cp, line);
+        assert!(
+            codes(&errs).iter().any(|c| *c == "E208" || *c == "E402"),
+            "{line}: {errs:?}"
+        );
+    }
+    // different units are fine
+    lok(&mut cp, "kick { env u decay=rand(50ms, 1b) }");
+    for line in [
+        "kick { seq s 1 2 in 4 | melo kick 60 62 order=pick(seq, urn) }",
+        "kick { seq s 1 2 in 4 | melo kick 60 62 rand=pick(0.1, 0.2) }",
+        "kick { wave w shape=pick(sine, saw) }",
+        "kick { env a decay=4f to=pick(pan, gain) }",
+        "kick { env a decay=4f curve=rand(1, 2) }",
+        "kick loop=pick(forward, pingpong)",
+    ] {
+        let errs = lerr(&mut cp, line);
+        assert_eq!(errs[0].code.as_str(), "E208", "{line}: {errs:?}");
+    }
+    // the message is the shared one
+    let errs = lerr(&mut cp, "kick { lfo w to=pan depth=0.5 phase=rand(0, 1) }");
+    assert_eq!(errs[0].code.as_str(), "E208");
+    assert!(
+        errs[0]
+            .message
+            .contains("only env settings, lfo depth/freq/offset and voice, group, effect and wave parameters take them"),
+        "{errs:?}"
+    );
+    let errs = lerr(&mut cp, "let x = pick(1, 2)");
+    assert_eq!(errs[0].code.as_str(), "E208");
+    let errs = lerr(&mut cp, "kick { env a decay=4f hold=pick(retrigger, 1b) }");
+    assert_eq!(errs[0].code.as_str(), "E208");
+}
+
+#[test]
+fn random_args_checked() {
+    let mut cp = session();
+    for (line, code) in [
+        ("kick { env a decay=rand(1b) }", "E402"),
+        ("kick { env a decay=rand(1b, 2b, 3b, 4b) }", "E402"),
+        ("kick { env a decay=pick(1b) }", "E402"),
+        ("kick { env a decay=rand(1b, 2b, 0b) }", "E403"),
+        ("kick { env a sustain=rand(0, 2) }", "E403"),
+        ("kick { env a sustain=pick(0.5, 1b) }", "E402"),
+        ("kick { env a decay=rand(0.5, 50ms) }", "E402"),
+        ("kick { env a hold=pick(0.5, 1b) }", "E402"),
+        ("kick { env a to=pan depth=rand(0, 7st) }", "E402"),
+        ("kick { env a decay=rand(5hz, 1b) }", "E402"),
+        ("kick { env a decay=rand(-1, 1) }", "E403"),
+        ("kick { env a decay=4f depth=rand(0.5, 2) }", "E403"),
+    ] {
+        let errs = lerr(&mut cp, line);
+        assert_eq!(codes(&errs), [code], "{line}: {errs:?}");
+    }
+    // 17 picks is one too many; 16 is fine
+    let many = |n: usize| {
+        let list: Vec<String> = (0..n).map(|i| format!("{}f", i + 1)).collect();
+        format!("kick {{ env a decay=pick({}) }}", list.join(", "))
+    };
+    assert_eq!(codes(&lerr(&mut cp, &many(17))), ["E402"]);
+    let args = env_args(lok(&mut cp, &many(16)));
+    assert_eq!(
+        args.shape.decay,
+        Draw::pick(&(1..=16).collect::<Vec<u32>>()).unwrap()
+    );
+}
+
+#[test]
+fn state_prints_random_as_written() {
+    let mut cp = session();
+    lok(
+        &mut cp,
+        "kick { env amp attack=5ms decay=rand(50ms, 300ms) sustain=pick(0.3, 0.6) hold=pick(0.5b, 1b, 2b) release=200ms depth=rand(0.5, 1, 0.25) seed=3 }",
+    );
+    let text = cp.state(None).unwrap();
+    assert!(
+        text.contains("env amp attack=5ms decay=rand(50ms, 300ms) sustain=pick(0.3, 0.6) hold=pick(0.5b, 1b, 2b) release=200ms depth=rand(0.5, 1, 0.25) seed=3"),
+        "{text}"
+    );
+    let mut fresh = lang_processor();
+    sample_rate::set(48_000);
+    lok(&mut fresh, &text);
+    assert_eq!(fresh.state(None).unwrap(), text);
+    // the same draws restated is no change; a plain value ends the random one
+    let out = local(
+        &mut cp,
+        "kick.amp hold=pick(0.5b, 1b, 2b) sustain=pick(0.3, 0.6)",
+    );
+    assert!(out.contains("W101"), "{out}");
+    lok(&mut cp, "kick.amp hold=1b sustain=0.5");
+    let text = cp.state(None).unwrap();
+    assert!(text.contains("sustain=0.5 hold=1b"), "{text}");
+    assert!(!text.contains("pick(0.3"), "{text}");
+}
+
+#[test]
+fn env_seed_setting() {
+    let mut cp = session();
+    let args = env_args(lok(&mut cp, "kick { env a decay=rand(1b, 4b) seed=7 }"));
+    assert_eq!(env_of(&cp, "kick", "a").seed, Some(7));
+    let _ = args;
+    // short form, restated: a new seed re-seeds, the same one is no change
+    let edit = edits(lok(&mut cp, "kick.a e=9"));
+    assert!(edit[0].rng.is_some() && edit[0].set.is_none());
+    assert_eq!(env_of(&cp, "kick", "a").seed, Some(9));
+    let out = local(&mut cp, "kick.a seed=9");
+    assert!(out.contains("W101"), "{out}");
+    // a fixed env has no live rng; its first random setting seeds one
+    lok(&mut cp, "kick { env b decay=4f }");
+    assert!(!env_of(&cp, "kick", "b").live_rng);
+    let edit = edits(lok(&mut cp, "kick.b decay=rand(4f, 8f)"));
+    assert!(edit.iter().any(|e| e.rng.is_some()));
+    assert!(env_of(&cp, "kick", "b").live_rng);
 }

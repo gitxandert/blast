@@ -60,38 +60,6 @@ enum Due {
 /// never run.
 const NO_MARK: u32 = u32::MAX;
 
-/// The IDs a tree of commands makes, kept on the stack (the audio thread
-/// allocates nothing). Past its room it says everything is made, which only
-/// makes the checks that use it more lenient.
-struct Made {
-    ids: [Option<AnyId>; 64],
-    n: usize,
-    overflow: bool,
-}
-
-impl Made {
-    fn of(cmd: &Command) -> Made {
-        let mut made = Made {
-            ids: [None; 64],
-            n: 0,
-            overflow: false,
-        };
-        created_ids(cmd, &mut |id| {
-            if made.n < made.ids.len() {
-                made.ids[made.n] = Some(id);
-                made.n += 1;
-            } else {
-                made.overflow = true;
-            }
-        });
-        made
-    }
-
-    fn has(&self, id: AnyId) -> bool {
-        self.overflow || self.ids[..self.n].contains(&Some(id))
-    }
-}
-
 /// Where a script slot's counting clock was when its last segment fired.
 #[derive(Clone, Copy, Debug)]
 struct Mark {
@@ -115,6 +83,15 @@ struct Pending {
 
 /// The table of waiting commands: a fixed number of slots.
 pub struct Schedule {
+    // an entry is applying: what the sweep drops now, the mirror has had no
+    // word of yet (it words a removal that is typed)
+    applying: bool,
+    // the commands of the entry that is applying still to come, last first:
+    // the sweeps between them must not take what they make for gone
+    rest: Vec<Command>,
+    // the command applying only makes things: nothing can have gone missing,
+    // so it needs no sweep
+    creating: bool,
     slots: Vec<Option<Pending>>,
     live: usize,
     next_order: u64,
@@ -134,6 +111,9 @@ impl Schedule {
             steps: 0.0,
         };
         Schedule {
+            applying: false,
+            rest: Vec::new(),
+            creating: false,
             slots,
             live: 0,
             next_order: 0,
@@ -158,6 +138,45 @@ impl Schedule {
         *slot = Some(pending);
         self.live += 1;
         Ok(())
+    }
+}
+
+fn watch_index(i: usize) -> u16 {
+    u16::try_from(i).map_or(WATCH_GONE - 1, |i| i.min(WATCH_GONE - 1))
+}
+
+// the entry `n` places on in tree order, counting as `stranded` does
+fn nth_entry<'a>(cmd: &'a mut Command, n: &mut usize) -> Option<&'a mut Command> {
+    if matches!(cmd, Command::Schedule(_)) && *n == 0 {
+        return Some(cmd);
+    }
+    match cmd {
+        Command::Batch(a) => a.cmds.iter_mut().find_map(|c| nth_entry(c, n)),
+        Command::Schedule(a) => {
+            *n -= 1;
+            if holds_no_statement(&a.cmd) {
+                nth_entry(&mut a.cmd, n)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+// whether `cmd` makes an object and takes none away (a group may free a
+// member's own clock, a clock move the one it leaves)
+fn only_creates(cmd: &Command) -> bool {
+    match cmd {
+        Command::Load(_)
+        | Command::Tc(_)
+        | Command::Seq(_)
+        | Command::Lfo(_)
+        | Command::Env(_)
+        | Command::Rnd(_) => true,
+        Command::Fx(a) => matches!(a.op, FxOp::Insert { .. }),
+        Command::Wave(a) => matches!(a.op, WaveOp::Insert { .. }),
+        _ => false,
     }
 }
 
@@ -358,21 +377,34 @@ impl Conductor {
                 .voices
                 .get(voice.index())
                 .and_then(|v| v.waves.generation(id, param)),
-            GlideRef::Proc(p) => self.procs.get(p.index()).map(|s| s.generation),
+            GlideRef::Proc { id, setting } => self
+                .procs
+                .get(id.index())
+                .map(|s| s.generations[setting.slot()]),
+            GlideRef::Object(id) => self.exists(id).then_some(0),
         }
     }
 
-    // the index of the first watched glide that was replaced, or `u16::MAX`
-    // if its object is gone; `None` if all ran their course
+    // the index of the first watched glide that was replaced, or of the first
+    // whose object is gone (with `WATCH_GONE`); `None` if all ran their course
     fn cut_short(&self, watch: &[GlideWatch]) -> Option<u16> {
         watch
             .iter()
             .enumerate()
             .find_map(|(i, w)| match self.glide_generation(w.glide) {
                 Some(g) if g == w.generation => None,
-                Some(_) => Some(u16::try_from(i).unwrap_or(u16::MAX - 1)),
-                None => Some(u16::MAX),
+                Some(_) => Some(watch_index(i)),
+                None => Some(watch_index(i) | WATCH_GONE),
             })
+    }
+
+    // the `ChainDropped` index for an entry found naming something gone: the
+    // first gone thing it watches, or `u16::MAX` if it is none of those
+    fn gone_watch(&self, watch: &[GlideWatch]) -> u16 {
+        watch
+            .iter()
+            .position(|w| self.glide_generation(w.glide).is_none())
+            .map_or(u16::MAX, |i| watch_index(i) | WATCH_GONE)
     }
 
     /// Applies every entry that is due, in arrival order, and retires its
@@ -383,20 +415,22 @@ impl Conductor {
         }
         // re-evaluated after each, since an applied `start` moves a clock,
         // and an applied entry may add more that are due now
+        let mut dropped = false;
         while let Some(i) = self.next_due() {
             let Some(mut pending) = self.schedule.slots[i].take() else {
                 break;
             };
             self.schedule.live -= 1;
+            let retired = self.schedule.retired;
             // the sweep leaves nothing dangling; this is the last guard
-            if pending.watch.is_none() && holds_no_statement(&pending.cmd) {
-                let made = Made::of(&pending.cmd);
-                self.neutralise(&mut pending.cmd, &made, false);
+            if self.only_holds_entries(&pending) {
+                self.neutralise(&mut pending.cmd, false);
             }
+            dropped |= self.schedule.retired != retired;
             let stale = self.names_missing(&pending, false);
             let cut = match (&pending.watch, stale) {
                 (Some(watch), false) => self.cut_short(watch),
-                (Some(_), true) => Some(u16::MAX),
+                (Some(watch), true) => Some(self.gone_watch(watch)),
                 (None, _) => None,
             };
             if let Some(watch) = cut {
@@ -407,23 +441,64 @@ impl Conductor {
             } else if !stale {
                 let taken = std::mem::replace(&mut *pending.cmd, empty());
                 self.firing = self.due_position(&pending.due);
-                self.apply(taken);
+                self.schedule.applying = true;
+                self.apply_fired(taken);
+                self.schedule.applying = false;
                 self.firing = None;
                 self.drop_fired(pending);
                 continue;
             }
             self.drop_scheduled(pending);
+            dropped = true;
+        }
+        // what a dropped entry would have made isn't coming: the entries that
+        // wait on it go too, before its IDs are handed out again (the mirror
+        // does that only once it has heard of the drop)
+        if dropped {
+            self.sweep_waiting();
         }
     }
 
+    // as `apply`, but a batch keeps what is left of it where the sweeps can
+    // see it. Nothing is allocated: the commands stay in their own Vec, and
+    // the mirror never nests batches.
+    fn apply_fired(&mut self, cmd: Command) {
+        let Command::Batch(mut args) = cmd else {
+            return self.apply(cmd);
+        };
+        args.cmds.reverse();
+        self.schedule.rest = args.cmds;
+        while let Some(cmd) = self.schedule.rest.pop() {
+            self.schedule.creating = only_creates(&cmd);
+            self.apply(cmd);
+            self.schedule.creating = false;
+        }
+        // the emptied Vec still owns its buffer
+        let emptied = std::mem::take(&mut self.schedule.rest);
+        self.retire(Garbage::Commands(emptied));
+    }
+
     /// Drops every waiting entry that names an object that no longer
-    /// exists, unapplied. Runs after a command that removed something, so
-    /// an ID the command freed hasn't been handed out again yet. Costs
+    /// exists, unapplied. Runs after a command that removed something, and
+    /// after an entry was dropped as it came due (what it would have made isn't
+    /// coming), so an ID that freed hasn't been handed out again yet. Costs
     /// nothing while the table is empty; never allocates.
     pub(crate) fn sweep_waiting(&mut self) {
-        if self.schedule.live == 0 {
+        if self.schedule.creating {
             return;
         }
+        // again after a drop: what the dropped entry would have made is no
+        // longer coming, for the entries this pass had already let by
+        while self.schedule.live > 0 {
+            let retired = self.schedule.retired;
+            self.sweep_pass();
+            if self.schedule.retired == retired {
+                break;
+            }
+        }
+    }
+
+    fn sweep_pass(&mut self) {
         for i in 0..self.schedule.slots.len() {
             let Some(mut pending) = self.schedule.slots[i].take() else {
                 continue;
@@ -431,11 +506,23 @@ impl Conductor {
             // an entry with no statement of its own (a head, a tail, a wait)
             // outlives a missing object: only the statements nested in it
             // that name it go
-            if pending.watch.is_none() && holds_no_statement(&pending.cmd) {
-                let made = Made::of(&pending.cmd);
-                self.neutralise(&mut pending.cmd, &made, true);
+            if self.only_holds_entries(&pending) {
+                self.neutralise(&mut pending.cmd, true);
             }
             if self.names_missing(&pending, true) {
+                // a `thenif` says why, unless the removal was typed (the
+                // mirror words that one); ending a range glide's random value
+                // (its parameter set again) is no removal to the mirror
+                let dropped = self.ended_random(&pending).or_else(|| {
+                    let watch = pending.watch.as_ref().filter(|_| self.schedule.applying);
+                    watch.map(|w| self.gone_watch(w))
+                });
+                if let Some(watch) = dropped {
+                    self.emit(Event::ChainDropped {
+                        seq_no: pending.seq_no,
+                        watch,
+                    });
+                }
                 self.schedule.live -= 1;
                 self.drop_scheduled(pending);
             } else {
@@ -444,80 +531,146 @@ impl Conductor {
         }
     }
 
+    // whether an entry has no statement of its own to lose, only entries:
+    // a head, a tail or a wait, and a `thenif` on a wait while all it watches
+    // is there
+    fn only_holds_entries(&self, p: &Pending) -> bool {
+        holds_no_statement(&p.cmd)
+            && p.watch.as_ref().is_none_or(|watch| {
+                watch
+                    .iter()
+                    .all(|w| self.glide_generation(w.glide).is_some())
+            })
+    }
+
     // inside a statement-free box: replaces each nested entry that names a
     // missing object by an empty batch, retiring it and what it nested.
     // Nothing is freed here; the entry's box and watch leave as garbage.
     //
-    // `made` is what the whole tree makes: a name it makes isn't gone yet,
-    // even if a sibling entry that names it comes before the one that makes it
-    // in the tree. With `lenient`, so is a name that any entry in the table
-    // makes (the sweep runs while the maker still waits).
-    fn neutralise(&mut self, cmd: &mut Command, made: &Made, lenient: bool) {
-        match cmd {
-            Command::Batch(a) => {
-                for c in a.cmds.iter_mut() {
-                    self.neutralise(c, made, lenient);
-                }
-            }
-            Command::Schedule(a) => {
-                let free = matches!(
-                    a.when,
-                    WhenSpec::AfterGlides { watch: None }
-                        | WhenSpec::At { .. }
-                        | WhenSpec::After { .. }
-                        | WhenSpec::AfterMark { .. }
-                ) && holds_no_statement(&a.cmd);
-                if free {
-                    let own_clock_gone = match a.when {
-                        WhenSpec::At { tempo, .. }
-                        | WhenSpec::After { tempo, .. }
-                        | WhenSpec::AfterMark { tempo, .. } => self.tempo_state(tempo).is_none(),
-                        WhenSpec::AfterGlides { .. } => false,
-                    };
-                    if !own_clock_gone {
-                        self.neutralise(&mut a.cmd, made, lenient);
-                        return;
-                    }
-                } else {
-                    let mut missing = false;
-                    visit_ids(cmd, &mut |id| missing |= self.gone(id, made, lenient));
-                    if !missing {
-                        return;
-                    }
-                }
-                let Command::Schedule(args) = std::mem::replace(cmd, empty()) else {
-                    return;
-                };
-                self.retire_nested(&args.cmd);
-                self.schedule.retired += 1;
-                self.last_retired = self.frame;
-                self.emit(Event::ScheduleFired {
-                    seq_no: args.seq_no,
-                    total: self.schedule.retired,
-                    applied: false,
-                });
-                if let WhenSpec::AfterGlides { watch: Some(w) } = args.when {
-                    self.retire(Garbage::Watch(w));
-                }
-                self.retire(Garbage::Scheduled(args.cmd));
-            }
-            _ => {}
+    // A name the tree makes isn't gone yet, even if a sibling entry that
+    // names it comes before the one that makes it. The tree itself is
+    // searched for that, however much it makes, so entries are found on one
+    // pass and dropped on another. With `lenient`, so is a name that any
+    // entry in the table makes (the sweep runs while the maker still waits).
+    fn neutralise(&mut self, root: &mut Command, lenient: bool) {
+        // one at a time: what was dropped makes nothing any more
+        while let Some(mut n) = self.stranded(root, root, lenient, &mut 0) {
+            let Some(cmd) = nth_entry(root, &mut n) else {
+                return;
+            };
+            self.drop_nested(cmd, lenient);
         }
+    }
+
+    // the number (in tree order, from `seen`) of the first entry under `cmd`
+    // that names something gone
+    fn stranded(
+        &self,
+        root: &Command,
+        cmd: &Command,
+        lenient: bool,
+        seen: &mut usize,
+    ) -> Option<usize> {
+        match cmd {
+            Command::Batch(a) => a
+                .cmds
+                .iter()
+                .find_map(|c| self.stranded(root, c, lenient, seen)),
+            Command::Schedule(a) => {
+                let at = *seen;
+                *seen += 1;
+                let mut missing = false;
+                let mut check = |id| missing |= self.gone(id, root, lenient);
+                if !holds_no_statement(&a.cmd) {
+                    visit_ids(cmd, &mut check);
+                    return missing.then_some(at);
+                }
+                // its clock, or something its `thenif` watches
+                match &a.when {
+                    WhenSpec::At { tempo, .. }
+                    | WhenSpec::After { tempo, .. }
+                    | WhenSpec::AfterMark { tempo, .. } => {
+                        missing = self.tempo_state(*tempo).is_none();
+                    }
+                    WhenSpec::AfterGlides { watch } => {
+                        for w in watch.iter().flat_map(|w| w.iter()) {
+                            glide_ids(w.glide, &mut check);
+                        }
+                    }
+                }
+                if missing {
+                    Some(at)
+                } else {
+                    self.stranded(root, &a.cmd, lenient, seen)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    // retires the entry `cmd`, unapplied
+    fn drop_nested(&mut self, cmd: &mut Command, lenient: bool) {
+        let Command::Schedule(args) = std::mem::replace(cmd, empty()) else {
+            return;
+        };
+        // a `thenif` says why, unless a typed removal swept it
+        if (!lenient || self.schedule.applying)
+            && let WhenSpec::AfterGlides { watch: Some(w) } = &args.when
+        {
+            self.emit(Event::ChainDropped {
+                seq_no: args.seq_no,
+                watch: self.gone_watch(w),
+            });
+        }
+        self.retire_nested(&args.cmd);
+        self.schedule.retired += 1;
+        self.last_retired = self.frame;
+        self.emit(Event::ScheduleFired {
+            seq_no: args.seq_no,
+            total: self.schedule.retired,
+            applied: false,
+        });
+        if let WhenSpec::AfterGlides { watch: Some(w) } = args.when {
+            self.retire(Garbage::Watch(w));
+        }
+        self.retire(Garbage::Scheduled(args.cmd));
+    }
+
+    // the index of the first watched range glide whose random value is gone
+    // while its owner is still there
+    fn ended_random(&self, p: &Pending) -> Option<u16> {
+        let watch = p.watch.as_ref()?;
+        watch.iter().enumerate().find_map(|(i, w)| match w.glide {
+            GlideRef::Proc {
+                id,
+                setting: ProcSetting::Rnd(owner),
+            } if self.procs.get(id.index()).is_none()
+                && match owner {
+                    ProcOwner::Voice(v) => self.voices.get(v.index()).is_some(),
+                    ProcOwner::Group(g) => self.groups.get(g.index()).is_some(),
+                    ProcOwner::Session => true,
+                } =>
+            {
+                Some(watch_index(i))
+            }
+            _ => None,
+        })
     }
 
     // whether an object a command names is gone: it isn't there, and nothing
     // that waits will make it
-    fn gone(&self, id: AnyId, made: &Made, lenient: bool) -> bool {
-        !self.exists(id) && !made.has(id) && !(lenient && self.table_creates(id))
+    fn gone(&self, id: AnyId, tree: &Command, lenient: bool) -> bool {
+        !self.exists(id) && !creates_id(tree, id) && !(lenient && self.table_creates(id))
     }
 
-    // whether an entry in the table makes `id`
+    // whether an entry in the table, or the one that is applying, makes `id`
     fn table_creates(&self, id: AnyId) -> bool {
+        let waiting = self.schedule.slots.iter().flatten().map(|p| &*p.cmd);
         self.schedule
-            .slots
+            .rest
             .iter()
-            .flatten()
-            .any(|p| creates_id(&p.cmd, id))
+            .chain(waiting)
+            .any(|cmd| creates_id(cmd, id))
     }
 
     // whether the entry's clock or anything its command names is gone
@@ -527,14 +680,14 @@ impl Conductor {
             Due::Frame(_) => false,
         };
         // a statement-free entry names nothing itself (see `neutralise`)
-        if p.watch.is_none() && holds_no_statement(&p.cmd) {
-            return missing;
+        if !holds_no_statement(&p.cmd) {
+            visit_ids(&p.cmd, &mut |id| {
+                // the tree is only searched for a name that isn't there
+                missing |= !self.exists(id)
+                    && !creates_id(&p.cmd, id)
+                    && !(lenient && self.table_creates(id));
+            });
         }
-        visit_ids(&p.cmd, &mut |id| {
-            // the tree is only searched for a name that isn't there
-            missing |=
-                !self.exists(id) && !creates_id(&p.cmd, id) && !(lenient && self.table_creates(id));
-        });
         if let Some(watch) = &p.watch {
             for w in watch.iter() {
                 missing |= self.glide_generation(w.glide).is_none();
@@ -549,6 +702,7 @@ impl Conductor {
             AnyId::Voice(v) => self.voices.get(v.index()).is_some(),
             AnyId::Group(g) => self.groups.get(g.index()).is_some(),
             AnyId::Tempo(t) => self.tempos.get(t.index()).is_some(),
+            AnyId::Tuning(t) => self.tunings.get(t.index()).is_some(),
             AnyId::Proc(p) => self.procs.get(p.index()).is_some(),
             AnyId::Track(t) => self.tracks.get(t.index()).is_some(),
             AnyId::Buffer(b) => self.buffers.get(b.index()).is_some_and(Option::is_some),

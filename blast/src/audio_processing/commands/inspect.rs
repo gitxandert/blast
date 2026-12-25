@@ -20,6 +20,7 @@ use super::lang::lexer::{Kw, Tok, Token, lex};
 use super::lang::names::{Named, all_names, lookup};
 use super::lang::schema::{ACTIONS, BlockUse, SettingType, kind_word, schema};
 use super::reprs::{EngineState, ProcOwner};
+use crate::audio_processing::engine::glide::CURVE_WORDS;
 
 /// Which names `CmdProcessor::names` lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,9 @@ pub enum NameKind {
     Packet,
     /// Tracks (written quoted in the language).
     Track,
+    /// Tunings (TUNa).
+    Tuning,
+    Vis,
     /// Clocks, voices, groups, seqs and packets (no tracks).
     Any,
 }
@@ -66,6 +70,8 @@ impl CmdProcessor {
                 .map(|p| owned_name(es, p.owner, &p.name))
                 .collect(),
             NameKind::Track => es.tracks.keys().cloned().collect(),
+            NameKind::Tuning => es.tunings.values().map(|t| t.name.clone()).collect(),
+            NameKind::Vis => es.vis_list().iter().map(|v| v.name.clone()).collect(),
             NameKind::Any => [
                 NameKind::Clock,
                 NameKind::Voice,
@@ -227,6 +233,12 @@ impl CmdProcessor {
                     _ => Vec::new(),
                 };
             }
+            Some(Tok::Kw(Kw::Audio | Kw::Images)) => {
+                return match st.len() {
+                    1 => words(&["from"]),
+                    _ => Vec::new(),
+                };
+            }
             Some(Tok::Kw(Kw::Help)) => {
                 return if st.len() == 1 {
                     help_words()
@@ -239,8 +251,13 @@ impl CmdProcessor {
 
         match last {
             Tok::Kw(Kw::On) => names(&[NameKind::Clock, NameKind::Group, NameKind::Voice]),
+            Tok::Kw(Kw::From) if self.object_kind(st) == Some(Kind::Vis) => {
+                let images = self.images(super::lang::Span::default());
+                images.map_or_else(|_| Vec::new(), |i| i.names().map(String::from).collect())
+            }
             Tok::Kw(Kw::From) if self.object_kind(st) != Some(Kind::Track) => self.track_words(),
             Tok::Eq => self.setting_words(st),
+            Tok::Kind(Kind::Morph) => names(&[NameKind::Vis]),
             Tok::Name(_)
             | Tok::Num(_)
             | Tok::Dur(..)
@@ -249,7 +266,14 @@ impl CmdProcessor {
             | Tok::Str(_)
             | Tok::Var(_)
             | Tok::RParen
-            | Tok::Kw(Kw::Yes | Kw::No | Kw::All) => self.item_words(st),
+            | Tok::Kw(Kw::Yes | Kw::No | Kw::All) => {
+                let mut out = self.item_words(st);
+                // `over D` just typed: a curve may follow
+                if after_over_duration(st) {
+                    out.extend(CURVE_WORDS.iter().map(|c| c.word.to_string()));
+                }
+                out
+            }
             _ => Vec::new(),
         }
     }
@@ -277,8 +301,8 @@ impl CmdProcessor {
         let (kinds, tracks): (&[NameKind], bool) = match action {
             ActionWord::Rescan => return Vec::new(),
             ActionWord::Ungroup => (&[Group, Voice], false),
-            ActionWord::Remove => (&[Clock, Voice, Group, Seq, Packet], true),
-            _ => (&[Clock, Voice, Group, Seq, Packet], false),
+            ActionWord::Remove => (&[Clock, Voice, Group, Seq, Packet, Tuning, Vis], true),
+            _ => (&[Clock, Voice, Group, Seq, Packet, Vis], false),
         };
         let mut out: Vec<String> = kinds.iter().flat_map(|k| self.top_names(*k)).collect();
         if tracks {
@@ -292,17 +316,29 @@ impl CmdProcessor {
 
     // the value words of the setting before `=`
     fn setting_words(&self, st: &[Token]) -> Vec<String> {
-        let (Some(kind), Some(Tok::Name(n))) = (
+        let (Some(kind), Some(word)) = (
             self.object_kind(st),
             st.len().checked_sub(2).map(|i| &st[i].kind),
         ) else {
             return Vec::new();
+        };
+        // `tuning=` is a keyword that is also a setting
+        let n = match word {
+            Tok::Name(n) => n.as_str(),
+            Tok::Kind(Kind::Tuning) => "tuning",
+            _ => return Vec::new(),
         };
         let Some(spec) = built_settings(schema(kind)).find(|s| setting_is(s.name, s.short, n))
         else {
             return Vec::new();
         };
         match spec.ty {
+            // a voice's or group's tuning: the session's tunings, or none
+            SettingType::Word([]) if spec.name == "tuning" => {
+                let mut out = self.names(NameKind::Tuning);
+                out.push("none".to_string());
+                out
+            }
             SettingType::Word(words) => words.iter().map(|w| w.to_string()).collect(),
             SettingType::NumberOr { words, .. } => words.iter().map(|w| w.to_string()).collect(),
             SettingType::Bool => vec!["yes".to_string(), "no".to_string()],
@@ -325,6 +361,8 @@ impl CmdProcessor {
             .windows(2)
             .filter_map(|w| match (&w[0].kind, &w[1].kind) {
                 (Tok::Name(n), Tok::Eq) => Some(n.as_str()),
+                // (`over=` of a morph)
+                (word, Tok::Eq) => word.keyword_text(),
                 _ => None,
             })
             .collect();
@@ -493,10 +531,19 @@ fn setting_is(name: &str, short: char, written: &str) -> bool {
     name == written || written.chars().eq(std::iter::once(short))
 }
 
+// whether `st` ends with `over` and one duration
+fn after_over_duration(st: &[Token]) -> bool {
+    let Some(i) = st.iter().rposition(|t| t.kind == Tok::Kw(Kw::Over)) else {
+        return false;
+    };
+    matches!(&st[i + 1..], [t] if matches!(t.kind, Tok::Num(_) | Tok::Dur(..) | Tok::Var(_)))
+}
+
 fn help_words() -> Vec<String> {
     let mut out: Vec<String> = kinds().map(|k| kind_word(k).to_string()).collect();
     out.extend(ACTIONS.iter().map(|a| a.word.to_string()));
     out.extend(OTHER_WORDS.iter().map(|(w, _)| w.to_string()));
+    out.push("over".to_string());
     out
 }
 
@@ -898,6 +945,32 @@ mod tests {
         );
         assert_eq!(comp(&cp, "start kick at 4 by sl"), strs(&["slow"]));
         assert_eq!(comp(&cp, "clock main 130b after 2 by m"), strs(&["main"]));
+    }
+
+    #[test]
+    fn complete_curves_after_over() {
+        let cp = session();
+        assert_eq!(comp(&cp, "kick gain=0 over 2b ex"), strs(&["exp"]));
+        assert_eq!(
+            comp(&cp, "kick gain=0 over 2b sm"),
+            strs(&["smooth", "smoother"])
+        );
+        assert!(comp(&cp, "kick gain=0 over 2b i").contains(&"in".to_string()));
+        // not before the duration, and not after something else
+        assert!(!comp(&cp, "kick gain=0 over ").contains(&"exp".to_string()));
+        assert!(!comp(&cp, "kick gain=0 ").contains(&"exp".to_string()));
+        // `help over` is a word too
+        assert_eq!(comp(&cp, "help ov"), strs(&["over"]));
+    }
+
+    #[test]
+    fn help_over_lists_the_curves() {
+        let mut cp = session();
+        let text = crate::audio_processing::commands::testing::local(&mut cp, "help over");
+        for word in ["lin", "exp", "log", "inout", "sine", "smooth", "smoother"] {
+            assert!(text.contains(word), "{text}");
+        }
+        assert!(text.contains("strength 4 (0.1 to 20)"), "{text}");
     }
 
     #[test]

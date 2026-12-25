@@ -1,5 +1,6 @@
 use std::{
     fmt,
+    path::Path,
     process::ExitCode,
     sync::{Arc, mpsc},
     thread,
@@ -12,6 +13,7 @@ pub mod history;
 pub mod line_editor;
 pub mod repl;
 pub mod terminal;
+pub mod visuals;
 
 use crate::audio_processing::{
     blast_time::sample_rate,
@@ -20,7 +22,7 @@ use crate::audio_processing::{
 };
 use crate::cli::Options;
 use crate::file_parsing::{
-    decode_helpers::DecodeError, load_assets, preferred_config, scan_assets,
+    AssetInfo, AudioFile, decode_helpers::DecodeError, load_assets, preferred_config, scan_assets,
 };
 use agent::Agent;
 use audio::{AudioErr, StreamStatus};
@@ -35,10 +37,6 @@ pub enum RunErr {
         dir: String,
         err: DecodeError,
     },
-    /// Nothing in the assets directory can be played.
-    NoAssets {
-        dir: String,
-    },
     Audio(AudioErr),
     /// The terminal couldn't enter raw mode (stdin isn't a terminal?).
     Terminal(std::io::Error),
@@ -52,7 +50,6 @@ impl fmt::Display for RunErr {
             RunErr::Assets { dir, err } => {
                 write!(f, "could not load assets from '{dir}': {err}")
             }
-            RunErr::NoAssets { dir } => write!(f, "No playable audio files in '{dir}'"),
             RunErr::Audio(e) => write!(f, "{e}"),
             RunErr::Terminal(e) => write!(f, "could not set up the terminal: {e}"),
             RunErr::Export(e) => write!(f, "{e}"),
@@ -65,6 +62,44 @@ impl std::error::Error for RunErr {}
 impl From<AudioErr> for RunErr {
     fn from(e: AudioErr) -> Self {
         RunErr::Audio(e)
+    }
+}
+
+/// What a session starts with from its audio folder.
+pub(crate) struct Start {
+    assets: Vec<AssetInfo>,
+    /// The files' own, or 48 kHz stereo without any.
+    pub(crate) rate: u32,
+    pub(crate) channels: u32,
+    pub(crate) warning: Option<String>,
+}
+
+impl Start {
+    pub(crate) fn load(&self, rate: u32, channels: u32) -> Result<Vec<AudioFile>, DecodeError> {
+        if self.assets.is_empty() {
+            return Ok(Vec::new());
+        }
+        load_assets(&self.assets, rate, channels)
+    }
+}
+
+/// Looks through the audio folder. One that is missing or empty is no reason
+/// not to start: a script can name another (`audio from`).
+pub(crate) fn scan_start(dir: &Path) -> Start {
+    let (assets, why) = match scan_assets(dir) {
+        Ok(assets) => (assets, "no playable audio files".to_string()),
+        Err(e) => (Vec::new(), e.to_string()),
+    };
+    let found = preferred_config(&assets);
+    let (rate, channels) = found.unwrap_or((48_000, 2));
+    let warning = found
+        .is_none()
+        .then(|| format!("Warn: no audio from '{}': {why}", dir.display()));
+    Start {
+        assets,
+        rate,
+        channels,
+        warning,
     }
 }
 
@@ -126,7 +161,8 @@ pub fn run_blast(options: &Options) -> Result<ExitCode, RunErr> {
             seed: options.seed.unwrap_or(0),
             progress: true,
         };
-        crate::export::render::render_script(&opts).map_err(RunErr::Export)?;
+        crate::export::render::render_with(&opts, options.images_dir.as_deref())
+            .map_err(RunErr::Export)?;
         return Ok(ExitCode::SUCCESS);
     }
     let agent = options.agent;
@@ -146,14 +182,14 @@ pub fn run_blast(options: &Options) -> Result<ExitCode, RunErr> {
         dir: dir.clone(),
         err,
     };
-    let assets = scan_assets(&options.assets_dir).map_err(assets_err)?;
-    let Some((want_rate, want_channels)) = preferred_config(&assets) else {
-        return Err(RunErr::NoAssets { dir });
-    };
+    let start = scan_start(&options.assets_dir);
+    if let Some(warning) = &start.warning {
+        say(warning);
+    }
     let device = audio::open_device(options.device.as_deref())?;
-    let out = audio::choose_config(&device, want_rate, want_channels)?;
+    let out = audio::choose_config(&device, start.rate, start.channels)?;
     let (rate, num_channels) = (out.config.sample_rate, u32::from(out.config.channels));
-    let files = load_assets(&assets, rate, num_channels).map_err(assets_err)?;
+    let files = start.load(rate, num_channels).map_err(assets_err)?;
 
     say("Loaded tracks [");
     for file in &files {
@@ -174,10 +210,14 @@ pub fn run_blast(options: &Options) -> Result<ExitCode, RunErr> {
     let mut engine_state = EngineState::new(files, num_channels as usize);
     // `rescan` and relative `track … from` paths start here
     engine_state.set_assets_dir(Some(options.assets_dir.clone()));
+    if options.assets_dir != crate::cli::default_assets() {
+        engine_state.name_audio_dir(&options.assets_dir);
+    }
     // the engine shares the mirror's samples: a startup asset lives once
     let mut conductor =
         Conductor::prepare_shared(num_channels as usize, engine_state.shared_tracks());
     let engine_rx = conductor.take_rx().expect("prepare keeps the REPL ends");
+    let feed = conductor.feed();
 
     // the command queue between the REPL and the audio callback
     let (mut cmd_tx, cmd_rx) = cmd_queue(256);
@@ -208,6 +248,18 @@ pub fn run_blast(options: &Options) -> Result<ExitCode, RunErr> {
     // (just tracks for now)
     let mut cmd_processor = CmdProcessor::new(engine_state);
     cmd_processor.set_sources_dir(options.sources_dir.clone());
+    if agent {
+        cmd_processor.no_screen();
+    }
+    if let Some(dir) = &options.images_dir
+        && let Err(e) = cmd_processor.engine_state.name_images(dir)
+    {
+        let warning = format!("Warn: no images: could not read '{}': {e}", dir.display());
+        match &term {
+            Some(term) => term.print_line(&warning),
+            None => say(&warning),
+        }
+    }
     // the session's clock `main`, queued before anything the user types; the
     // queue is empty, so the push can't fail
     let pushed = cmd_tx.try_push(cmd_processor.boot());
@@ -242,6 +294,7 @@ pub fn run_blast(options: &Options) -> Result<ExitCode, RunErr> {
                 engine_rx,
                 term.clone(),
                 status.clone(),
+                feed,
                 quit_tx,
             );
             thread::spawn(move || repl.run());

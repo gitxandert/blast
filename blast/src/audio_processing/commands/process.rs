@@ -64,6 +64,9 @@ pub enum ProcOp {
     Reset,
     /// The process goes, as garbage.
     Remove,
+    /// It has a clock of its own choice (`on main`): the join that comes next
+    /// in a line that waited leaves it there. Nothing if it is gone by then.
+    KeepClock,
 }
 
 /// Arguments for `Command::ProcEdit`.
@@ -164,24 +167,26 @@ impl EngineState {
         if ownable && tempo_users(es, repr.tempo).is_empty() {
             es.tempos.remove(&repr.tempo);
             es.ids.tempos.free(repr.tempo);
-            cmds.push(Command::TempoFree(TempoFreeArgs { id: repr.tempo }));
+            cmds.push(Command::TempoFree(TempoFreeArgs {
+                id: repr.tempo,
+                waits: false,
+            }));
         }
         Command::Batch(BatchArgs { cmds })
     }
 }
 
-impl CmdProcessor {
-    /// Pauses, resumes or resets a process: `Enable` and `Disable` are kept
-    /// in the mirror. A process that is gone gives an empty Batch.
-    pub(crate) fn proc_op(&mut self, id: ProcId, op: ProcOp) -> Command {
-        let Some(repr) = self.engine_state.procs.get_mut(&id) else {
-            return empty();
+impl EngineState {
+    /// What `op` does to the mirror's process, when it happens now.
+    pub(crate) fn run_proc_op(&mut self, id: ProcId, op: ProcOp) {
+        let Some(repr) = self.procs.get_mut(&id) else {
+            return;
         };
         let was = repr.enabled;
         match op {
             ProcOp::Enable => repr.enabled = true,
             ProcOp::Disable => repr.enabled = false,
-            ProcOp::Reset | ProcOp::Remove => {}
+            ProcOp::Reset | ProcOp::Remove | ProcOp::KeepClock => {}
         }
         // an lfo tells pause from stop by the Reset that follows the Disable
         if let Some(lfo) = &mut repr.lfo {
@@ -200,6 +205,17 @@ impl CmdProcessor {
                 _ => {}
             }
         }
+    }
+}
+
+impl CmdProcessor {
+    /// Pauses, resumes or resets a process: `Enable` and `Disable` are kept
+    /// in the mirror. A process that is gone gives an empty Batch.
+    pub(crate) fn proc_op(&mut self, id: ProcId, op: ProcOp) -> Command {
+        if !self.engine_state.procs.contains_key(&id) {
+            return empty();
+        }
+        self.engine_state.run_proc_op(id, op);
         Command::ProcEdit(ProcEditArgs { id, op })
     }
 

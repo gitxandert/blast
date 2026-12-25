@@ -31,7 +31,7 @@ You can get much of this from inside BLAST too:
 14. [Scheduling: `at`, `after`, `by`, `and`, `then`, `thenif`, `wait`](#14-scheduling-at-after-by-and-then-thenif-wait)
 15. [LFOs](#15-lfos)
 16. [Envelopes](#16-envelopes)
-17. [Effects: filter, drive, crush](#17-effects-filter-drive-crush)
+17. [Effects: filter, drive, crush, loud, comp](#17-effects-filter-drive-crush-loud-comp)
 18. [Waves: oscillators](#18-waves-oscillators)
 19. [Buffers: recording and resampling](#19-buffers-recording-and-resampling)
 20. [Variables: `let`](#20-variables-let)
@@ -40,6 +40,9 @@ You can get much of this from inside BLAST too:
 23. [History](#23-history)
 24. [Errors and warnings](#24-errors-and-warnings)
 25. [Quick reference](#25-quick-reference)
+
+Tunings have their own section, [Tunings](#tunings), after buffers, and so do
+pictures, [Visuals](#visuals), after that.
 
 ---
 
@@ -51,7 +54,9 @@ blast [OPTIONS] [ASSETS_DIR]
 
 | Option | What it does |
 |---|---|
-| `ASSETS_DIR` | Folder of audio files to load as tracks (default: the crate's `assets/`). Subfolders become track paths: `drums/kick.wav` is the track `"drums/kick"`. |
+| `ASSETS_DIR` | Folder of audio files to load as tracks (default: the crate's `assets/`). Subfolders become track paths: `drums/kick.wav` is the track `"drums/kick"`. If it is missing or has no audio, BLAST starts without tracks, at 48 kHz stereo. |
+| `--audio <DIR>` | The same folder, by name. |
+| `--images <DIR>` | Folder of images for `vis` (see [Visuals](#visuals)). |
 | `--device <NAME>` | Output device: an id or a name from `--list-devices`. |
 | `--list-devices` | Print the output devices and exit. |
 | `--script <NAME>` | Run a script before the prompt appears. It looks in the working directory first, then in the sources folder. The whole script is checked first; if anything is wrong, none of it runs. |
@@ -125,6 +130,7 @@ on a stopped clock) renders until you stop it (Ctrl-C).
 |---|---|
 | Enter | Run the line. |
 | Up / Down | Step back and forward through history. A multi-line entry comes back on one line. |
+| Ctrl-V | Show the visuals, or go back to the REPL (see [Visuals](#visuals)). |
 | Ctrl-R | Search history backwards. Type to narrow it; press Ctrl-R again for an older match. Enter runs the match; any editing key keeps it on the line; Esc, Ctrl-G or Ctrl-C cancels. |
 | Tab | Complete a kind, name, setting or value. If several match, the first Tab lists them and each further Tab cycles through them. |
 | Left / Right | Move one character. |
@@ -176,7 +182,7 @@ The rules:
 - **Names** start with a lowercase letter, then lowercase letters, digits
   and `_`. They can't be reserved words, and they can't look like a clock
   rate (`b93`).
-- **One namespace.** Clocks, voices, groups, buffers and top-level
+- **One namespace.** Clocks, voices, groups, buffers, vis objects and top-level
   seqs/packets all share one namespace. Anything an object owns (seqs,
   LFOs, envelopes, effects) is scoped to that owner, so `kick.pat` and
   `snare.pat` can both exist.
@@ -227,6 +233,127 @@ kick in 8          # kick's period is now 8 beats
 kick gain=0 over 1 # fades over 8 beats
 ```
 
+### Random values
+
+`rand(lo, hi)` is a uniform number from `lo` to `hi` (either way round).
+`rand(lo, hi, step)` is one of `lo`, `lo+step`, ... up to `hi`, each equally
+likely (`hi` only if it falls on the step; `step` must be above 0).
+`pick(a, b, ...)` is one of 2 to 16 values, each equally likely.
+
+The arguments are what the setting takes: durations on an env stage
+(`rand(50ms, 300ms)`, `pick(0.5b, 1b)`; a bare number is a period), plain
+numbers on `sustain` and `depth` (`7st` and `50c` on a pitch depth), `db` on a
+gain and `st` or `c` on `pitch`. A bare number and a value with a unit can't
+be mixed in one `rand` or `pick`.
+`$variables` and `( ... )` expressions work as arguments and are read when the
+line is read. Each argument is range-checked like a plain value, so
+`sustain=rand(0, 2)` is E403.
+
+Three kinds of setting take them:
+
+- **Env settings**: `attack`, `decay`, `sustain`, `hold` (a duration, not
+  `retrigger`), `release` and `depth`. Every hit of the env draws each random
+  setting once.
+- **Parameters** that glide: a voice's `gain pan rate pitch stretch start end
+  loopstart loopend`, a group's `gain`, and every effect and wave parameter
+  that has `glides` in `help` (not a wave's `ratio`). The value is the
+  parameter's **base**: lfos, envs and mods still act on top of it.
+- **LFO settings**: `depth`, `freq` and `offset`. Each is drawn again at the
+  start of every cycle (section 15), with no `every`.
+
+Anywhere else (`let`, seq steps, melo notes, an lfo's `to`, `shape`, `phase`
+or `seed`, a mode or word setting like `loop` or `curve`) it is E208. `state` prints the setting as
+written.
+
+```blast
+lead { env amp attack=5ms decay=rand(50ms, 300ms) sustain=pick(0.3, 0.6) hold=pick(0.5b, 1b, 2b) release=200ms }
+lead.amp hold=rand(0.25b, 2b, 0.25b) seed=3   # steps of 0.25b; repeatable
+```
+
+**A random parameter** re-rolls on each hit of its owner (a voice's start,
+seq step, `trig` or `melo` note; for a group, a hit of any member), or on a
+clock when you write `every`. Put the value in parentheses to add `every`,
+`by` and `over`, in that order:
+
+```blast
+lead.lo cutoff=rand(500, 4000, 100)                   # each hit of lead
+lead.lo cutoff=(rand(500, 4000) every 4b)             # every 4 beats of lead's clock
+lead.lo cutoff=(rand(500, 4000) every 4b over 1b)     # and slides there over a beat
+lead pan=(pick(-0.5, 0, 0.5) every 1b by main)        # counted on main's clock
+```
+
+- `every DUR`: a roll on each multiple of `DUR` on the owner's clock (a bare
+  number is periods of the owner; `b` beats; time works too). A paused or
+  stopped clock doesn't roll, and a resumed owner rolls once at its next
+  multiple, not once for each one it missed.
+- `by CLOCK`: count `every` on another clock: one made with `clock NAME`, or
+  `main`. A voice, group, seq or anything else is E402 (leave `by` off to count
+  on the owner's clock). It needs `every`.
+- A `step` is written in the parameter's own units: on `gain` a stepped `rand`
+  is in plain numbers (`rand(0.25, 1, 0.25)`, not db), on `pitch` in `st` or
+  `c` (`rand(-12st, 12st, 1st)`; a ratio step is E402).
+- `over DUR [CURVE]` inside the parentheses: glide from the current value to
+  each new one in a straight line, or along a curve (section 12). Without it
+  the value jumps. `over` after the value instead glides the range (below).
+- The first value is drawn when the line runs, so the parameter changes at
+  once, even if its owner is stopped. Later rolls aren't shown by `state`.
+- A plain value on the parameter (`lead.lo cutoff=800`, or a plain `over`
+  glide) ends the random one; so does removing its owner, or the effect or
+  wave it sets. Ending or replacing one can't wait: `kick pan=0 after 2 by c`
+  is E410 ("kick pan has a random value: end it or replace it with a line
+  that doesn't wait"), and one a waiting line hasn't made yet is E411. A
+  clock it counts on `by` can't be removed while it does (E407, naming the
+  random value). Restating it with
+  new text replaces it (or retargets it, with `over`). It has no name, so
+  it isn't listed and can't be paused or removed by name: pause or stop its
+  owner and it stops with it.
+
+### Range glides
+
+`over D [CURVE]` after a `rand(...)` glides the **range**: the setting stays
+random during the glide and after it, and every draw (a hit, an env trigger, an
+lfo cycle, an `every` roll) takes the ends where they are at that moment. It
+works on parameters, env settings and lfo settings, not after `pick(...)`
+(E402).
+
+```blast
+lead.lo cutoff=rand(800, 3000) over 300s log     # the range glides
+lead gain=rand(0.2, 0.4) over 120s               # draws on each hit
+lead.amp decay=rand(100ms, 400ms) over 64b       # env: read at each trigger
+lead.vib depth=rand(0.1, 0.3) over 60s smooth    # lfo: read at each cycle
+lead pan=(rand(-1, 1) every 4b over 1b) over 60s # rolls slide over a beat
+```
+
+- **Where it starts.** From a `rand`, its ends and step as they are now (in the
+  middle of a glide too). From a `pick`, its lowest and highest values. From a
+  fixed value `v`, the range (v, v), so the spread opens out; a glide on that
+  value stops where it is. An env `hold=retrigger` has no length to start
+  from (E402: set a hold length first).
+- **The line itself draws nothing** while the owner plays: the value stays
+  until the next draw, so nothing jumps mid-note. An owner that isn't playing
+  gets the new range at once, and a parameter draws its first value, so the
+  first note after `start` is in the new range. A new env or lfo, or one that
+  is stopped or paused, takes the range at once.
+- **Steps.** No step means the finest there is. The same step in both ranges
+  stays, and draws stay on its grid throughout. A change of step (1 to 0.5, 1
+  to none, none to 1) glides like the ends, so meanwhile draws fall off the
+  beat or the semitone (halfway from 1b to 0.5b it is 0.75b). The grid is the
+  new range's: `lo + k*step` for any whole `k`. If no grid value lies inside
+  the current ends, the draw is the one nearest their middle. Env times are
+  whole frames.
+- `every`, `by` and the `over` inside the parentheses change at once; only the
+  range glides.
+- Restating the same text changes nothing. A `rand` without `over`, or a plain
+  value, ends a range glide as it did before (a plain value with `over` glides
+  from the current value). `state` prints the new range.
+- A line that waits (`at`, `after`, `then`) can't retarget a random parameter
+  (E410), so range glides of parameters don't chain with `then`. `then` waits
+  for a range glide, and `thenif` counts it as cut short only when that setting
+  is set again, never because a value was drawn.
+- `freq` can't glide between a rate and a cycle length (E402). A range of
+  times glides in Hz, the unit it is drawn in. A new owner period lands the
+  range glide of a `freq` written in periods.
+
 ---
 
 ## 5. Clocks and tempo
@@ -256,7 +383,8 @@ clock main 90b over 10s     # ... over 10 seconds
 ```
 
 A bare `over` number counts periods of 4 beats. A `b` clock glides
-linearly in bpm. You can't glide a clock that is stopped, which includes a
+in bpm, in a straight line or along a curve (`clock main 140b over 16b smooth`;
+see section 12). You can't glide a clock that is stopped, which includes a
 named clock you just created and haven't started (E409: "start it first,
 or change the rate without over").
 
@@ -303,19 +431,24 @@ remove slow     # delete a clock (only once nothing uses it; main can't be remov
 
 ## 6. Tracks
 
-A **track** is decoded audio. Every file in the assets folder becomes a
+A **track** is decoded audio. Every file in the audio folder becomes a
 track at startup, named by its path without the extension
 (`assets/drums/kick.wav` becomes `"drums/kick"`). Track names are always
 quoted.
 
 ```blast
-track "snare2" from "snare.wav"           # import (a relative path starts in the assets folder)
+track "snare2" from "snare.wav"           # import (a relative path starts in the audio folder)
 track "bass" from "~/samples/bass.wav"    # absolute or ~ paths work too
 track "snare2" from "kick.wav"            # re-import: every voice playing "snare2" swaps samples
 track "raw" from "loop.raw" format=s16le rate=44100 channels=2   # headerless PCM
-rescan                                    # import files that are new in the assets folder
+rescan                                    # import files that are new in the audio folder
+audio from "~/samples"                    # another audio folder: imports its files
 remove "snare2"                           # delete a track (only while no voice uses it)
 ```
+
+`audio from "DIR"` keeps the tracks there are, also one whose name a file in the
+new folder has. From then on `rescan` and relative paths go by the new folder.
+A relative `DIR` starts in the working directory. It can't wait (E410).
 
 | Setting | Short | Values | Notes |
 |---|---|---|---|
@@ -360,6 +493,7 @@ start kick                                # play it once from its start point
 | `choir` | `h` | 1..8 | 1 | no | Number of instances of the voice. |
 | `choirmode` | `m` | `seq` `sim` (or `sequential`, `simultaneous`) | seq | no | `seq`: each step uses the next instance (a round). `sim`: each step starts all of them. |
 | `intonation` | `i` | 0..1 | 1 | no | 1 keeps the instances identical; lower values detune, spread, soften and delay each one. |
+| `tuning` | `y` | a tuning's name, or `none` | none | no | The [tuning](#tunings) `melo` plays degrees of. `none` takes it away. A voice without one uses its group's. |
 
 ```blast
 kick rate=-1                       # backwards
@@ -399,6 +533,10 @@ shaker resample=iir                # band-limited from the next hit
 To fade, glide the gain (see [Glides](#12-glides-over)):
 `kick gain=0 over 2`.
 
+A parameter that glides can be random (see
+[Random values](#random-values)): `kick pan=pick(-0.5, 0.5)` re-rolls on each
+hit, `kick gain=(rand(0.5, 1) every 1b over 0.25b)` on the beat.
+
 ---
 
 ## 8. Groups
@@ -416,6 +554,7 @@ group drums { kick; hat; seq extra 1 3 } # a group seq retriggers every member
 start drums                             # start all members
 drums gain=0.5 over 2                   # fade the whole group
 drums gain=-12db
+drums gain=(rand(0.5, 1) every 1b)      # a random gain, rolled on the beat
 drums on slow                           # move the group (and members following it) to clock slow
 drums in 8                              # set the group's period
 ```
@@ -423,6 +562,11 @@ drums in 8                              # set the group's period
 | Setting | Short | Values | Default | Glides |
 |---|---|---|---|---|
 | `gain` | `g` | 0..8, or dB | 1 | yes |
+| `tuning` | `y` | a tuning's name, or `none` | none | no |
+
+A group's `tuning` reaches the members that have no `tuning` of their own
+(a member's own wins); `drums tuning=none` takes it back. See
+[Tunings](#tunings).
 
 ### Editing membership
 
@@ -434,6 +578,10 @@ ungroup drums          # dissolve the group; the members stay
 
 `remove drums` deletes the group **and** its members; use `ungroup drums`
 first if you want to keep the voices.
+
+If several lines that wait (section 14) move the same voice, it ends up where
+the last one to run puts it, in whatever order you typed them. A `remove drums`
+that waits takes the voices that are in the group when it runs.
 
 Members keep their own names: `hat` still works, and so does `drums.hat`.
 
@@ -561,7 +709,7 @@ receivers with commas.
 |---|---|
 | `trig` | Restart the owner from its start point. |
 | `trig VOICE_OR_GROUP` | Restart that voice, or every member of that group. |
-| `melo VOICE n n n ...` | On each bang, set the voice's pitch to the next note in the list (MIDI note numbers, 60 = no shift) and play it. The list wraps around. |
+| `melo VOICE n n n ...` | On each bang, set the voice's pitch to the next note in the list (MIDI note numbers, 60 = no shift) and play it. The list wraps around. Values run from -1024 to 1024, fractions too. On a voice with a [tuning](#tunings) the numbers are scale degrees instead: 0 is the root, negative goes below it, `3.5` is halfway between degrees 3 and 4. |
 
 ```blast
 kick { seq pat 1 2 3 4 in 4 | trig }       # restart kick
@@ -571,6 +719,32 @@ seq pulse 1 3 | trig drums                  # restart every member of drums
 ```
 
 Several seqs may pipe into the same voice (fan-in).
+
+### `melo` settings
+
+Two settings follow the notes, inside the receiver. Restate the pipe to
+change them (as for the notes), which also starts the riff over.
+
+| Setting | Short | Values | Default | Meaning |
+|---|---|---|---|---|
+| `order` | `o` | `seq random urn walk` | seq | How the next note is chosen. `seq`: the list in order, wrapping. `random`: a uniform draw on each bang (repeats allowed). `urn`: draws without replacement, so each note plays once per pass and the urn then refills. `walk`: one place up or down the list on each bang, equally likely; at an end it moves inward. The first bang after a start plays the first note. |
+| `rand` | `r` | 0..1 | 0 | The chance that a note drawn uniformly from the whole list plays in place of the one `order` chose. The order still advances as if the chosen note had played, so `order=seq rand=0.2` keeps the riff's place in time. |
+
+The draws come from the seq's own random generator, so `seed=` on the seq
+(and `--seed` on export) makes them repeat. The defaults draw nothing.
+Settings go after the notes: `melo bass 36 43 order=urn`, not before.
+
+On an untuned voice a note is `note - 60` semitones, and the voice's pitch range
+(+-48 semitones) clamps it: `melo bass 0` plays at -48, and `melo bass 200` at
++48.
+
+```blast
+lead { seq s 1..16%70 in 16 | melo lead 71 73 74 76 78 order=random }
+lead.s | melo lead 71 73 74 76 78 order=urn          # each note once per pass, then refill
+lead.s | melo lead 71 73 74 76 78 order=walk         # a step up or down the list
+lead.s | melo lead 59 62 66 64 order=seq rand=0.2    # the riff, 20% stray notes
+lead.s seed=7                                         # the seq's seed covers its melo too
+```
 
 ---
 
@@ -612,15 +786,53 @@ kick.pat chance=50 over 8                # seq feel
 kick.wob depth=0.3 over 4                 # lfo depth
 kick.lo cutoff=4000 over 4                # effect parameter
 clock main 140b over 8                    # tempo
+kick gain=0 over 8b exp                   # a curve after the duration
+kick pitch=7st over 2b out(2)             # a curve with a strength
+t19 edo=24 over 30s smooth                # a tuning, on a curve
 ```
 
+- A random value slides to each new draw with `over` inside its parentheses:
+  `kick pan=(rand(-1, 1) every 1b over 0.5b)`. A curve goes there too:
+  `(rand(-1, 1) every 1b over 0.5b sine)`. `over` after a `rand(...)` glides
+  the range itself ([Range glides](#range-glides)).
 - A new change during a glide starts from the current value, so nothing
   jumps.
 - The glide's length is fixed when the line runs, so retiming the clock
   partway through doesn't stretch it.
 - Pitch glides in semitones (which sounds even) however it is written; a `b` clock glides in bpm.
+  Every value glides in the unit it is stored in (gain as linear amplitude,
+  cutoff in Hz), and the curve shapes the glide in that unit.
 - Only settings marked "glides" in `help <kind>` accept `over`. For
-  example, `loop`, `slices`, `slice`, `seed` and `type` can't (E402).
+  example, `loop`, `slices`, `slice`, `seed` and `type` can't (E402). Env
+  settings glide too: each trigger reads the value as it is then.
+
+### Curves
+
+A word after the duration shapes the glide: `over 8b exp`, `over 2 out(2)`.
+Without one the glide is a straight line (`lin`). Every curve starts at the
+old value, ends exactly on the new one and never turns back, so a glide is
+the same length whatever its curve, and `then` and `thenif` wait just as long.
+A strength goes in parentheses, right against the word (`out(2)`, `s(12)`).
+
+| Curve | Strength (default, range) | Feel |
+|---|---|---|
+| `lin` | none | a straight line (the default) |
+| `exp` | 4, 0.1 to 20 | slow start, fast end |
+| `log` | 4, 0.1 to 20 | fast start, slow end (the opposite of `exp`) |
+| `in` | 3, 1 to 8 | slow start (`t` to the power of the strength) |
+| `out` | 3, 1 to 8 | slow end |
+| `inout` | 3, 1 to 8 | slow at both ends |
+| `sine` | none | gentle at both ends |
+| `smooth` | none | smoothstep: gentle at both ends |
+| `smoother` | none | smootherstep: gentler still |
+| `s` | 8, 1 to 40 | an S that gets steeper with the strength |
+
+A strength on a curve that has none, a strength out of range, or a word that
+is not a curve is E402, and the hint lists the curves. `in` after a duration
+is the curve unless a number follows it (`over 8 in 4` is the curve-less
+glide and then the seq's `in 4`). With parentheses the space decides:
+`over 8 in(4)` is the curve with a strength of 4, `over 8 in (4)` is the
+seq's period. `help over` lists them too.
 
 ---
 
@@ -630,13 +842,13 @@ Actions take one or more names separated by spaces, or `all`.
 
 | Action | Takes | Does |
 |---|---|---|
-| `start` | voices, groups, clocks, seqs, packets, buffers, LFOs, envs, effects, `all` | Play from the top. On a clock: everything on it. On a buffer: start a recording. |
+| `start` | voices, groups, clocks, seqs, packets, buffers, LFOs, envs, effects, vis objects, `all` | Play from the top. On a clock: everything on it. On a buffer: start a recording. |
 | `stop` | the same | Stop and rewind. |
 | `pause` | the same | Hold in place. |
 | `resume` | the same | Continue after `pause`. |
 | `remove` | any object, quoted tracks, `all` | Delete it. A group goes with its members; a track only while no voice uses it; `remove all` deletes everything except `main`. |
 | `ungroup` | a group, or `group.member`, `all` | A member goes back to the session level; a whole group dissolves and keeps its members. |
-| `rescan` | nothing | Import files that are new in the assets folder. |
+| `rescan` | nothing | Import files that are new in the audio folder. |
 
 ```blast
 start kick hat           # several at once
@@ -661,6 +873,7 @@ What `stop`/`pause`/`start` mean for processes and effects:
 | env | holds its level | removes its effect | waits for the next trigger |
 | effect | bypassed, memory kept | bypassed, memory cleared | back in, from a clean state |
 | buffer | pauses the recording | ends the take | records a new take |
+| vis | holds the picture | off the screen | on the screen, above the others |
 
 ---
 
@@ -696,20 +909,32 @@ start pulse and stop hat at 4 by main
   happened to it (a retarget does not stop it). With no glides it runs
   in the same instant, in order. `and` binds tighter than `then`:
   `a gain=0 over 2b and b gain=0 over 3b then c gain=1` sets `c` after 3 beats.
-- **`thenif` runs the right side only if the left side was not cut short.**
-  If a glide it started was retargeted (another `over`, or a plain set)
-  before it ended, or an object it names is gone, everything to the
+- **`thenif` runs the right side only if the left side succeeded.** If a
+  glide it started was retargeted (another `over`, or a plain set) before it
+  ended (each env, lfo and seq setting counts on its own), everything to the
   right of the `thenif` is dropped and warning W105 says which glide
   ("thenif: the glide on kick.gain was cut short; the rest of the line was
-  dropped"). A left side whose voices were not playing jumped, so it is
-  never cut short. `then` and `thenif` have the same precedence and group
-  from the left: `a then b thenif c`.
+  dropped"). The same happens, with or without glides, if an object the left
+  side names is gone before the right side runs, so also when one of its
+  statements was dropped (W105 "thenif: hat is gone"; a removal you type says
+  so with W103 instead). A clock counts if the left side acts on it
+  (makes, sets, starts or stops it) or puts something that already exists on it
+  (`hat on d`), not because an object there reads it,
+  and an object's own clock never does: moving `kick` off it isn't a failure.
+  Nor does what the left side removes itself
+  (`remove hat thenif start lead` runs `lead`), or setting a parameter that
+  had a random value again. A left side whose voices were not playing jumped,
+  so it is never cut short.
+  `then` and `thenif` have the same precedence and group from the left:
+  `a then b thenif c`.
 - **`wait D [by CLOCK]`** is a part that does nothing and is done after D.
   A bare number and `b` are beats of the clock (`main` unless `by`); time
   units (`500ms`, `2s`) are clock time, so a paused clock holds the wait.
   `wait 4b then start lead` works at the prompt. A `wait` needs a `then`
   and something to run after it (a lone `wait` is E201 until timed
-  scripts); `wait D and x` is read as `wait D then x` (W106).
+  scripts); `wait D and x` is read as `wait D then x` (W106). `wait D thenif
+  x` always runs `x`; `a thenif wait D then x` runs `x` D after `a` is done,
+  and only if `a` succeeded.
 - `at`/`after`/`then`/`thenif`/`wait` can't be used inside a block
   (E204).
 - **Creating and removing can wait** after a `then`/`thenif`, after
@@ -722,16 +947,30 @@ start pulse and stop hat at 4 by main
       drums gain=0 over 8 thenif remove drums   # the group goes when the fade ends
       wait 4 then voice x from "t" on main and start x
 
+- `state` shows what plays: a change that waits is in it once its line has run,
+  and never if the line is dropped. When several lines set the same thing, it
+  shows the one that ran last. A line typed now goes by what plays now, so
+  `kick gain=0.3` is sent even if a waiting line will set the same, and a clock
+  or track that only a waiting line would use can be removed (that line is then
+  dropped, W103). A line that waits goes by what the waiting lines typed before
+  it will leave: after `wait 4 then kick on d`, a waiting `kick { seq s 1 3 }`
+  puts the seq on `d`. A clock that a waiting line starts counts as running for
+  a glide (E409), unless that line is dropped. (Settings of a buffer are the
+  exception: a change that waits is in `state` at once.)
 - Until its line runs, a **new object** isn't in `state`, and a line typed now
   can't name it (E411 "'x' doesn't exist yet (a waiting line creates it)"); a
-  line that waits can.
+  line that waits can. The same goes for what would move along: while a waiting
+  line still has to make a seq, lfo, env or voice that follows `kick`'s clock,
+  `kick on c` and grouping `kick` onto another clock are E411 too.
 - An object of any kind **whose removal waits stays there under its name** for
   every line typed now, until the removal runs: `state` shows it, `kick gain=1`
   works, `remove kick` removes it at once (the waiting line is dropped, W103).
   A set on the glide a `thenif` watches cuts the line short (W105): the removal
   is dropped and kick stays. Creating the same name with its kind word
   (`voice kick from "x"`, `clock q 100b`, `kick { seq beat … }`) is E302 while
-  the removal waits; `kick.beat 1 4` edits as usual.
+  the removal waits; `kick.beat 1 4` edits as usual. A clock it uses can't be
+  removed by a later line, which might run first (E407); put both on one line:
+  `kick gain=0 over 4 thenif remove kick thenif remove d`.
 - For a line that waits (and later script lines) the object is already gone and
   its name is free: a later part may create a new `kick` (it gets a new ID; the
   old ID stays taken until the removal runs, and the limits count it). If the
@@ -774,23 +1013,41 @@ kick { lfo sweep to=lo.cutoff depth=2 freq=8b }        # an effect parameter: ±
 | Setting | Short | Values | Default | Glides | Meaning |
 |---|---|---|---|---|---|
 | `to` | `t` | a parameter name | **required** | no | What it modulates. Voice: `gain pan rate pitch stretch start end loopstart loopend slice intonation`. Effect: `FX.PARAM`, e.g. `lo.cutoff`. |
-| `depth` | `d` | -1000..1000 | **required** | yes | Peak deviation in the target's own units (a cutoff: octaves; pitch: semitones, written `7`, `7st` or `50c`; a ratio is not allowed here). |
-| `freq` | `f` | see below | 1 | yes | Speed. |
+| `depth` | `d` | -1000..1000 | **required** | yes | Peak deviation in the target's own units (a cutoff: octaves; pitch: semitones, written `7`, `7st` or `50c`; a ratio is not allowed here). Random: `rand(…)`/`pick(…)`, once per cycle. |
+| `freq` | `f` | see below | 1 | yes | Speed. Random: `pick(1b, 2b, 4b)`, once per cycle. |
 | `shape` | `s` | `sine tri square saw sh` | sine | no | `saw` rises; `sh` is sample-and-hold, a random value each cycle. |
-| `offset` | `o` | -1000..1000 | 0 | yes | Added to the wave (`depth=0.5 offset=0.5` swings 0..1). |
+| `offset` | `o` | -1000..1000 | 0 | yes | Added to the wave (`depth=0.5 offset=0.5` swings 0..1). Random: `rand(…)`/`pick(…)`, once per cycle. |
 | `phase` | `p` | 0..1 | 0 | no | Where in the cycle it starts (0.25 = a quarter in). |
-| `seed` | `r` | whole number | random | no | Makes `sh` repeat. |
+| `seed` | `r` | whole number | random | no | Makes `sh` and the random settings repeat. |
 
 **`freq`:** `5hz` means cycles per second (0.001..200 Hz). Any other value is
 **the length of one cycle**: a bare number in periods of the owner (`0.5`
 means two cycles per period), `4b` in beats, or `250ms`, `2s`, `4800f`. An
 LFO doesn't take `in` or `on`; it follows its owner's clock.
 
+**Random settings.** `depth`, `freq` and `offset` take `rand(lo, hi[, step])`
+or `pick(a, b, ...)` (section 4). Each random setting is **drawn once per
+cycle**, at the start of the cycle (where `sh` draws its value), from the
+lfo's own random stream, so `seed=` repeats it. A drawn value applies at once;
+it never glides, so a random setting takes no `every` and no `over` inside it
+(E208 or E402). `over` after a `rand` glides its range
+([Range glides](#range-glides)). A new `freq` takes effect from the cycle it was drawn in, and the
+phase carries on from where it was, so cycles don't tear. All the values of a
+random `freq` are the same kind: all rates (`rand(0.5hz, 2hz)`) or all cycle
+lengths (`pick(1b, 2b, 4b)`, bare numbers are periods); a mix is E402, and a
+stepped `rand` on a time (`ms`, `s`, `f`) is too. A `rand` between two times draws uniformly in **rate** (Hz), not in cycle length, so `freq=rand(250ms, 1s)` favours the shorter cycles; for exact lengths use `pick(…)` or a stepped `rand` in `b` (`rand(1b, 4b, 1b)`). Restating a setting as a
+plain value (`kick.wob depth=0.5 over 2b`) makes it fixed again and glides from
+the value it has now; a random value that replaces a plain one starts at the
+next cycle. `state` prints the setting as written.
+
 ```blast
 kick.wob depth=0.3 over 4       # glide the depth
 kick.wob freq=5hz shape=tri
 kick.wob freq=4b shape=square phase=0.25
 kick.wob shape=sh seed=3        # repeatable random steps
+kick { lfo hop to=pan depth=rand(0.2, 0.8) freq=pick(1b, 2b, 4b) }  # new depth and length each cycle
+kick.hop offset=rand(-0.2, 0.2, 0.1) seed=4
+kick.hop depth=0.5 over 2b      # back to fixed: glides from the current value
 pause kick.wob                  # hold the current value
 resume kick.wob
 stop kick.wob                   # take the modulation away
@@ -817,17 +1074,31 @@ kick { env fenv to=lo.cutoff depth=3 decay=100ms sustain=0 }   # filter envelope
 
 | Setting | Short | Values | Default | Meaning |
 |---|---|---|---|---|
-| `attack` | `a` | duration | 0 | Rise from the current level to 1 (always linear). |
-| `decay` | `d` | duration | 0 | Fall from 1 to `sustain`. |
-| `sustain` | `s` | 0..1 | 1 | Level held after the decay. |
-| `hold` | `h` | duration or `retrigger` | retrigger | How long the sustain lasts before the release. `retrigger` means until the next trigger; there is no note-off. |
-| `release` | `r` | duration | 0 | Fall from sustain to 0 after the hold. |
+| `attack` | `a` | duration, random | 0 | Rise from the current level to 1 (always linear). |
+| `decay` | `d` | duration, random | 0 | Fall from 1 to `sustain`. |
+| `sustain` | `s` | 0..1, random | 1 | Level held after the decay. |
+| `hold` | `h` | duration (random) or `retrigger` | retrigger | How long the sustain lasts before the release. `retrigger` means until the next trigger; there is no note-off. |
+| `release` | `r` | duration, random | 0 | Fall from sustain to 0 after the hold. |
 | `to` | `t` | a parameter name | gain | `gain`, or anything an LFO can target (`pitch`, `lo.cutoff`, ...). |
-| `depth` | `p` | -1000..1000 | 1 | On gain, 0..1 (1 means silence between envelopes). Elsewhere, the amount added at full level (cutoff: octaves; pitch: semitones, so `12`, `12st` or `50c`). |
+| `depth` | `p` | -1000..1000, random | 1 | On gain, 0..1 (1 means silence between envelopes). Elsewhere, the amount added at full level (cutoff: octaves; pitch: semitones, so `12`, `12st` or `50c`). |
 | `curve` | `c` | `lin` `exp` | exp | Shape of decay and release. `exp` reaches -60 dB at the end of the stage. |
+| `seed` | `e` | whole number | random | Makes the `rand`/`pick` draws repeat (under `--export`, `--seed` does it for every unseeded env). |
 
 Durations: a bare number is a fraction of the owner's period; also `2b`,
-`5ms`, `480f`. Changes take effect from the next trigger.
+`5ms`, `480f`. Changes take effect from the next trigger (a plain `depth` at
+once). `attack`, `decay`, `sustain`, `hold`, `release` and `depth` take
+`over`, for plain values too: each trigger reads the value as it is then (a
+`depth` with `over` applies from the next trigger).
+
+**Random settings.** The settings marked *random* take `rand(...)` and
+`pick(...)` ([Random values](#random-values)). Each trigger draws every random
+setting once, and the running envelope keeps what it drew; an edit takes
+effect from the next trigger. A random `hold` gives random note lengths.
+
+```blast
+lead { env amp attack=5ms decay=50ms sustain=0.6 hold=pick(0.5b, 1b, 2b) release=200ms }
+lead.amp decay=rand(50ms, 300ms, 50ms) seed=3
+```
 
 ```blast
 kick.amp decay=400ms curve=lin
@@ -840,18 +1111,22 @@ remove kick.amp
 
 ---
 
-## 17. Effects: filter, drive, crush
+## 17. Effects: filter, drive, crush, loud, comp
 
 Effects belong to a voice or group and run **in the order you write
-them**. Each one is named, so you can edit it later as `owner.NAME`.
+them**. Each one is named, so you can edit it later as `owner.NAME`. An effect
+that a waiting line makes goes after the ones that are there when the line runs.
 
 ```blast
 kick { filter lo type=lp cutoff=800 q=2 }
 kick { drive dirt amount=24 mix=0.5 }
 kick { crush bit bits=6 down=4 mix=0.7 }
+pads { loud ear phon=40 }                   # equal-loudness EQ
+pads { comp pump sidechain=kick }           # a compressor keyed by the kick
 drums { filter dark cutoff=1200 }           # on a group's mix
 
 kick.lo cutoff=4000 over 4                  # glide a parameter
+kick.lo cutoff=(rand(500, 4000) every 1b)   # a random one, re-rolled on the beat
 kick.lo type=hp                             # change type (restarts the filter)
 kick.bit bits=4
 drums.dark cutoff=600 over 2
@@ -884,6 +1159,98 @@ drums.dark cutoff=600 over 2
 | `down` | `n` | 1..64 | 1 | no | Hold each sample this many frames. |
 | `mix` | `m` | 0..1 | 1 | yes | Dry/wet. |
 | `gain` | `g` | 0..8, or dB | 1 | yes | Output level. |
+
+### `loud`: an equal-loudness EQ
+
+The inverse of the ISO 226:2003 equal-loudness contour at `phon`, so every
+part of the spectrum sounds about as loud: it cuts where the ear is most
+sensitive (about 2-5 kHz) and boosts where it is least (the lows, and around
+8-12 kHz). The boost is capped at `max`; cuts are never limited. It keeps the
+level of pink noise (an automatic make-up), so 1 kHz is not exactly 0 dB;
+`gain` trims after it. Lower `phon` means a stronger correction: it is the
+level you listen at, not an output level.
+
+```blast
+pads { loud ear }                            # 60 phon, boosts capped at +6 dB
+pads { loud ear phon=40 max=18db }           # quieter listening: more bass
+pads.ear amount=0.5 over 8                   # half the correction, gliding in
+pads { loud ear amount=2 max=18db }          # twice the correction
+pads { lfo w to=ear.phon depth=10 freq=1/8 }
+```
+
+| Setting | Short | Values | Default | Glides | Meaning |
+|---|---|---|---|---|---|
+| `phon` | `p` | 20..90 | 60 | yes | The listening level the correction is for. |
+| `amount` | `a` | 0..4 | 1 | yes | How much of the correction is applied: 0 none, 1 all, above 1 more (sensitive regions cut deeper, insensitive ones lifted more; boosts still stop at `max`). |
+| `max` | `x` | 1..16, or dB | 6db | yes | The most it may boost. |
+| `mix` | `m` | 0..1 | 1 | yes | Dry/wet. |
+| `gain` | `g` | 0..8, or dB | 1 | yes | Output level, applied last. |
+
+Above 12.5 kHz (the end of the standard's table) the 12.5 kHz value holds, so
+the top is lifted too; `max` limits it.
+
+Above `amount=1` the bank follows the scaled curve less closely (within about
+4 dB at 2, 8 dB at 4, against 3 dB at 1), and while a setting glides it
+refits every 256 frames instead of 32.
+
+### `comp`: a compressor with a sidechain
+
+A feed-forward compressor. By itself it listens to its own input; with
+`sidechain=` it listens to another voice or group, so a kick can make a pad
+pump. It lowers the level of everything it is on (all channels together)
+whenever the key is above `thresh`.
+
+```blast
+group pads { comp c thresh=-24db ratio=4 attack=5ms release=200ms sidechain=kick }
+voice bass { comp c thresh=-18db ratio=3 }        # compresses itself
+pads.c sidechain=none                              # back to its own input
+voice ghost from "kick" gain=0                     # silent, still a key
+group pads { comp c sidechain=ghost tap=pre }      # pumps on a kick you don't hear
+pads.c sidechain=drums.kick                        # a grouped voice, by path
+pads.c sidechain=drums                             # or a whole group
+```
+
+| Setting | Short | Values | Default | Glides | Meaning |
+|---|---|---|---|---|---|
+| `sidechain` | `s` | a voice, a group (`drums.kick`), or `none` | none | no | What it listens to; `none` is its own input. |
+| `tap` | `p` | `post pre` | post | no | Where the sidechain is read (below). |
+| `thresh` | `t` | 0.001..1, or dB | 0.1259 (-18db) | yes | The level above which it compresses. Write it in decibels: `-24db`. A bare `thresh=-18` is out of range (the error says `-18db`). |
+| `ratio` | `r` | 1..20 | 4 | yes | The level above `thresh` is divided by this; 20 is close to a limiter. |
+| `attack` | `a` | 0.1..200 ms | 10ms | yes | How fast it clamps down (the time to reach 63 % of the change). A bare number is milliseconds. |
+| `release` | `e` | 5..2000 ms | 120ms | yes | How fast it lets go (63 %). A bare number is milliseconds. |
+| `knee` | `k` | 0..24 | 6 | yes | The width of the soft knee around `thresh`, in decibels as a plain number (`knee=6`, not `6db`). |
+| `schp` | `h` | 20..500 Hz | 20 | yes | A highpass on the key (what it listens to, not what it compresses), in Hz as a plain number. 20 is off-ish; raise it so a kick's low end doesn't pump a pad. |
+| `mix` | `m` | 0..1 | 1 | yes | Dry/wet. |
+| `gain` | `g` | 0..8, or dB | 1 | yes | Make-up gain, applied last (up to +18 dB; a hard limit such as `thresh=-60db ratio=20` may need more). |
+
+`sidechain` and `tap` are not numbers: they don't glide, and an lfo or env
+can't target them. Everything else glides and can be modulated.
+
+- **One detector.** The key (its own input or the sidechain) is the mean of
+  its channels, through the `schp` highpass, in decibels, with a soft knee;
+  `attack` and `release` smooth the gain reduction. The reduction follows the
+  instantaneous level, so a sine settles about 1 dB short of its peak's
+  reduction (a square reads its peak). A signed mean cancels anti-phase
+  stereo, so a very wide pad keyed by itself reads low.
+- **`tap=post`** (the default) reads what the group or the output hears: a
+  voice after its effects, pan and gain, a group's bus after its effects and
+  gain. **`tap=pre`** reads the source before its gain: a voice before its
+  gain, pan and effects (a choir's per-instance gains included), a group's
+  bus before its effects and gain. So a voice at `gain=0` is silent, and with
+  `tap=pre` still keys the comp. An env or lfo on the source's `gain` doesn't
+  reach a `pre` key (an env-shaped wave on `gain` reads as a steady key). A
+  mono source's `pre` key is its sample; its `post` key is lower by the pan
+  law (-3 dB at the centre of a stereo output). With `sidechain=none` the
+  `tap` is kept and does nothing; `state` prints it only when it is `pre`.
+- **The key is the source's previous frame** (about 21 us at 48 kHz:
+  inaudible), so any voice can key any other regardless of render order.
+- A stopped voice or group is silence: the comp opens. If the source is
+  removed the comp goes back to its own input and says so (W110). A comp
+  that names its own voice or group listens to itself; one keyed by the group
+  it sits in (or its voice's group) is a one-frame feedback compressor: stable,
+  since it only lowers the gain.
+- `state` prints a keyed comp as its own line, `pads.c sidechain=kick`, after
+  the voices, so the script it makes plays back.
 
 ### Modulating effects
 
@@ -928,6 +1295,7 @@ organ.s2 freq=660 over 2                # glide it
 organ { wave s4 shape=square pw=0.25 }  # add one later
 wave organ.s5 shape=noise gain=0.2      # or by path
 organ.s3 shape=tri                      # restating edits in place
+organ.s2 freq=(pick(220hz, 330hz, 440hz) every 1b)   # a random frequency
 ```
 
 A voice with a track and waves plays both, summed.
@@ -1177,6 +1545,130 @@ remove loopy
 
 ---
 
+## Tunings
+
+A **tuning** is a named set of pitches that repeat every period, with a
+root. Give one to a voice (or a group) with `tuning=NAME`, and `melo` plays
+its **scale degrees** instead of MIDI notes. Several tunings can sound at
+once, and a tuning can glide into another, carrying the notes sounding on it.
+
+```blast
+tuning t19 edo=19                               # 19 equal steps of the octave
+tuning ji ratios="9/8 5/4 4/3 3/2 5/3 15/8"     # just intonation
+tuning bp edo=13 period=3                       # Bohlen-Pierce: 13 steps of 3/1
+tuning c cents="204 386 498 702 884 1088"       # the same kind of list, in cents
+voice bass from "bass" tuning=t19 { seq s 1 2 3 4 in 4 | melo bass 0 3 6 -2 }
+voice lead from "lead" tuning=ji
+group keys tuning=ji { lead }                   # members without their own tuning use it
+t19 edo=24 over 8b                              # glide: sounding notes move with it
+bass tuning=none                                # back to MIDI notes (a sounding note keeps its pitch)
+remove t19                                      # voices and groups that used it become untuned
+```
+
+| Setting | Short | Values | Meaning |
+|---|---|---|---|
+| `edo` | `e` | 1..311 | Equal steps of the period. |
+| `ratios` | `q` | quoted list | One period's pitches above the root, in the order written. A bare number is a ratio (`9/8`, `1.5`); `1.5x`, `701.955c`, `7st` and `330hz` work too. |
+| `cents` | `c` | quoted list | The same, where a bare number is cents. A ratio needs its `x`. |
+| `period` | `p` | a pitch | The interval that repeats. Default `2` (an octave). A bare number is a ratio; `1200c`, `12st` work. |
+| `root` | `r` | a pitch | Degree 0's pitch as an offset of the voice: `1` (the default) is no shift; `7st`, `3/2`, a note (`a3`) or Hz (`220hz`). A note or Hz is measured from C4: a voice that plays C4 plays degree 0 at that pitch. |
+
+A tuning has exactly one of `edo`, `ratios` or `cents`. A first value equal to
+the root (`1`, `0c`) and a last value equal to the period are dropped, since
+the root is implied and the period is where the next one starts; at most 311
+values. Degrees count from 0; a fractional degree is linear in cents between
+its neighbours. Hz values are a ratio to the root's frequency, so a list in
+Hz needs `root=220hz` or `root=a3`.
+
+Restating a tuning with other values replaces its pitches; with `over D` it
+glides. `D` counts beats of `main` (a tuning has no clock): `8b` or a bare `8`;
+`500ms` and `2s` are time. A curve may follow (`t19 edo=24 over 30s smooth`,
+section 12). `then` waits for it. Settings without a source
+change keep the pitches (`t19 root=a2`). A voice whose tuning changes keeps
+its sounding pitch until its next `melo` note. `wave freq=` notes and `comb
+freq=` stay 12-EDO; a wave on a tuned voice follows the voice's pitch.
+
+---
+
+## Visuals
+
+A **vis** is a picture on the screen. It is made from the images folder, as a
+voice is made from a track, and takes the same actions.
+
+```blast
+images from "~/pics"              # the images folder (or: blast --images ~/pics)
+images                            # list what is in it
+vis logo from "logo"              # ~/pics/logo.png: a standalone image
+vis sky from "space" on c in 8    # ~/pics/space/: a collection
+start sky                         # Ctrl-V shows it
+start kick sky                    # with a voice
+wait 4 then stop sky
+remove sky
+```
+
+- **Images** are PNG or JPEG files. One directly in the folder is standalone,
+  named without its extension. A folder in it that holds images is a
+  collection, named by its path (`"space/nebulae"`), in name order. If both
+  have the same name, the collection is used (W112).
+- There is no images folder until you name one. A relative path starts in the
+  working directory. Naming another leaves the vis objects there are alone.
+- **Ctrl-V** gives the window to the visuals, all but the last row, which stays
+  the prompt. What is printed meanwhile is there when you go back with Ctrl-V.
+  Errors and warnings show above the prompt for 4 seconds.
+- If several are on, the one started last is seen. When it stops, the one before
+  it is. With none the screen is black.
+- Without a [morph](#morph) a vis is a still picture, the first of its
+  collection, so `pause` and `resume` make no visible difference.
+- `NAME from "other"`, `NAME on c`, `NAME mode=ascii` change one in place.
+- Everything can wait (`then`, `at`, scripts) but `images from` (E410).
+- `--agent`, the web UI and `--export` take the same lines and draw nothing.
+
+| Setting | Short | Values | Default | Notes |
+|---|---|---|---|---|
+| `mode` | `m` | `half`, `ascii` | `half` | Half blocks (two pixels a character) or characters. |
+| `color` | `c` | `yes`, `no` | `yes` | ASCII only: characters in the picture's colors. |
+
+### Morph
+
+`morph` makes the images of a collection turn into each other, in order and
+round again, on the beats of the clock the vis is on.
+
+```blast
+morph sky                                       # a change every period that takes 1b
+morph sky every=2b over=1b                      # a change every 2 beats that takes 1
+morph sky every=2b over=1b pattern=wipe glitch=0.3
+morph sky glitch=0.8                            # changes only that
+remove sky.morph                                # stays on the image that shows
+```
+
+- `every` is when a change comes, `over` how long it takes, in beats (`2b`) or
+  periods of the vis (`1`, by its `in`). `over` is at most `every` (E403); a
+  shorter `every` or `in` shortens it. They are settings, unlike in `rand`:
+  `every 2b` is E201, and so is a glide (`glitch=1 over 4b`).
+- Changes come on multiples of `every`, so on the beat, whenever the vis was
+  started. `start` begins with the first image, which stays until the next
+  multiple.
+- `pause` holds the picture, also halfway through a change. `resume` finishes
+  that change, then goes on with the next multiple of `every`.
+- A new `every`, `in` or clock goes on from the image that shows. Pausing the
+  clock holds the picture; stopping and starting it begins again.
+- A vis under another one goes on, unseen.
+- A standalone image has nothing to turn into (E402).
+
+| Setting | Short | Values | Default | Notes |
+|---|---|---|---|---|
+| `every` | `e` | beats or periods, above 0 | `1` | A change on each multiple of it. |
+| `over` | `o` | beats or periods, up to `every` | `1b` | How long a change takes; 0 is instant. |
+| `preset` | `p` | `instant`, `gradual`, `smooth`, `log`, `exp`, `wipe`, `dissolve`, `stutter`, `glitch`, `scramble` | `smooth` | Sets the ones below at once (`instant`: `over=0` too). What else the line names goes on top. |
+| `curve` | `c` | `linear`, `ease`, `log`, `exp` | `ease` | How a change moves through its length. |
+| `pattern` | `t` | `fade`, `wipe`, `iris`, `clock`, `blinds`, `dissolve`, `pixelate` | `fade` | Where in the picture it comes first. |
+| `scatter` | `s` | 0 to 1 | 0 | Parts of the picture change at different times. |
+| `stutter` | `u` | 0 to 1 | 0 | The change goes in jerks, on parts of the beat. |
+| `glitch` | `g` | 0 to 1 | 0 | Blocks and colors slip during a change. |
+| `scramble` | `r` | 0 to 1 | 0 | Random characters during a change. |
+
+---
+
 ## 20. Variables: `let`
 
 ```blast
@@ -1271,8 +1763,8 @@ drums gain=0 over 8 then end
 - A line of a later segment that no longer works when its turn comes (it names
   something you removed) is skipped with W107; the rest of the segment runs. If
   the clock a wait counts on is removed, the script is cancelled.
-- Up to 8 scripts run at once (E601 beyond). On a cancel, `state` keeps the
-  changes that had already been sent.
+- Up to 8 scripts run at once (E601 beyond). After a cancel, `state` shows the
+  changes of the lines that ran.
 - Lines after a `wait` may create and remove objects (see §14); a later line
   of the same script may name them. `source NAME stop` drops what has not run
   yet: what it would have created is forgotten, what it would have removed stays.
@@ -1365,12 +1857,13 @@ Errors are reported as `[file:]line:col: CODE message (suggestion)`.
 | E205 | `=` without a value |
 | E206 | `end`: no script is running, or name the script (`end demo`) |
 | E207 | export: the script ends at once; add a wait, `end after`, or `--length` |
+| E208 | `rand(...)`/`pick(...)` can't be used here: only env settings, lfo `depth`/`freq`/`offset` and voice, group, effect and wave parameters take them (also `retrigger`, a nested random value inside one, or `every`/`over` timing on an env or lfo setting) |
 | E301 | Unknown name (with a "did you mean"); also "no script 'NAME' is running" |
 | E302 | Name already used by another kind; also "'kick' is still in use: a waiting line removes it" |
-| E303 | Reserved word used as a name (including `and`, `then`, `thenif`, `wait`, `end`) |
+| E303 | Reserved word used as a name (including `and`, `then`, `thenif`, `wait`, `end`, `vis`, `morph`, `audio`, `images`) |
 | E304 | Ambiguous path |
 | E401 | Unknown setting (lists what the kind takes) |
-| E402 | Wrong type, or a combination that isn't allowed (e.g. `over` on a setting that can't glide, `jitter` together with `late`) |
+| E402 | Wrong type, or a combination that isn't allowed (e.g. `over` on a setting that can't glide, `jitter` together with `late`; `rand` with other than 2 or 3 values, `pick` with other than 2 to 16; `by` without `every` in a random value; `over` after `pick(...)` (only `rand` ranges glide); `over` on `hold=retrigger`, or from it; an lfo `freq=pick(1b, 2hz)` mixing rates and cycle lengths) |
 | E403 | Out of range (also division by zero) |
 | E404 | Not built yet (names the task) |
 | E405 | Missing item (e.g. a voice with no track, buffer or wave: `from` on create) |
@@ -1396,11 +1889,14 @@ Errors are reported as `[file:]line:col: CODE message (suggestion)`.
 | W101 | The statement changes nothing ("already as stated") |
 | W102 | LFOs or envelopes removed along with the effect they targeted |
 | W103 | A waiting (`at`/`after`/`then`) line, or one statement of it, was dropped because what it names was removed |
-| W105 | `thenif`: a glide on the left was cut short (or an object is gone), so the rest of the line was dropped |
+| W105 | `thenif`: a glide on the left was cut short (or an object is gone), so the rest of the line was dropped; a removal typed meanwhile says W103 instead |
 | W106 | `wait D and x` does nothing joined with `and`; read as `wait D then x` |
 | W107 | A timed script's line was skipped when its turn came (`script NAME line N skipped: WHY`) |
 | W108 | A voice of waves only was given a setting that needs a recording (`organ plays waves only: start does nothing`) |
 | W109 | A table wave was cut from a buffer with nothing recorded: it has no table (silent) until `from=BUFFER` is restated |
+| W110 | A voice or group a `comp` listened to (`sidechain=`) was removed: the comp listens to its own input (`pads.c: kick is gone; it listens to its own input`) |
+| W111 | A `vis` in a session without a terminal (`--agent`, the web UI): everything works but nothing is drawn. Said once |
+| W112 | An image and a collection have the same name: the collection is used |
 
 Examples:
 
@@ -1420,7 +1916,7 @@ remove main        -> E503 main is the session's clock and can't be removed
 STATEMENT  [kind] name [from "track"] [on clock] [in N] [k=v [over D] ...] [{ ... }] [| recv, ...] [at N | after N [by clock]]
 JOIN       a and b            same instant      ;  or newline ends   # comment   \ continues
            a then b           b after a's longest glide is over, whatever happened
-           a thenif b         like then; dropped (W105) if a glide of a was cut short
+           a thenif b         like then; dropped if a glide of a was cut short (W105) or what a names is gone
            wait D [by clock] then b     b after D (beats of main; 500ms is clock time)
 
 KINDS      clock   NAME RATE                     clock main 124b
@@ -1434,8 +1930,15 @@ KINDS      clock   NAME RATE                     clock main 124b
            filter  NAME [type= cutoff= q=]       kick { filter lo cutoff=800 }
            drive   NAME [amount=]                kick { drive dirt amount=24 }
            crush   NAME [bits= down=]            kick { crush bit bits=6 }
+           loud    NAME [phon= amount= max=]     pads { loud ear phon=40 }
+           comp    NAME [thresh= ratio= sidechain= ...] pads { comp c sidechain=kick }
            wave    NAME [shape= freq= gain= pw= fm= index= fb= ratio= out=] voice organ { wave s1 shape=saw freq=a2 }
            buffer  NAME [from= length= to=]      buffer take length=4b on main
+           tuning  NAME edo=|ratios=|cents=      tuning t19 edo=19   (voice bass tuning=t19)
+           vis     NAME from "image" [on CLOCK] [in N] [mode= color=]   vis sky from "space"
+
+           morph   VIS [every= over= preset= curve= pattern= …]   morph sky every=2b over=1b
+FOLDERS    audio from "DIR"   images from "DIR"   images (lists them)
 
 PIPES      | trig [target]     | melo voice 36 43 ...
 
@@ -1448,5 +1951,5 @@ STEPS      3  2.5  1..4  4%50  2~0.05
 SCRIPT     let x = 3   $x   ($x * 2)   source NAME [read|history|stop]   check NAME
            wait D [by clock]   (a line of its own: the script's cursor)   end   end after D   end NAME
 QUERIES    state [path] [to NAME]   help [word]   clear   quit
-KEYS       Up/Down history   Ctrl-R search   Tab complete   Ctrl-C x2 quit
+KEYS       Up/Down history   Ctrl-R search   Tab complete   Ctrl-V visuals   Ctrl-C x2 quit
 ```

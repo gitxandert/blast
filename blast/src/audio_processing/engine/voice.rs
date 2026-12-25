@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use crate::audio_processing::blast_rand::{X128P, fast_seed};
 use crate::audio_processing::blast_time::sample_rate;
-use crate::audio_processing::commands::{GroupId, ResampleMode, ShiftMode, TempoId};
+use crate::audio_processing::commands::{GroupId, ResampleMode, ShiftMode, TempoId, TuningId};
 use crate::audio_processing::engine::blep::{BlepState, BlepTable, QUIET};
 use crate::audio_processing::engine::buffer::BufData;
 use crate::audio_processing::engine::fx::FxChain;
+use crate::audio_processing::engine::glide::{Curve, Glide};
 use crate::audio_processing::engine::grains::{GrainSet, align};
 use crate::audio_processing::engine::shift::{
     ColdBudget, HitKey, HitOutcome, ReadPath, ShiftParams, VoiceShifters,
@@ -206,15 +207,6 @@ fn frame_of(fraction: f32, len: usize) -> f64 {
     if (x - r).abs() < 1e-4 { r } else { x }
 }
 
-/// A glide in progress on one base value (`over`): `step` per frame for
-/// `left` more frames, ending exactly on `target`.
-#[derive(Clone, Copy, Debug, Default)]
-struct Ramp {
-    target: f32,
-    step: f32,
-    left: u32,
-}
-
 /// One singer of a voice's choir: its own head and grains, plus the offsets
 /// it drew when it was last hit (`intonation`). Ramps and modulation stay on
 /// the voice.
@@ -332,7 +324,7 @@ pub struct VoiceState {
     // whether any mod was written since the last clear
     mods_dirty: bool,
     // glides in progress, one per parameter
-    ramps: [Ramp; VoiceParam::COUNT],
+    ramps: [Glide; VoiceParam::COUNT],
     // changes whenever a parameter is set or starts a glide (`thenif`
     // compares it)
     generations: [u32; VoiceParam::COUNT],
@@ -361,6 +353,18 @@ pub struct VoiceState {
     pub tempo: TempoId,
     /// Loaded without `-t`: adopts its group's tempo when grouped.
     pub adopts: bool,
+    /// It is on its group's clock because it is in the group: out of it on
+    /// the way to another one, it adopts that one's.
+    pub clock_of_group: bool,
+    /// Its own tuning (`tuning=`, TUNa); a voice without one uses its
+    /// group's.
+    pub tuning: Option<TuningId>,
+    /// The degree it sounds and the tuning it was played in, set by a melo
+    /// note on a tuned voice; a glide of that tuning moves its pitch for as
+    /// long as the voice's tuning is still it.
+    pub degree: Option<(TuningId, f32)>,
+    /// Where the held degree was, in cents, when the tuning's glide began.
+    pub from_cents: f32,
 }
 
 impl VoiceState {
@@ -388,7 +392,7 @@ impl VoiceState {
             base,
             mods: [ModSlot::IDENTITY; VoiceParam::COUNT],
             mods_dirty: false,
-            ramps: [Ramp::default(); VoiceParam::COUNT],
+            ramps: [Glide::IDLE; VoiceParam::COUNT],
             generations: [0; VoiceParam::COUNT],
             ramping: false,
             loop_mode: LoopMode::Off,
@@ -405,16 +409,20 @@ impl VoiceState {
             started: 0,
             tempo,
             adopts,
+            clock_of_group: false,
+            tuning: None,
+            degree: None,
+            from_cents: 0.0,
         }
     }
 
     /// Sets the base value, clamped to the parameter's range. Non-finite
-    /// values are ignored. With `frames > 0` the value glides there in a
-    /// straight line from where it is now; a new glide replaces the old
+    /// values are ignored. With `frames > 0` the value glides there along
+    /// `curve` from where it is now; a new glide replaces the old
     /// one. A voice that isn't running can't glide (nothing advances it),
     /// so it jumps. Returns the frames the glide really takes (0 if it
     /// jumped).
-    pub fn set_param(&mut self, p: VoiceParam, v: f32, frames: u32) -> u32 {
+    pub fn set_param(&mut self, p: VoiceParam, v: f32, frames: u32, curve: Curve) -> u32 {
         if !v.is_finite() {
             return 0;
         }
@@ -424,14 +432,10 @@ impl VoiceState {
         self.generations[i] = self.generations[i].wrapping_add(1);
         if frames == 0 || !self.active {
             self.base[i] = v;
-            self.ramps[i].left = 0;
+            self.ramps[i].stop();
             return 0;
         }
-        self.ramps[i] = Ramp {
-            target: v,
-            step: (v - self.base[i]) / frames as f32,
-            left: frames,
-        };
+        self.ramps[i].set(self.base[i], v, frames, curve);
         self.ramping = true;
         frames
     }
@@ -448,15 +452,11 @@ impl VoiceState {
         }
         let mut live = false;
         for (base, r) in self.base.iter_mut().zip(self.ramps.iter_mut()) {
-            if r.left == 0 {
+            if !r.running() {
                 continue;
             }
-            r.left -= 1;
-            *base = match r.left {
-                0 => r.target,
-                _ => *base + r.step,
-            };
-            live |= r.left > 0;
+            *base = r.advance(*base);
+            live |= r.running();
         }
         self.ramping = live;
     }
@@ -816,6 +816,10 @@ pub struct Voice {
     pub(crate) waves: Waves,
     /// The buffers recording this voice's sound (slots).
     pub(crate) taps: Vec<u32>,
+    /// What the last `render_frame` made before the voice's gain, pan and
+    /// effects: the mean of each sounding instance's channels times its
+    /// `gain_mul`, summed. The `tap=pre` key of a `comp`'s `sidechain=`.
+    pub(crate) pre_key: f32,
     /// The spectral shifters, one per built choir instance (PSHa); built on
     /// the command thread and carried in by `Command::SetShifters`.
     pub(crate) shifters: Option<Box<VoiceShifters>>,
@@ -840,6 +844,7 @@ impl Voice {
             fx: FxChain::new(),
             waves: Waves::new(),
             taps: Vec::new(),
+            pre_key: 0.0,
             shifters: None,
             iir: RefCell::new(new_bank()),
             seen_half: 0,
@@ -859,6 +864,7 @@ impl Voice {
             fx: FxChain::new(),
             waves: Waves::new(),
             taps: Vec::new(),
+            pre_key: 0.0,
             shifters: None,
             iir: RefCell::new(new_bank()),
             seen_half: 0,
@@ -888,6 +894,7 @@ impl Voice {
             fx: FxChain::new(),
             waves: Waves::new(),
             taps: Vec::new(),
+            pre_key: 0.0,
             shifters: None,
             iir: RefCell::new(new_bank()),
             seen_half,
@@ -1153,6 +1160,7 @@ impl Voice {
     /// Adds this Voice's contribution to one output frame: every instance
     /// that is sounding.
     pub(crate) fn render_frame(&mut self, frame: &mut [f32], blep: &BlepTable, now: u64) {
+        self.pre_key = 0.0;
         let has_source = self.source.frames(self.channels) > 0;
         if !self.state.active || self.channels == 0 || (!has_source && self.waves.is_empty()) {
             return;
@@ -1186,6 +1194,7 @@ impl Voice {
         let pan = state.effective(VoiceParam::Pan);
         let nch = self.channels.min(MAX_VOICE_CHANNELS);
         let lanes = &state.inst[..usize::from(state.choir)];
+        let mut pre = 0.0;
         for (i, inst) in lanes.iter().enumerate() {
             if !inst.live || inst.delay_left > 0 {
                 iir[i].silence();
@@ -1222,7 +1231,9 @@ impl Voice {
             }
             let pan = (pan + inst.pan_add).clamp(-1.0, 1.0);
             mix(&src[..nch], frame, gain * inst.gain_mul, pan);
+            pre += src[..nch].iter().sum::<f32>() / nch.max(1) as f32 * inst.gain_mul;
         }
+        self.pre_key = pre;
     }
 
     // One instance's source frame through the Elliptic-BLEP resampler

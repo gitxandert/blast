@@ -1,6 +1,8 @@
 //! The audio engine (README §3.4).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::audio_processing::{
     blast_time::blast_time::TempoState,
@@ -12,7 +14,9 @@ pub mod arena;
 pub(crate) mod blep;
 pub mod buffer;
 pub mod events;
+pub mod feed;
 pub mod fx;
+pub mod glide;
 mod grains;
 mod group;
 mod handlers;
@@ -23,6 +27,7 @@ mod schedule;
 pub mod shift;
 mod tempo;
 pub mod track;
+pub mod tuning;
 mod voice;
 pub mod wave;
 
@@ -38,6 +43,7 @@ pub use group::{Group, GroupState};
 pub use process::ProcSlot;
 pub use schedule::Schedule;
 pub use tempo::Tempo;
+pub use tuning::{MAX_STEPS, Table, Tuning, effective_tuning};
 pub(crate) use voice::{BOUNCE_RANGE_S, default_bounce};
 pub use voice::{
     ChoirMode, LoopMode, MAX_CHOIR, MAX_SLICES, MAX_VOICE_CHANNELS, ModOp, ModSlot, ModTarget,
@@ -54,6 +60,11 @@ pub struct Conductor {
     pub(crate) voices: Arena<Voice>,
     pub(crate) groups: Arena<Group>,
     pub(crate) tempos: Arena<Tempo>,
+    // tunings (TUNa), by the mirror's ids
+    pub(crate) tunings: Arena<Tuning>,
+    // whether any tuning is mid-glide (the per-frame retune is skipped
+    // otherwise)
+    pub(crate) tuning_glide: bool,
     pub(crate) procs: Arena<ProcSlot>,
     pub(crate) tracks: Arena<Track>,
     // buffers by slot; only a command that carries a bigger table (`room`)
@@ -88,9 +99,23 @@ pub struct Conductor {
     bus: Vec<f32>,
     // the same for a voice with effects: its chain runs on this frame
     fx_scratch: Vec<f32>,
+    // the mono key (mean of the channels) of every voice and group: the post
+    // keys (voice `i` at `i`, group `g` at `limits.voices + g`), then the pre
+    // keys, the same again at `limits.voices + limits.groups` on. `keys` is
+    // the previous frame's, which the effects read (a comp's `sidechain=`);
+    // `keys_next` is being written. Swapped at the end of each frame; all
+    // three below are idle while no effect names an object (`any_key`).
+    keys: Vec<f32>,
+    keys_next: Vec<f32>,
+    // which keys some effect reads (same indexing); a voice that is a post
+    // key renders alone, as a voice with effects does
+    is_key: Vec<bool>,
+    any_key: bool,
     // what the waves' band-limiting needs at the session's sample rate,
     // built here, never on the audio thread
     blep: Box<BlepTable>,
+    // where the clocks are, for the visuals
+    feed: Arc<feed::ClockFeed>,
     // objects leaked since the last render's end, reported then
     leaked: u32,
     // the REPL ends of the queues, kept by `prepare` until `take_rx`
@@ -171,6 +196,8 @@ impl Conductor {
             voices: Arena::with_capacity(limits.voices as usize),
             groups: Arena::with_capacity(limits.groups as usize),
             tempos: Arena::with_capacity(limits.tempos as usize),
+            tunings: Arena::with_capacity(limits.tunings as usize),
+            tuning_glide: false,
             procs: Arena::with_capacity(limits.procs as usize),
             tracks: track_arena,
             buffers: Vec::new(),
@@ -188,12 +215,17 @@ impl Conductor {
             parked: Vec::with_capacity(limits.parked),
             bus: vec![0.0; limits.groups as usize * out_channels],
             fx_scratch: vec![0.0; out_channels],
+            keys: vec![0.0; 2 * (limits.voices + limits.groups) as usize],
+            keys_next: vec![0.0; 2 * (limits.voices + limits.groups) as usize],
+            is_key: vec![false; 2 * (limits.voices + limits.groups) as usize],
+            any_key: false,
             blep: BlepTable::new(
                 match crate::audio_processing::blast_time::sample_rate::get() {
                     0 => 48_000.0,
                     n => f64::from(n),
                 },
             ),
+            feed: Arc::new(feed::ClockFeed::new(limits.tempos as usize)),
             leaked: 0,
             unclaimed: None,
         };
@@ -291,6 +323,24 @@ impl Conductor {
         self.render(out, channels);
     }
 
+    /// Where every clock is, as `publish` last said.
+    pub fn feed(&self) -> Arc<feed::ClockFeed> {
+        Arc::clone(&self.feed)
+    }
+
+    /// Tells the readers of `feed` where the clocks are, after a block of
+    /// `frames` whose callback began at `started`. Runs on the audio thread:
+    /// atomics only.
+    pub fn publish(&mut self, started: Instant, frames: usize) {
+        let rate = f64::from(crate::audio_processing::blast_time::sample_rate::get().max(1));
+        self.feed.write(
+            started,
+            Duration::from_secs_f64(frames as f64 / rate),
+            rate,
+            self.tempos.iter().map(|(at, t)| (at, &t.state)),
+        );
+    }
+
     /// Hands `cmd` to its handler; runs on the audio thread.
     pub fn apply(&mut self, cmd: Command) {
         // a command that removes something strands the waiting lines that
@@ -318,6 +368,7 @@ impl Conductor {
             Command::TempoSet(args) => self.retime_tempo(args),
             Command::TempoFree(args) => self.free_tempo(args),
             Command::TempoAssign(args) => self.assign_tempo(args),
+            Command::Tuning(args) => self.tuning(args),
             Command::Seq(args) => self.seq(args),
             Command::SeqEdit(args) => self.seq_edit(args),
             Command::SeqRecv(args) => self.seq_recv(args),
@@ -325,6 +376,8 @@ impl Conductor {
             Command::LfoEdit(args) => self.lfo_edit(args),
             Command::Env(args) => self.env(args),
             Command::EnvEdit(args) => self.env_edit(args),
+            Command::Rnd(args) => self.rnd(args),
+            Command::RndEdit(args) => self.rnd_edit(args),
             Command::ProcEdit(args) => self.proc_edit(args),
             Command::Fx(args) => self.fx(args),
             Command::Wave(args) => self.wave(args),
@@ -370,12 +423,71 @@ impl Conductor {
         self.glide_end = self.glide_end.max(self.frame + u64::from(frames));
     }
 
+    /// Rebuilds which keys some effect reads, by walking every chain (a
+    /// count kept by hand would drift when a comp or its owner goes). Never
+    /// allocates. Called after a reference or an effect is set or removed,
+    /// and after a voice or group goes. With no key left, the tables are
+    /// cleared, so a reference made later starts from silence.
+    pub(crate) fn recount_keys(&mut self) {
+        self.is_key.fill(false);
+        let voices = self.limits.voices as usize;
+        let total = self.is_key.len();
+        let refs = self
+            .voices
+            .iter()
+            .flat_map(|(_, v)| v.fx.refs())
+            .chain(self.groups.iter().flat_map(|(_, g)| g.fx.refs()));
+        for (r, pre) in refs {
+            if let Some(i) = fx::key_index(r, pre, voices, total) {
+                self.is_key[i] = true;
+            }
+        }
+        self.any_key = self.is_key.iter().any(|k| *k);
+        if !self.any_key {
+            self.keys.fill(0.0);
+            self.keys_next.fill(0.0);
+        }
+    }
+
+    // an effect that names the object at `index` (a voice, or a group) no
+    // longer does, and what it was is silent in the tables (its arena slot
+    // may be reused)
+    pub(crate) fn clear_key_refs(&mut self, is_group: bool, index: u32) {
+        let gone = |r: fx::KeyRef| match r {
+            fx::KeyRef::Voice { index: i } => !is_group && i == index,
+            fx::KeyRef::Group { index: i } => is_group && i == index,
+            fx::KeyRef::None => false,
+        };
+        for (_, v) in self.voices.iter_mut() {
+            v.fx.clear_refs(gone);
+        }
+        for (_, g) in self.groups.iter_mut() {
+            g.fx.clear_refs(gone);
+        }
+        let voices = self.limits.voices as usize;
+        let total = self.keys.len();
+        let one = if is_group {
+            fx::KeyRef::Group { index }
+        } else {
+            fx::KeyRef::Voice { index }
+        };
+        if let Some(i) = fx::key_index(one, false, voices, total) {
+            for table in [&mut self.keys, &mut self.keys_next] {
+                table[i] = 0.0;
+                table[i + total / 2] = 0.0;
+            }
+        }
+        self.recount_keys();
+    }
+
     /// Removes a voice with its processes and owned tempos (REQ-011 item 15).
     pub(crate) fn remove_voice(&mut self, voice: VoiceId) {
         let Some(removed) = self.voices.remove(voice.index()) else {
             debug_assert!(false, "unload of a missing voice {voice:?}");
             return;
         };
+        // effects that listened to it go back to their own input
+        self.clear_key_refs(false, voice.0);
 
         if let Some(group) = removed.group.and_then(|g| self.groups.get_mut(g.index()))
             && let Some(pos) = group.members.iter().position(|m| *m == voice)
@@ -475,3 +587,5 @@ mod buffer_tests;
 mod group_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tuning_tests;

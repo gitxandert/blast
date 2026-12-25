@@ -7,7 +7,9 @@ use super::errors::{CmdErr, CmdResult};
 use super::fx::Bypass;
 use super::reprs::{BufferId, EngineState, ProcOwner, TrackId, VoiceId};
 use super::{CmdProcessor, Command};
+use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::{MAX_WAVES, WAVE_PARAMS, WaveShape, WaveTable};
+use crate::audio_processing::processes::LfoTarget;
 use std::sync::Arc;
 
 /// What a `Command::Wave` does to one wave.
@@ -23,6 +25,7 @@ pub enum WaveOp {
         param: u8,
         value: f32,
         frames: u32,
+        curve: Curve,
     },
     /// Changes what the wave plays.
     Shape(WaveShape),
@@ -214,7 +217,7 @@ impl CmdProcessor {
     }
 
     /// Sets a parameter in the mirror and returns the command; `frames > 0`
-    /// is a glide to `value`.
+    /// is a glide to `value`. A random value on the parameter ends (RNDc).
     pub(crate) fn set_wave_param(
         &mut self,
         voice: VoiceId,
@@ -222,6 +225,31 @@ impl CmdProcessor {
         param: usize,
         value: f32,
         frames: u32,
+        curve: Curve,
+    ) -> Command {
+        let removed = self.engine_state.remove_rnd_on(
+            ProcOwner::Voice(voice),
+            LfoTarget::Wave {
+                id,
+                param: param as u8,
+            },
+        );
+        let set = self.set_wave_param_raw(voice, id, param, value, frames, curve);
+        match removed {
+            Some(r) => super::procs::rnd::batch(vec![r, set]),
+            None => set,
+        }
+    }
+
+    /// `set_wave_param` that leaves a random value alone: its first value.
+    pub(crate) fn set_wave_param_raw(
+        &mut self,
+        voice: VoiceId,
+        id: u8,
+        param: usize,
+        value: f32,
+        frames: u32,
+        curve: Curve,
     ) -> Command {
         if let Some(r) = self.wave_repr_mut(voice, id) {
             r.params[param] = value;
@@ -233,6 +261,7 @@ impl CmdProcessor {
                 param: param as u8,
                 value,
                 frames,
+                curve,
             },
         })
     }

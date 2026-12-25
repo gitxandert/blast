@@ -30,6 +30,7 @@ One of the goals of this project is to realize as many features as possible with
   - errors: `CmdErr` (and the reserved name `all`)
   - queue: `cmd_queue`, `CmdSender`/`CmdReceiver` (the command queue to the audio thread, an rtrb pair)
   - reprs: the ID types, `IdPool`, `Target`/`ProcOwner`/`TempoOwner`/`TempoLink`, `EngineState` (the REPL-side mirror of the engine and the ID authority) and its lookups, `all_ids`
+  - edits, places: what the lines that wait will change (`Edits`, `PlaceOp`): laid over the mirror while a later waiting line is lowered, put in it when the line has run
   - tempo: `TempoRepr` (with `ClockRun`, the mirror's copy of which clocks run), `TempoInit`/`TempoUse`, `make_clock`
   - voice, group, track, process: each family's mirror reprs and typed cores (`load_voice`, `make_group`, `transport`); `ProcRepr` keeps a seq's steps and period
   - procs/seq: `make_seq`, `SeqArgs` and `SeqStep`
@@ -99,6 +100,10 @@ One of the goals of this project is to realize as many features as possible with
   - implements custom DecodeErrors and DecodeResult for in-memory file parsing
   - provides AudioFile struct to return necessary data for audio APIs
 
+## Visuals
+
+`blast --images ~/pics` (or `images from "~/pics"`) names a folder of PNG and JPEG images. `vis sky from "space"` makes an object from an image or a folder of them, `start sky` puts it on the screen, `morph sky every=2b over=1b` turns its pictures into each other on the beat, and Ctrl-V switches the terminal between the REPL and the pictures. `blast_vis/samples` has some to try. See [Visuals](docs/COMMANDS.md#visuals).
+
 ## Driving BLAST from a program
 
 `blast --card` prints the language card and exits. `blast --agent [ASSETS_DIR]` starts the session without the terminal UI: it reads one JSON object per line on stdin and writes one JSON object per line on stdout. Everything else (track list, output device, latency) goes to stderr, so stdout is only JSON lines.
@@ -164,9 +169,17 @@ blast server config          # where the config file is
 
 `--bg` runs it in the background; it is a flag only, never a config key. Other options override the config file: `--port`, `--host`, `--log`, `--device` (`none`: browsers only), `--assets`, `--sources`, `--script`, `--web-root`, `--config`, `--list-devices`. The config is `~/.config/blast/server.toml` (or under `$XDG_CONFIG_HOME`); the first run writes it with every key at its default, so the file shows everything that can be set. State (the pid file, the log, per-user preferences) goes to `~/.local/state/blast/server/`. See [`blast_server/README.md`](blast_server/README.md) for Tailscale, the systemd unit, and how the server is built.
 
+## Visuals: `blast-vis`
+
+`blast-vis` (crate `blast_vis`) draws pictures as half-block pixels or ASCII, morphing on the beats of a clock. It runs on its own clock; in blast, `morph` does the same on the session's. See [`blast_vis/README.md`](blast_vis/README.md).
+
 ## Documents consulted
 
 **Audio specs**:  
 - [DataVoyage's informal MPEG overview](http://mpgedit.org/mpgedit/mpeg_format/mpeghdr.htm#MPEG%20HEADER)  
 - [Original AIFF-1.3 specification](https://mmsp.ece.mcgill.ca/Documents/AudioFormats/AIFF/Docs/AIFF-1.3.pdf)  
 - [McGill on WAVE](https://www.mmsp.ece.mcgill.ca/Documents/AudioFormats/WAVE/WAVE.html)
+
+## License
+
+MIT, see [`LICENSE`](LICENSE). The band-limited steps in `blast/src/audio_processing/engine/blep.rs` are a port of Signalsmith Audio's elliptic-blep, also MIT ([notice](blast/src/audio_processing/engine/LICENSE-elliptic-blep)). The sample pictures are in the public domain ([credits](blast_vis/samples/CREDITS.md)).

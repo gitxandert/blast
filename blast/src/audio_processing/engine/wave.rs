@@ -15,6 +15,7 @@
 
 use crate::audio_processing::blast_rand::fast_seed;
 use crate::audio_processing::engine::blep::{BlepState, BlepTable, QUIET};
+use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::param::Param;
 use crate::audio_processing::engine::voice::{MAX_CHOIR, ModOp, ModSlot};
 use std::sync::Arc;
@@ -700,7 +701,7 @@ impl Waves {
     /// Sets a parameter (clamped); non-finite values are ignored. With
     /// `frames > 0` it glides there. Returns the frames the glide takes
     /// (0 if it jumped).
-    pub fn set(&mut self, id: u8, param: u8, value: f32, frames: u32) -> u32 {
+    pub fn set(&mut self, id: u8, param: u8, value: f32, frames: u32, curve: Curve) -> u32 {
         let Some(p) = WaveParam::from_index(param) else {
             return 0;
         };
@@ -711,7 +712,7 @@ impl Waves {
             return 0;
         };
         let (lo, hi) = p.range();
-        let used = osc.params[p.index()].set(value.clamp(lo, hi), frames);
+        let used = osc.params[p.index()].set(value.clamp(lo, hi), frames, curve);
         self.ramping |= used > 0;
         used
     }

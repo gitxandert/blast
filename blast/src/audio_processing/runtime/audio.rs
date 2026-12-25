@@ -4,6 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{
@@ -471,10 +472,12 @@ fn build_f32(
     let stream = device.build_output_stream::<f32, _, _>(
         out.config,
         move |data, info| {
+            let started = Instant::now();
             conductor.run_block(&mut commands, data, channels);
             if channels == 0 {
                 return;
             }
+            conductor.publish(started, data.len() / channels);
             clamp(data);
             record(&status, data.len(), channels, info);
         },
@@ -498,11 +501,13 @@ fn build<T: SizedSample + FromSample<f32>>(
     let stream = device.build_output_stream::<T, _, _>(
         out.config,
         move |data, info| {
+            let started = Instant::now();
             conductor.apply_pending(&mut commands);
             if channels == 0 {
                 return;
             }
             render_converted(&mut conductor, data, channels, &mut scratch);
+            conductor.publish(started, data.len() / channels);
             record(&status, data.len(), channels, info);
         },
         errors,

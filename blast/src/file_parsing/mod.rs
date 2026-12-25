@@ -585,72 +585,28 @@ mod tests {
         ));
     }
 
-    // every non-hidden file below `dir` with a supported extension, walked
-    // independently of `scan_assets`
-    fn expected_asset_names(dir: &Path) -> Vec<String> {
-        let mut names = Vec::new();
-        let mut stack = vec![dir.to_path_buf()];
-        while let Some(folder) = stack.pop() {
-            for entry in fs::read_dir(&folder).unwrap() {
-                let path = entry.unwrap().path();
-                if path
-                    .file_name()
-                    .unwrap()
-                    .as_encoded_bytes()
-                    .starts_with(b".")
-                {
-                    continue;
-                }
-                if path.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if is_supported_extension(&ext) {
-                    names.push(asset_name(dir, &path).unwrap());
-                }
-            }
-        }
-        names.sort();
-        names
-    }
-
-    // the names in `a` that `b` lacks
-    fn missing_from(a: &[String], b: &[String]) -> Vec<String> {
-        a.iter().filter(|n| !b.contains(n)).cloned().collect()
-    }
-
+    // only the four core samples, copied out: assets/ is the user's own folder
+    // and can hold long recordings that take minutes to resample unoptimized
     #[test]
     fn loads_real_assets() {
         // assets/ is gitignored, so skip on checkouts without it
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/");
-        if !Path::new(dir).is_dir() {
+        let assets = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/assets"));
+        if !assets.is_dir() {
             return;
         }
-        let expected = expected_asset_names(Path::new(dir));
-        let (tracks, rate, channels) = load_assets_dir(dir).unwrap();
-        let loaded: Vec<String> = sorted_names(&tracks)
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let core = ["kick.wav", "rim1.wav", "shaker.wav", "snare.wav"].map(|name| {
+            let bytes = fs::read(assets.join(name));
+            (
+                name,
+                bytes.unwrap_or_else(|e| panic!("core asset {name}: {e}")),
+            )
+        });
+        let dir = temp_assets("real", &core);
+        let (tracks, rate, channels) = load(&dir).unwrap();
         assert_eq!(
-            loaded.len(),
-            expected.len(),
-            "track count differs; not loaded: {:?}; unexpected: {:?}",
-            missing_from(&expected, &loaded),
-            missing_from(&loaded, &expected)
+            sorted_names(&tracks),
+            vec!["kick", "rim1", "shaker", "snare"]
         );
-        assert_eq!(loaded, expected);
-        for core in ["kick", "rim1", "shaker", "snare"] {
-            assert!(
-                loaded.iter().any(|n| n == core),
-                "core asset {core} missing"
-            );
-        }
         assert_eq!(rate, 48000);
         assert_eq!(channels, 2);
     }

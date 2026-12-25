@@ -61,7 +61,7 @@ fn gain_at(chain: &mut FxChain, freq: f32) -> f32 {
     for i in 0..9600 {
         let x = sine(freq, i);
         let mut frame = [x];
-        chain.process(&mut frame);
+        chain.process(&mut frame, &FxCtx::alone());
         if i >= 4800 {
             sum_in += f64::from(x * x);
             sum_out += f64::from(frame[0] * frame[0]);
@@ -110,17 +110,17 @@ fn drive_bounded_and_full_scale_kept() {
     for i in 0..=200 {
         let x = -1.0 + i as f32 / 100.0;
         let mut frame = [x];
-        chain.process(&mut frame);
+        chain.process(&mut frame, &FxCtx::alone());
         assert!(frame[0].abs() <= 1.0 + 1e-6, "{x} -> {}", frame[0]);
     }
     let mut frame = [1.0];
-    chain.process(&mut frame);
+    chain.process(&mut frame, &FxCtx::alone());
     assert_near(frame[0], 1.0, 1e-6);
     // the slope near 0 is g / tanh(g)
     let g = 10f32.powf(12.0 / 20.0);
     let x = 1e-4;
     let mut frame = [x];
-    chain.process(&mut frame);
+    chain.process(&mut frame, &FxCtx::alone());
     assert_near(frame[0] / x, g / g.tanh(), 1e-3);
 }
 
@@ -130,7 +130,7 @@ fn crush_levels_and_hold() {
     let mut seen: Vec<i32> = Vec::new();
     for i in 0..4800 {
         let mut frame = [0.9 * sine(137.0, i)];
-        chain.process(&mut frame);
+        chain.process(&mut frame, &FxCtx::alone());
         let level = (frame[0] * 1000.0).round() as i32;
         if !seen.contains(&level) {
             seen.push(level);
@@ -143,7 +143,7 @@ fn crush_levels_and_hold() {
     let out: Vec<f32> = (0..16)
         .map(|i| {
             let mut frame = [i as f32 / 32.0];
-            chain.process(&mut frame);
+            chain.process(&mut frame, &FxCtx::alone());
             frame[0]
         })
         .collect();
@@ -162,7 +162,7 @@ fn mix_zero_is_dry() {
         for i in 0..500 {
             let x = 0.7 * sine(440.0, i);
             let mut frame = [x];
-            chain.process(&mut frame);
+            chain.process(&mut frame, &FxCtx::alone());
             assert_eq!(frame[0], x, "{kind:?}");
         }
     }
@@ -195,8 +195,8 @@ fn base_makes_shelves() {
     for i in 0..2000 {
         let x = sine(300.0, i) + 0.5 * sine(5000.0, i);
         let (mut a, mut b) = ([x], [x]);
-        one.process(&mut a);
-        zero.process(&mut b);
+        one.process(&mut a, &FxCtx::alone());
+        zero.process(&mut b, &FxCtx::alone());
         assert_near(a[0], x, 1e-6);
         assert_near(b[0], plain.run(0, x), 1e-6);
     }
@@ -217,8 +217,8 @@ fn gain_scales_output() {
         for i in 0..1000 {
             let x = 0.6 * sine(220.0, i);
             let (mut a, mut b) = ([x], [x]);
-            one.process(&mut a);
-            two.process(&mut b);
+            one.process(&mut a, &FxCtx::alone());
+            two.process(&mut b, &FxCtx::alone());
             assert_near(b[0], 2.0 * a[0], 1e-5);
         }
     }
@@ -241,8 +241,8 @@ fn chain_runs_in_written_order() {
     for i in 0..4000 {
         let x = 0.5 * sine(150.0, i) + 0.3 * sine(3000.0, i);
         let (mut fa, mut fb) = ([x], [x]);
-        a.process(&mut fa);
-        b.process(&mut fb);
+        a.process(&mut fa, &FxCtx::alone());
+        b.process(&mut fb, &FxCtx::alone());
         diff = diff.max((fa[0] - fb[0]).abs());
     }
     assert!(diff > 0.05, "{diff}");
@@ -268,11 +268,11 @@ fn remove_closes_order_and_slots_are_stable() {
     chain.insert(1, DRIVE_FX, params(DRIVE_FX, &[]), None);
     assert_eq!(ids(&chain), [0, 2, 1]);
     // editing by id finds the right one after the shuffle
-    chain.set(2, CUTOFF as u8, 5000.0, 0);
+    chain.set(2, CUTOFF as u8, 5000.0, 0, Curve::Lin);
     assert_eq!(chain.fx[1].params[CUTOFF].base, 5000.0);
     assert_eq!(chain.fx[0].params[CUTOFF].base, 100.0);
     // a missing id is ignored
-    chain.set(9, CUTOFF as u8, 1.0, 0);
+    chain.set(9, CUTOFF as u8, 1.0, 0, Curve::Lin);
     chain.remove(9);
     assert_eq!(chain.len(), 3);
 }
@@ -291,7 +291,7 @@ fn cutoff_mod_is_octaves() {
     chain.modulate(0, GAIN as u8, ModOp::Mul(100.0));
     assert_eq!(chain.fx[0].effective(GAIN), 8.0);
     // process clears the bank
-    chain.process(&mut [0.0]);
+    chain.process(&mut [0.0], &FxCtx::alone());
     assert_near(chain.fx[0].effective(CUTOFF), 500.0, 1e-3);
     // an unknown effect or parameter is ignored
     chain.modulate(7, 0, ModOp::Add(1.0));
@@ -301,7 +301,7 @@ fn cutoff_mod_is_octaves() {
 #[test]
 fn glide_reaches_target_exactly() {
     let mut chain = chain_of(LOWPASS, &[("cutoff", 1000.0)]);
-    chain.set(0, CUTOFF as u8, 4000.0, 100);
+    chain.set(0, CUTOFF as u8, 4000.0, 100, Curve::Lin);
     for _ in 0..50 {
         chain.advance();
     }
@@ -313,10 +313,10 @@ fn glide_reaches_target_exactly() {
     chain.advance();
     assert_eq!(chain.fx[0].params[CUTOFF].base, 4000.0);
     // a value past the range is clamped
-    chain.set(0, CUTOFF as u8, 1.0e9, 0);
+    chain.set(0, CUTOFF as u8, 1.0e9, 0, Curve::Lin);
     assert_eq!(chain.fx[0].params[CUTOFF].base, 20_000.0);
     // a non-finite value is ignored
-    chain.set(0, CUTOFF as u8, f32::NAN, 0);
+    chain.set(0, CUTOFF as u8, f32::NAN, 0, Curve::Lin);
     assert_eq!(chain.fx[0].params[CUTOFF].base, 20_000.0);
 }
 
@@ -354,10 +354,10 @@ fn insert_with_room_moves_without_allocating() {
 
     // running the chain, editing and gliding never touch the buffer
     let (cap, ptr) = (chain.capacity(), chain.fx.as_ptr());
-    chain.set(0, DRIVE as u8, 20.0, 5000);
+    chain.set(0, DRIVE as u8, 20.0, 5000, Curve::Lin);
     chain.modulate(1, BITS as u8, ModOp::Add(1.0));
     for i in 0..10_000 {
-        chain.process(&mut [sine(100.0, i), 0.0]);
+        chain.process(&mut [sine(100.0, i), 0.0], &FxCtx::alone());
         chain.advance();
     }
     chain.bypass(0, true, true);
@@ -372,12 +372,12 @@ fn bypassed_slot_passes_dry() {
     for i in 0..100 {
         let x = 0.3 * sine(300.0, i);
         let mut frame = [x, -x];
-        chain.process(&mut frame);
+        chain.process(&mut frame, &FxCtx::alone());
         assert_eq!(frame, [x, -x]);
     }
     chain.bypass(0, false, false);
     let mut frame = [0.3, 0.3];
-    chain.process(&mut frame);
+    chain.process(&mut frame, &FxCtx::alone());
     assert_ne!(frame[0], 0.3);
 }
 
@@ -385,12 +385,12 @@ fn bypassed_slot_passes_dry() {
 fn stop_clears_pause_keeps_filter_state() {
     let ring = |chain: &mut FxChain| {
         for i in 0..400 {
-            chain.process(&mut [sine(300.0, i)]);
+            chain.process(&mut [sine(300.0, i)], &FxCtx::alone());
         }
     };
     let tail = |chain: &mut FxChain| {
         let mut frame = [0.0];
-        chain.process(&mut frame);
+        chain.process(&mut frame, &FxCtx::alone());
         frame[0]
     };
 
@@ -512,7 +512,7 @@ fn through(kind: FxKind, over: &[(&str, f32)], signal: &[f32]) -> Vec<f32> {
         .iter()
         .map(|&x| {
             let mut f = [x];
-            chain.process(&mut f);
+            chain.process(&mut f, &FxCtx::alone());
             f[0]
         })
         .collect()
@@ -606,4 +606,124 @@ fn stopped_group_runs_no_chain_and_restarts_clean() {
     let first = render(&mut c, 1, N);
     let (_cp2, mut c2) = pair(&lines);
     assert_eq!(first, render(&mut c2, 1, N));
+}
+
+// ---- loud ----
+
+#[test]
+fn loud_state_round_trips_with_every_setting() {
+    let line = "a { loud ear phon=40 amount=0.5 max=12db mix=0.7 gain=-3db }";
+    // an lfo on phon, written as in the docs
+    let (cp, c) = pair(&[line, "a { lfo w to=ear.phon depth=10 freq=1/8 }"]);
+    let text = cp.state(None).unwrap();
+    assert!(text.contains("loud ear"), "{text}");
+    let (mut cp2, mut c2) = pair(&[]);
+    run(&mut cp2, &mut c2, &text);
+    assert_eq!(cp2.state(None).unwrap(), text);
+    // the engine holds what was written
+    let chain = &c.voices.get(0).unwrap().fx;
+    assert_near(chain.fx[0].params[0].base, 40.0, 1e-6);
+    assert_near(chain.fx[0].params[1].base, 0.5, 1e-6);
+    assert_near(chain.fx[0].params[2].base, 3.981, 0.01);
+    assert_near(chain.fx[0].params[3].base, 0.7, 1e-6);
+}
+
+#[test]
+fn loud_slot_stays_small() {
+    // the biggest effect sets the size of every slot (see `loud`'s memory)
+    assert!(
+        std::mem::size_of::<FxMem>() < 8192,
+        "{}",
+        std::mem::size_of::<FxMem>()
+    );
+}
+
+#[test]
+fn curved_param_glide_follows_the_curve() {
+    let curve = Curve::Exp(4.0);
+    let mut chain = chain_of(LOWPASS, &[("cutoff", 1000.0)]);
+    chain.set(0, CUTOFF as u8, 4000.0, 100, curve);
+    let mut at = 0;
+    for pct in [25, 50, 75] {
+        while at < pct {
+            chain.advance();
+            at += 1;
+        }
+        let want = 1000.0 + 3000.0 * curve.at(pct as f32 / 100.0);
+        assert_near(chain.fx[0].params[CUTOFF].base, want, 0.01);
+        if pct == 25 {
+            // slow start: a straight line would be at 1750 here
+            assert!(chain.fx[0].params[CUTOFF].base < 1300.0);
+        }
+    }
+    for _ in 0..25 {
+        chain.advance();
+    }
+    assert_eq!(chain.fx[0].params[CUTOFF].base, 4000.0);
+}
+
+// ---- an effect chain never moves into a smaller Vec (REQ-159) ----
+
+#[test]
+fn room_insert_keeps_the_bigger_vec_and_hands_the_other_back() {
+    sample_rate::set(48_000);
+    // the chain's own room, the effects in it, and the room offered
+    let cases = [
+        (1, 1, 1),
+        (2, 1, 1),
+        (4, 1, 2),
+        (4, 1, 4),
+        (4, 3, 4),
+        (4, 0, 1),
+        (1, 1, 2),
+        (4, 1, 8),
+        (4, 4, 5),
+    ];
+    let mut failed = Vec::new();
+    for (own, len, offered) in cases {
+        let mut chain = FxChain::new();
+        let p = params(LOWPASS, &[]);
+        let first = chain.insert(100, LOWPASS, p, Some(Vec::with_capacity(own)));
+        assert!(first.is_none(), "an empty chain has nothing to give back");
+        for id in 101..100 + own as u16 {
+            chain.insert(id, LOWPASS, p, None);
+        }
+        for id in (100 + len as u16)..100 + own as u16 {
+            chain.remove(id);
+        }
+        if len == 0 {
+            chain.remove(100);
+        }
+        assert_eq!((chain.len(), chain.capacity()), (len, own));
+        // a chain that is full needs a bigger room
+        if len == own && offered <= own {
+            continue;
+        }
+        let room: Vec<FxSlot> = Vec::with_capacity(offered);
+        let (mine, theirs) = (chain.fx.as_ptr(), room.as_ptr());
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            chain.insert(7, HIGHPASS, params(HIGHPASS, &[]), Some(room))
+        }));
+        let case = format!("own {own}, holding {len}, offered {offered}");
+        let Ok(back) = ran else {
+            failed.push(format!("{case}: panicked"));
+            continue;
+        };
+        let bigger = offered > own;
+        let (kept, gave, cap) = if bigger {
+            (theirs, mine, own)
+        } else {
+            (mine, theirs, offered)
+        };
+        let got = back.map(|v| (v.as_ptr(), v.capacity(), v.len()));
+        let ok = got == Some((gave, cap, 0))
+            && chain.fx.as_ptr() == kept
+            && chain.capacity() == own.max(offered)
+            && chain.len() == len + 1
+            && chain.has(7);
+        if !ok {
+            failed.push(format!("{case}: capacity {}", chain.capacity()));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

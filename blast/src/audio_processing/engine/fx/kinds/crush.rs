@@ -1,6 +1,6 @@
 //! The crush: bit depth and sample-rate reduction.
 
-use super::{Effect, FxSpec, FxType};
+use super::{Effect, FxCtx, FxSpec, FxType};
 use crate::audio_processing::commands::lang::schema::{
     FX_GAIN, FX_MIX, SettingSpec, SettingType, setting,
 };
@@ -80,7 +80,7 @@ impl Effect for Crush {
         }
     }
 
-    fn run(&mut self, _variant: u8, p: &[f32], frame: &mut [f32], _sr: f32) {
+    fn run(&mut self, _variant: u8, p: &[f32], frame: &mut [f32], _ctx: &FxCtx) {
         let bits = p[0];
         let down = p[1].round().max(1.0) as u32;
         let fresh = self.tick(down);

@@ -21,6 +21,10 @@ cd "$root" || exit 2
 # would interleave them, so the second waits for the first
 target=${CARGO_TARGET_DIR:-$root/target}
 case "$target" in /*) ;; *) target="$root/$target" ;; esac
+# cargo must build there too: a worktree inside the main checkout inherits its
+# .cargo/config.toml, whose target-dir is the main checkout's, and would pass
+# on that checkout's build without compiling its own code
+export CARGO_TARGET_DIR="$target"
 logs="$target/check"
 mkdir -p "$logs"
 exec 9>"$logs/.lock"

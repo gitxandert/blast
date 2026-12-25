@@ -379,7 +379,10 @@ fn noise_deterministic_with_seed() {
 #[test]
 fn glide_lands_on_target() {
     let mut w = one(WaveShape::Sine, 100.0);
-    assert_eq!(w.set(0, WaveParam::Freq.index() as u8, 200.0, 10), 10);
+    assert_eq!(
+        w.set(0, WaveParam::Freq.index() as u8, 200.0, 10, Curve::Lin),
+        10
+    );
     render(&mut w, 10, 1.0);
     assert_eq!(w.osc[0].as_ref().map(|o| o.params[0].base), Some(200.0));
 }
@@ -409,7 +412,7 @@ fn removed_and_unknown_waves_are_ignored() {
     let mut w = one(WaveShape::Sine, 100.0);
     w.remove(0);
     assert!(w.is_empty());
-    assert_eq!(w.set(0, 0, 1.0, 5), 0);
+    assert_eq!(w.set(0, 0, 1.0, 5, Curve::Lin), 0);
     w.modulate(3, 0, ModOp::Add(1.0));
     w.bypass(7, true, true);
     w.hit(0);
@@ -603,7 +606,7 @@ fn a_change_of_frequency_or_ratio_does_not_jump() {
             let ratio = match by_ratio {
                 true => 20.0,
                 false => {
-                    w.set(0, WaveParam::Freq.index() as u8, 2_000.0, 0);
+                    w.set(0, WaveParam::Freq.index() as u8, 2_000.0, 0, Curve::Lin);
                     1.0
                 }
             };
@@ -790,20 +793,20 @@ fn pos_morph_is_continuous() {
     let own = (0..8)
         .map(|s| {
             let mut w = table_wave(&table, f0);
-            w.set(0, pos_index(), s as f32 / 7.0, 0);
+            w.set(0, pos_index(), s as f32 / 7.0, 0, Curve::Lin);
             biggest(&settled(&mut w, 2000))
         })
         .fold(0.0, f32::max);
     let mut w = table_wave(&table, f0);
     render(&mut w, 2000, 1.0);
     // a glide across all of them
-    w.set(0, pos_index(), 1.0, 24_000);
+    w.set(0, pos_index(), 1.0, 24_000, Curve::Lin);
     let glide = biggest(&render(&mut w, 24_000, 1.0));
     // a jump from the first to the last, a quarter of the way into a cycle
     // (where cycle 0 is 1 and cycle 7 is 0), is a step of its own
     let mut w = table_wave(&table, f0);
     let mut x = render(&mut w, 40, 1.0);
-    w.set(0, pos_index(), 1.0, 0);
+    w.set(0, pos_index(), 1.0, 0, Curve::Lin);
     x.extend(render(&mut w, 40, 1.0));
     let jump = biggest(&x);
     println!("own step {own:.4}, glide {glide:.4}, jump {jump:.4}");
@@ -832,7 +835,7 @@ fn level_crossfade_has_no_step() {
     // 100 Hz up to 8 kHz in half a second
     let mut w = table_wave(&table, 100.0);
     render(&mut w, 2000, 1.0);
-    w.set(0, WaveParam::Freq.index() as u8, 8000.0, 24_000);
+    w.set(0, WaveParam::Freq.index() as u8, 8000.0, 24_000, Curve::Lin);
     let step = biggest(&render(&mut w, 24_000, 1.0));
     println!("own step {own:.4}, glide {step:.4}");
     assert!(step <= own * 1.05, "{step} against {own}");
@@ -1166,12 +1169,12 @@ fn ratio_mode_is_a_multiple_of_the_voices_note() {
     // is 2) multiplies it: 880 Hz
     let mut w = one(WaveShape::Sine, 1234.0);
     w.set_ratio_mode(0, true);
-    w.set(0, WaveParam::Ratio.index() as u8, 2.0, 0);
+    w.set(0, WaveParam::Ratio.index() as u8, 2.0, 0, Curve::Lin);
     let plain = measured_hz(&render(&mut w, 9600, 1.0));
     assert!((plain - 440.0).abs() < 1.0, "{plain}");
     let mut w = one(WaveShape::Sine, 1234.0);
     w.set_ratio_mode(0, true);
-    w.set(0, WaveParam::Ratio.index() as u8, 2.0, 0);
+    w.set(0, WaveParam::Ratio.index() as u8, 2.0, 0, Curve::Lin);
     let up = measured_hz(&render(&mut w, 9600, 2.0));
     assert!((up - 880.0).abs() < 1.5, "{up}");
     // freq mode again: the absolute frequency
@@ -1184,7 +1187,7 @@ fn ratio_mode_is_a_multiple_of_the_voices_note() {
 fn ratio_and_freq_modulation_move_in_octaves() {
     let mut w = one(WaveShape::Sine, 100.0);
     w.set_ratio_mode(0, true);
-    w.set(0, WaveParam::Ratio.index() as u8, 1.0, 0);
+    w.set(0, WaveParam::Ratio.index() as u8, 1.0, 0, Curve::Lin);
     // an lfo on ratio, one octave up
     w.modulate(0, WaveParam::Ratio.index() as u8, ModOp::Add(1.0));
     let a = {

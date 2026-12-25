@@ -1,3 +1,4 @@
+use crate::audio_processing::engine::glide::Curve;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 // epochs are handed out from one counter, so no two tempos (or two resets)
@@ -66,12 +67,14 @@ pub mod blast_time {
         glide: Option<Glide>,
     }
 
-    /// A glide of the rate, linear in the unit it was written in.
+    /// A glide of the rate along a curve (a straight line by default), in the
+    /// unit it was written in.
     #[derive(Clone, Copy, Debug, PartialEq)]
     struct Glide {
         from: f64,
         to: f64,
         unit: TempoUnit,
+        curve: Curve,
         // frames of the clock running still to go, and in all
         left: u64,
         total: u64,
@@ -124,6 +127,10 @@ pub mod blast_time {
             } else {
                 self.glide = Some(g);
                 let done = (g.total - g.left) as f64 / g.total as f64;
+                let done = match g.curve {
+                    Curve::Lin => done,
+                    curve => f64::from(curve.at(done as f32)),
+                };
                 g.from + (g.to - g.from) * done
             };
             self.interval = convert_interval(&g.unit, value as f32);
@@ -160,11 +167,11 @@ pub mod blast_time {
         }
 
         /// Like `retime`, but the rate moves to the new one over `frames`
-        /// frames of the clock running, linearly in `unit` (bpm for `Bpm`).
+        /// frames of the clock running, along `curve` in `unit` (bpm for `Bpm`).
         /// It starts from the rate the clock has now; a glide already going
         /// is replaced. It waits while the clock is stopped or paused, and a
         /// `retime` cancels it. Plain data: no allocation.
-        pub fn glide(&mut self, unit: TempoUnit, interval: f32, frames: u32) {
+        pub fn glide(&mut self, unit: TempoUnit, interval: f32, frames: u32, curve: Curve) {
             if frames == 0 {
                 return self.retime(unit, interval);
             }
@@ -174,6 +181,7 @@ pub mod blast_time {
                 from: rate_in(unit, self.interval),
                 to: f64::from(interval),
                 unit,
+                curve,
                 left: u64::from(frames),
                 total: u64::from(frames),
             });
@@ -427,7 +435,7 @@ mod tests {
     fn accelerando_reaches_target() {
         let mut ts = tempo(TempoUnit::Bpm, 120.0);
         ts.start();
-        ts.glide(TempoUnit::Bpm, 240.0, 4 * 24000);
+        ts.glide(TempoUnit::Bpm, 240.0, 4 * 24000, Curve::Lin);
         // halfway it is 180 bpm: linear in bpm
         for _ in 0..2 * 24000 {
             ts.update(1.0);
@@ -444,10 +452,49 @@ mod tests {
     }
 
     #[test]
+    fn clock_glide_takes_a_curve() {
+        let curve = Curve::Exp(4.0);
+        let mut ts = tempo(TempoUnit::Bpm, 120.0);
+        ts.start();
+        ts.glide(TempoUnit::Bpm, 240.0, 48000, curve);
+        let mut at = 0;
+        for quarter in [12000, 24000, 36000] {
+            while at < quarter {
+                ts.update(1.0);
+                at += 1;
+            }
+            // the glide is in bpm, along the curve
+            let bpm = 120.0 + 120.0 * f64::from(curve.at(quarter as f32 / 48000.0));
+            let want = (60.0 * 48000.0 / bpm) as f32;
+            assert!(
+                (ts.interval - want).abs() < want * 1e-4,
+                "{quarter}: {} vs {want}",
+                ts.interval
+            );
+        }
+        // slow at first: a quarter in, a straight line would be at 150 bpm
+        let mut lin = tempo(TempoUnit::Bpm, 120.0);
+        lin.start();
+        lin.glide(TempoUnit::Bpm, 240.0, 48000, Curve::Lin);
+        let mut slow = tempo(TempoUnit::Bpm, 120.0);
+        slow.start();
+        slow.glide(TempoUnit::Bpm, 240.0, 48000, curve);
+        for _ in 0..12000 {
+            lin.update(1.0);
+            slow.update(1.0);
+        }
+        assert!(slow.interval > lin.interval);
+        for _ in 36000..48000 {
+            ts.update(1.0);
+        }
+        assert_eq!(ts.interval, tempo(TempoUnit::Bpm, 240.0).interval);
+    }
+
+    #[test]
     fn glide_keeps_seq_phase() {
         let mut ts = tempo(TempoUnit::Bpm, 120.0);
         ts.start();
-        ts.glide(TempoUnit::Bpm, 240.0, 48000);
+        ts.glide(TempoUnit::Bpm, 240.0, 48000, Curve::Lin);
         // a seq reads the step each frame: it must see each step once
         let mut last = ts.steps().floor();
         let mut prev = ts.steps();
@@ -476,7 +523,7 @@ mod tests {
     fn glide_then_retime_cancels() {
         let mut ts = tempo(TempoUnit::Bpm, 120.0);
         ts.start();
-        ts.glide(TempoUnit::Bpm, 240.0, 48000);
+        ts.glide(TempoUnit::Bpm, 240.0, 48000, Curve::Lin);
         for _ in 0..12000 {
             ts.update(1.0);
         }
@@ -489,7 +536,7 @@ mod tests {
         assert_eq!(ts.interval, 48000.0);
         assert_eq!(ts.steps(), at + 1.0);
         // a new glide starts from the rate it has now
-        ts.glide(TempoUnit::Bpm, 120.0, 100);
+        ts.glide(TempoUnit::Bpm, 120.0, 100, Curve::Lin);
         for _ in 0..50 {
             ts.update(1.0);
         }
@@ -500,7 +547,7 @@ mod tests {
     fn glide_on_paused_clock() {
         let mut ts = tempo(TempoUnit::Bpm, 120.0);
         ts.start();
-        ts.glide(TempoUnit::Bpm, 240.0, 100);
+        ts.glide(TempoUnit::Bpm, 240.0, 100, Curve::Lin);
         for _ in 0..50 {
             ts.update(1.0);
         }

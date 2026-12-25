@@ -3,6 +3,7 @@
 //! any `Target`.
 
 use crate::audio_processing::commands::*;
+use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::{Conductor, Event, Garbage, ProcSlot, Voice, VoiceParam};
 use crate::audio_processing::processes::Process;
 
@@ -14,9 +15,10 @@ pub(crate) fn set_voice_param(
     param: VoiceParam,
     value: f32,
     frames: u32,
+    curve: Curve,
 ) {
     if let Some(voice) = c.voices.get_mut(v.index()) {
-        let used = voice.state.set_param(param, value, frames);
+        let used = voice.state.set_param(param, value, frames, curve);
         c.note_glide(used);
     } else {
         debug_assert!(false, "missing voice {v:?}");
@@ -141,7 +143,14 @@ impl Conductor {
     /// Sets a voice's base value for one parameter (clamped), at once or as a
     /// glide of `frames`.
     pub(crate) fn set_param(&mut self, args: SetParamArgs) {
-        set_voice_param(self, args.voice, args.param, args.value, args.frames);
+        set_voice_param(
+            self,
+            args.voice,
+            args.param,
+            args.value,
+            args.frames,
+            args.curve,
+        );
     }
 
     /// Sets a voice's loop mode or slice count.
@@ -212,10 +221,13 @@ impl Conductor {
             // a parked voice's first hit is its seq's first step: its envs
             // wait for that instead of firing now and again at the step
             for (_, slot) in self.procs.iter_mut() {
-                if slot.owner == ProcOwner::Voice(v)
-                    && let Process::Env(e) = &mut slot.process
-                {
-                    e.wait_for_hit(&self.voices, &self.groups, slot.owner);
+                if slot.owner != ProcOwner::Voice(v) {
+                    continue;
+                }
+                match &mut slot.process {
+                    Process::Env(e) => e.wait_for_hit(&self.voices, &self.groups, slot.owner),
+                    Process::Rnd(r) => r.wait_for_hit(&self.voices, &self.groups, slot.owner),
+                    _ => {}
                 }
             }
         }

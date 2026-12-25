@@ -26,15 +26,27 @@ mod buffer_save_tests;
 #[cfg(test)]
 mod buffer_tests;
 #[cfg(test)]
+mod comp_tests;
+#[cfg(test)]
 mod env_tests;
+#[cfg(test)]
+mod glide_tests;
 #[cfg(test)]
 mod lfo_tests;
 #[cfg(test)]
 mod lower_tests;
 #[cfg(test)]
+mod morph_tests;
+#[cfg(test)]
+mod rnd_tests;
+#[cfg(test)]
 mod runner_tests;
 #[cfg(test)]
 mod script_tests;
+#[cfg(test)]
+mod tuning_tests;
+#[cfg(test)]
+mod vis_tests;
 #[cfg(test)]
 mod wave_tests;
 

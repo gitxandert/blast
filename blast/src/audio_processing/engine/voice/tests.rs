@@ -75,12 +75,12 @@ fn param_defaults_and_roundtrip() {
         assert_eq!(s.get_param(p), want, "{}", p.name());
         assert_eq!(VoiceParam::from_name(p.name()), Some(p));
     }
-    s.set_param(VoiceParam::Pan, 0.25, 0);
+    s.set_param(VoiceParam::Pan, 0.25, 0, Curve::Lin);
     assert_eq!(s.get_param(VoiceParam::Pan), 0.25);
     // clamped to the range; NaN ignored
-    s.set_param(VoiceParam::Gain, 100.0, 0);
+    s.set_param(VoiceParam::Gain, 100.0, 0, Curve::Lin);
     assert_eq!(s.get_param(VoiceParam::Gain), 8.0);
-    s.set_param(VoiceParam::Pitch, f32::NAN, 0);
+    s.set_param(VoiceParam::Pitch, f32::NAN, 0, Curve::Lin);
     assert_eq!(s.get_param(VoiceParam::Pitch), 0.0);
 }
 
@@ -99,7 +99,7 @@ fn modulation_does_not_touch_base() {
 #[test]
 fn mul_and_add_combine() {
     let mut s = voice_state();
-    s.set_param(VoiceParam::Gain, 1.0, 0);
+    s.set_param(VoiceParam::Gain, 1.0, 0, Curve::Lin);
     let g = ModTarget::Voice(VoiceParam::Gain);
     for op in [
         ModOp::Add(1.0),
@@ -547,7 +547,8 @@ fn change_period_with_seqs_moves_the_followers() {
         c.procs.get(0).map(|p| match &p.process {
             crate::audio_processing::processes::Process::Seq(s) => s.state.period,
             crate::audio_processing::processes::Process::Lfo(_)
-            | crate::audio_processing::processes::Process::Env(_) => 0,
+            | crate::audio_processing::processes::Process::Env(_)
+            | crate::audio_processing::processes::Process::Rnd(_) => 0,
         }),
         Some(4)
     );
@@ -2529,7 +2530,7 @@ fn wave_voice(pitch: f32) -> Voice {
     let mut v = Voice::from_waves(crate::audio_processing::commands::TempoId(0), false);
     v.waves.insert(0, WaveShape::Sine, wave_defaults(), true);
     v.state.active = true;
-    v.state.set_param(VoiceParam::Pitch, pitch, 0);
+    v.state.set_param(VoiceParam::Pitch, pitch, 0, Curve::Lin);
     v.hit();
     v
 }
@@ -2555,7 +2556,7 @@ fn wave_only_voice_no_grains() {
         assert!(!inst.granular && !inst.spectral && !inst.shift_hit);
     }
     // a pitch that moves later doesn't wake the engine either
-    v.state.set_param(VoiceParam::Pitch, -7.0, 0);
+    v.state.set_param(VoiceParam::Pitch, -7.0, 0, Curve::Lin);
     v.hit();
     assert!(!v.state.inst[0].granular);
 }
@@ -2618,7 +2619,8 @@ fn choir_instances_play_their_own_frequencies() {
     v.state.active = true;
     v.state.set_choir(3);
     v.state.set_choir_mode(ChoirMode::Simultaneous);
-    v.state.set_param(VoiceParam::Intonation, 0.0, 0);
+    v.state
+        .set_param(VoiceParam::Intonation, 0.0, 0, Curve::Lin);
     v.state.seed(5);
     v.hit();
     let mul: Vec<f32> = v.state.inst[..3].iter().map(|i| i.rate_mul).collect();

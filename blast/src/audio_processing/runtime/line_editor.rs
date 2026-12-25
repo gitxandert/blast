@@ -301,6 +301,8 @@ pub enum Key {
     Cancel,
     /// Tab: complete the word
     Tab,
+    /// Ctrl-V: the visuals, or back
+    Visuals,
     // a key we don't bind
     Ignore,
 }

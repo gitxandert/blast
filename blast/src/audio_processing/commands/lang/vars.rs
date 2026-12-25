@@ -3,7 +3,7 @@
 //! objects store numbers and `state` shows those.
 
 use super::ast::*;
-use super::errors::{Code, LangErr, Span};
+use super::errors::{Code, LangErr, Span, not_here};
 use super::schema::db_to_linear;
 use std::collections::HashMap;
 
@@ -147,6 +147,20 @@ fn subst_value(vars: &Vars, v: &mut Value) -> Result<(), LangErr> {
         | Value::Duration(n, _)
         | Value::Db(n)
         | Value::Pitch(n, _) => subst_num(vars, n)?,
+        Value::Random(r) => match &mut r.kind {
+            RandomKind::Rand { lo, hi, step } => {
+                subst_value(vars, lo)?;
+                subst_value(vars, hi)?;
+                if let Some(step) = step {
+                    subst_value(vars, step)?;
+                }
+            }
+            RandomKind::Pick(values) => {
+                for value in values {
+                    subst_value(vars, value)?;
+                }
+            }
+        },
         Value::Word(_) | Value::Words(_) | Value::Str(_) => {}
     }
     Ok(())
@@ -206,7 +220,9 @@ pub fn substitute(vars: &Vars, stmt: &mut Stmt) -> Result<(), LangErr> {
             Ok(())
         }
         Stmt::Let(l) => subst_value(vars, &mut l.value),
-        Stmt::Action(_) | Stmt::Source(_) | Stmt::Query(_) | Stmt::End(_) => Ok(()),
+        Stmt::Action(_) | Stmt::Source(_) | Stmt::Folder(_) | Stmt::Query(_) | Stmt::End(_) => {
+            Ok(())
+        }
     }
 }
 
@@ -239,5 +255,6 @@ pub fn let_value(vars: &Vars, l: &Let) -> Result<VarValue, LangErr> {
             l.span,
             "a variable holds a number or a duration, not a string",
         )),
+        Value::Random(r) => Err(not_here(r.span)),
     }
 }

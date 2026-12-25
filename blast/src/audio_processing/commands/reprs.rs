@@ -3,22 +3,27 @@
 //! Command that uses it is queued.
 
 use super::buffer::{BufSaves, BufferRepr};
+use super::edits::Edits;
 use super::errors::{CmdErr, CmdResult};
 use super::group::GroupRepr;
 use super::lang::Code;
+use super::places::{PlaceOp, place_ops};
 use super::process::ProcRepr;
 use super::procs::packet::PacketRepr;
+use super::procs::rnd::RndRepr;
 use super::tempo::TempoRepr;
 use super::track::TrackRepr;
+use super::tuning::TuningRepr;
+use super::vis::{VisOp, VisWorld};
 use super::voice::{UnloadArgs, VoiceRepr};
 use super::{
-    AnyId, BatchArgs, Command, FxOwner, GlideRef, GroupOp, WhenSpec, created_ids, effect_ids,
-    fm_modulator_ids, visit_ids,
+    AnyId, BatchArgs, Command, FxOp, FxOwner, GlideRef, KeyTarget, ProcSetting, WATCH_GONE,
+    WhenSpec, created_ids, fm_modulator_ids, glide_ids, visit_ids,
 };
 use crate::audio_processing::engine::BufSource;
 use crate::audio_processing::engine::WaveParam;
 use crate::audio_processing::engine::arena::Limits;
-use crate::audio_processing::engine::fx::own_settings;
+use crate::audio_processing::engine::fx::{KeyRef, own_settings};
 use crate::file_parsing::decode_helpers::AudioFile;
 use std::collections::{BTreeMap, HashMap};
 use std::marker::PhantomData;
@@ -67,6 +72,8 @@ ids! {
     TrackId,
     /// A buffer's slot in the engine's table.
     BufferId,
+    /// A tuning's slot in the engine's arena (TUNa).
+    TuningId,
     /// A packet's ID. Packets exist only in the mirror (their seqs are the
     /// engine's), so IDs are counted up and never reused.
     PacketId,
@@ -83,9 +90,6 @@ pub struct IdPool<I> {
     /// Every ID handed out since `take_allocated` (the journal a waiting
     /// statement's record is made from).
     allocated: Vec<u32>,
-    /// IDs of objects a waiting line will remove: not live for the mirror,
-    /// not free either, since the engine still has the object (PKb2).
-    held: Vec<u32>,
     next: u32,
     limit: u32,
     _kind: PhantomData<I>,
@@ -98,7 +102,6 @@ impl<I: From<u32> + Into<u32> + Copy> IdPool<I> {
             free: Vec::new(),
             freed: Vec::new(),
             allocated: Vec::new(),
-            held: Vec::new(),
             next: 0,
             limit,
             _kind: PhantomData,
@@ -117,42 +120,6 @@ impl<I: From<u32> + Into<u32> + Copy> IdPool<I> {
         };
         self.allocated.push(n);
         Some(I::from(n))
-    }
-
-    /// Takes `id` out of the free list and the freed list, and keeps it:
-    /// the engine still has the object, so nothing may be given the ID until
-    /// `release`.
-    pub fn hold(&mut self, id: I) {
-        let n: u32 = id.into();
-        if let Some(i) = self.free.iter().rposition(|f| *f == n) {
-            self.free.remove(i);
-        }
-        if let Some(i) = self.freed.iter().rposition(|f| *f == n) {
-            self.freed.remove(i);
-        }
-        if !self.held.contains(&n) {
-            self.held.push(n);
-        }
-    }
-
-    /// The held `id` is gone from the engine: it is free again.
-    pub fn release(&mut self, id: I) {
-        let n: u32 = id.into();
-        if let Some(i) = self.held.iter().position(|h| *h == n) {
-            self.held.remove(i);
-            self.free(id);
-        }
-    }
-
-    /// The held `id` stays live: its removal was dropped.
-    pub fn unhold(&mut self, id: I) {
-        let n: u32 = id.into();
-        self.held.retain(|h| *h != n);
-    }
-
-    /// Whether `id` is held.
-    pub fn is_held(&self, id: I) -> bool {
-        self.held.contains(&id.into())
     }
 
     // how long the freed and allocated journals are
@@ -279,6 +246,20 @@ impl TempoLink {
     pub fn follows_parent(self) -> bool {
         matches!(self, TempoLink::Parent)
     }
+
+    /// True if it is on the clock of something else, and moves with it.
+    pub(crate) fn has_leader(self) -> bool {
+        matches!(
+            self,
+            TempoLink::Voice | TempoLink::Follow(_) | TempoLink::Group(_)
+        )
+    }
+
+    /// True if a process of voice `v` with this link is on `v`'s clock,
+    /// whichever that is.
+    pub(crate) fn goes_along(self, v: VoiceId) -> bool {
+        matches!(self, TempoLink::Voice) || self == TempoLink::Follow(v)
+    }
 }
 
 /// The ID pools, one per kind.
@@ -290,6 +271,7 @@ pub struct Ids {
     pub(crate) procs: IdPool<ProcId>,
     pub(crate) tracks: IdPool<TrackId>,
     pub(crate) buffers: IdPool<BufferId>,
+    pub(crate) tunings: IdPool<TuningId>,
 }
 
 impl Ids {
@@ -302,6 +284,7 @@ impl Ids {
             tracks: IdPool::new(limits.tracks),
             // buffers have no limit but memory (REQ-095)
             buffers: IdPool::new(u32::MAX),
+            tunings: IdPool::new(limits.tunings),
         }
     }
 }
@@ -314,6 +297,8 @@ pub struct EngineState {
     pub(crate) tracks: HashMap<String, TrackRepr>,
     /// Buffers by name (RECb).
     pub(crate) buffers: BTreeMap<String, BufferRepr>,
+    /// Tunings by name (TUNa).
+    pub(crate) tunings: BTreeMap<TuningId, TuningRepr>,
     /// Slots the engine's buffer table has room for.
     pub(crate) buffer_cap: usize,
     /// Takes on their way to a track or a file (RECc).
@@ -327,6 +312,9 @@ pub struct EngineState {
     pub(crate) tempos: BTreeMap<TempoId, TempoRepr>,
     pub(crate) context_names: HashMap<String, TempoId>,
     pub(crate) procs: BTreeMap<ProcId, ProcRepr>,
+    /// The random parameter values (RNDc): hidden processes, which have IDs
+    /// from the same pool as `procs` but no name.
+    pub(crate) rnds: BTreeMap<ProcId, RndRepr>,
     /// The seqs without a voice or group (`ProcOwner::Session`), by name.
     pub(crate) session_procs: BTreeMap<String, ProcId>,
     pub(crate) packets: BTreeMap<PacketId, PacketRepr>,
@@ -343,6 +331,11 @@ pub struct EngineState {
     /// Warnings raised while a statement lowered (W102), taken by
     /// `settle_warnings`.
     pub(crate) warnings: Vec<(Code, String)>,
+    /// W110 texts for comps that lost their key in this removal, by the
+    /// comp's owner: one whose owner goes in the same removal (`remove all`,
+    /// a group with its members) is forgotten, and the rest become warnings
+    /// in `settle_warnings`.
+    pub(crate) key_gone: Vec<(FxOwner, u16, String)>,
     /// Effects removed since `settle_warnings` (their ids are reused, so a
     /// waiting line that names one is dropped).
     /// The last take number given to a buffer's `start`.
@@ -354,25 +347,41 @@ pub struct EngineState {
     /// remove objects, and may name one that a waiting line makes.
     pub(crate) staging: bool,
     /// What waiting statements did, until their entries are numbered.
-    stage_log: Vec<StageRec>,
+    pub(crate) stage_log: Vec<StageRec>,
     /// Voices and groups whose removal waits (PKb3): they still exist, for
     /// the engine and for a line typed now, under their old names. The
     /// names are out of the maps, so a line that waits sees them gone.
     pub(crate) limbo: Vec<Limbo>,
+    /// A waiting statement ran since `pump` last looked at the shifters and
+    /// at who is on which clock.
+    pub(crate) line_ran: bool,
+    /// What a line that ran moved though it shouldn't have (it was typed
+    /// before that changed), from which clock to which: `settle_clocks` puts
+    /// it back.
+    pub(crate) dragged: Vec<(super::TempoTarget, TempoId, TempoId)>,
     /// The removals the statement being staged marked.
     stage_marks: Vec<AnyId>,
+    /// While a later segment of a running script is lowered: the entries
+    /// that script sent before it, which fire first (REQ-152).
+    pub(crate) script_seqs: Vec<u64>,
     /// Texts the mirror has for the user, from events (a dropped line that
     /// had made or removed something); taken by `take_notes`.
     notes: Vec<String>,
     out_channels: usize,
     assets_dir: Option<PathBuf>,
+    /// The audio folders the user named, in order, for `state`: there may be
+    /// tracks from each.
+    pub(crate) audio_dirs: Vec<PathBuf>,
+    pub(crate) images_dir: Option<PathBuf>,
+    pub(crate) vis: VisWorld,
 }
 
 /// A scheduled entry in the mirror: its number (the place it has in the
 /// line's tree, which the engine's `ScheduleFired` repeats), the entry it is
 /// nested in, the text of the line, and the objects it names, with their
 /// names as they were when it was scheduled. `watched` is for a `thenif`: the
-/// names of the glides it checks (`kick.gain`), in the order of its watch list.
+/// names of what it checks (`kick.gain`, or `hat` for an object), in the order
+/// of its watch list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WaitingLine {
     pub(crate) seq_no: u64,
@@ -382,46 +391,48 @@ pub struct WaitingLine {
     pub(crate) watched: Vec<String>,
     /// The waves a waiting `fm=` of this line will take as modulators.
     pub(crate) fm_ids: Vec<AnyId>,
-    /// What the statements this entry holds made and removed in the mirror
-    /// when they were lowered (PKb2); undone if the entry is dropped.
+    /// What the statements this entry holds do to the mirror once it has run
+    /// (PKb2, REQ-161); forgotten if it is dropped.
     pub(crate) staged: Vec<StageRec>,
+    /// The `SetRef`s the entry carries (effect, what it will point at): the
+    /// engine holds them once it has run (`FxRepr::held`).
+    pub(crate) keys: Vec<(FxOwner, u16, Option<KeyTarget>)>,
 }
 
-/// The mirror as it was before a waiting statement lowered, for restoring
-/// what the statement removed.
-#[derive(Clone)]
-pub(crate) struct Snapshot(Arc<EngineState>);
-
-impl std::fmt::Debug for Snapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Snapshot")
+// every `SetRef` in `cmd`
+fn key_sets(cmd: &Command, out: &mut Vec<(FxOwner, u16, Option<KeyTarget>)>) {
+    match cmd {
+        Command::Fx(a) => {
+            if let FxOp::SetRef { target, .. } = a.op {
+                let t = match target {
+                    KeyRef::Voice { index } => Some(KeyTarget::Voice(VoiceId(index))),
+                    KeyRef::Group { index } => Some(KeyTarget::Group(GroupId(index))),
+                    KeyRef::None => None,
+                };
+                out.push((a.owner, a.id, t));
+            }
+        }
+        Command::Batch(b) => b.cmds.iter().for_each(|c| key_sets(c, out)),
+        _ => {}
     }
 }
 
-impl PartialEq for Snapshot {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-/// What one waiting statement did to the mirror (PKb2): the objects it
-/// made (they exist for the mirror, not yet for the engine) and the ones it
-/// removed (gone for the mirror, their IDs held, still in the engine).
+/// What a statement of a waiting line does to the mirror. What it makes is in
+/// there from the start, but is pending (`is_pending`); the rest happens when
+/// the line has run.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StageRec {
-    /// The objects the statement's commands make or remove by name: how its
-    /// entry finds the record.
-    key: Vec<AnyId>,
-    created: Vec<AnyId>,
-    removed: Vec<AnyId>,
-    /// The voices and groups whose removal the statement marked (PKb3): they
-    /// stay in the mirror, nameable by a line typed now, until it runs.
+    pub(crate) created: Vec<AnyId>,
+    /// The packets it made: only the mirror knows those (REQ-163).
+    packets: Vec<PacketId>,
+    /// The voices, groups, seqs, lfos, envs, clocks and tunings whose removal
+    /// the statement marked (PKb3): they stay in the mirror, nameable by a line
+    /// typed now, until it runs.
     marked: Vec<AnyId>,
-    /// The voices the statement moved into or out of a group, or into a new
-    /// one: put back if the statement is dropped.
-    edited: Vec<VoiceId>,
-    /// The mirror before the statement, when it removed or moved something.
-    before: Option<Snapshot>,
+    /// What it does to groups, clocks and what runs (REQ-160).
+    pub(crate) ops: Vec<PlaceOp>,
+    /// What it changes in the objects that were there.
+    pub(crate) edits: Edits,
 }
 
 /// A voice or group whose removal waits (PKb3): its name, and the group it
@@ -440,30 +451,13 @@ pub(crate) struct Limbo {
     pub(crate) packet: Option<PacketId>,
 }
 
-/// The journals' lengths when a waiting statement began.
+/// What `stage_begin` keeps for `stage_end`: the mirror (without its records),
+/// the plan the statement is lowered against, and the lengths of the ID
+/// journals.
 pub(crate) struct StageMark {
-    pools: [(usize, usize); 6],
-    freed_fx: usize,
-    before: EngineState,
-}
-
-// the voices `cmd` moves into or out of a group, or into a new one
-fn member_edits(cmd: &Command, out: &mut Vec<VoiceId>) {
-    match cmd {
-        Command::Group(a) => out.extend(a.members.iter().copied()),
-        Command::GroupEdit(a) => {
-            if let GroupOp::Join(v) | GroupOp::Leave(v) = a.op {
-                out.push(v);
-            }
-        }
-        Command::Schedule(a) => member_edits(&a.cmd, out),
-        Command::Batch(a) => {
-            for c in &a.cmds {
-                member_edits(c, out);
-            }
-        }
-        _ => {}
-    }
+    pools: [(usize, usize); 7],
+    now: EngineState,
+    plan: EngineState,
 }
 
 /// How many `Schedule`s `cmd` holds, itself included, nested ones too.
@@ -535,6 +529,7 @@ impl EngineState {
             ids,
             tracks,
             buffers: BTreeMap::new(),
+            tunings: BTreeMap::new(),
             buffer_cap: 0,
             saves: BufSaves::default(),
             voices: BTreeMap::new(),
@@ -544,6 +539,7 @@ impl EngineState {
             tempos: BTreeMap::new(),
             context_names: HashMap::new(),
             procs: BTreeMap::new(),
+            rnds: BTreeMap::new(),
             session_procs: BTreeMap::new(),
             packets: BTreeMap::new(),
             next_packet: 0,
@@ -551,16 +547,23 @@ impl EngineState {
             sched_fired: 0,
             waiting: Vec::new(),
             warnings: Vec::new(),
+            key_gone: Vec::new(),
             next_take: 0,
             freed_fx: Vec::new(),
             freed_waves: Vec::new(),
             staging: false,
             stage_log: Vec::new(),
             limbo: Vec::new(),
+            line_ran: false,
+            dragged: Vec::new(),
             stage_marks: Vec::new(),
+            script_seqs: Vec::new(),
             notes: Vec::new(),
             out_channels,
             assets_dir: None,
+            audio_dirs: Vec::new(),
+            images_dir: None,
+            vis: VisWorld::default(),
         }
     }
 
@@ -594,8 +597,14 @@ impl EngineState {
             .position(|w| w.seq_no == seq_no)
             .map(|i| self.waiting.remove(i));
         self.sched_fired = self.sched_fired.max(total).min(self.sched_sent);
+        // nothing is left in the engine: what is still recorded ran, and the
+        // report of it was lost. Those lines ran before the one reported (the
+        // queue drops the newest report), so the engine holds theirs first.
+        let lost = self.scheduled_pending() == 0;
+        let mut reported = Vec::new();
         if let Some(rec) = rec {
             if applied {
+                reported = rec.keys;
                 for s in rec.staged {
                     self.finish_staged(&s);
                 }
@@ -603,19 +612,80 @@ impl EngineState {
                 self.drop_record(rec);
             }
         }
-        if self.scheduled_pending() == 0 {
-            // nothing is left in the engine: what is still recorded ran, and
-            // the report of it was lost
-            for rec in std::mem::take(&mut self.waiting) {
+        if lost {
+            let recs = std::mem::take(&mut self.waiting);
+            // the lines ran in the order of their waits, which the mirror
+            // doesn't have: an effect two of them point somewhere has an
+            // unknown reference
+            for (i, rec) in recs.iter().enumerate() {
+                for &(owner, id, _) in &rec.keys {
+                    let again = recs[i + 1..]
+                        .iter()
+                        .any(|r| r.keys.iter().any(|k| k.0 == owner && k.1 == id));
+                    let before = recs[..i]
+                        .iter()
+                        .any(|r| r.keys.iter().any(|k| k.0 == owner && k.1 == id));
+                    if !again && !before {
+                        continue;
+                    }
+                    if let Some((list, _)) = self.fx_list_mut(owner)
+                        && let Some(f) = list.iter_mut().find(|f| f.id == id)
+                    {
+                        f.held_unknown = true;
+                    }
+                }
+            }
+            for rec in recs {
+                self.hold_keys_unless_unknown(&rec.keys);
                 for s in rec.staged {
                     self.finish_staged(&s);
                 }
             }
         }
+        self.hold_keys(&reported);
         // IDs freed by all this: lines that name them are dropped
         let warns = self.settle_warnings();
         for (code, msg) in warns {
             self.push_note(format!("{code} {msg}"));
+        }
+    }
+
+    // as `hold_keys`, leaving an effect whose reference is unknown alone
+    fn hold_keys_unless_unknown(&mut self, keys: &[(FxOwner, u16, Option<KeyTarget>)]) {
+        let known: Vec<_> = keys
+            .iter()
+            .copied()
+            .filter(|&(owner, id, _)| {
+                !self
+                    .fx_list(owner)
+                    .iter()
+                    .any(|f| f.id == id && f.held_unknown)
+            })
+            .collect();
+        self.hold_keys(&known);
+    }
+
+    // the engine ran a line with these `SetRef`s: it holds them now
+    fn hold_keys(&mut self, keys: &[(FxOwner, u16, Option<KeyTarget>)]) {
+        for &(owner, id, target) in keys {
+            // a target that is gone isn't held
+            let there = match target {
+                Some(KeyTarget::Voice(v)) => self.voices.contains_key(&v),
+                Some(KeyTarget::Group(g)) => self.groups.contains_key(&g),
+                None => true,
+            };
+            if !there {
+                continue;
+            }
+            if let Some((list, _)) = self.fx_list_mut(owner)
+                && let Some(f) = list.iter_mut().find(|f| f.id == id)
+            {
+                f.held = target;
+                f.held_unknown = false;
+                // (a line that gives the key it had by its plan changes nothing
+                // there, but sends it)
+                f.sidechain = target;
+            }
         }
     }
 
@@ -636,7 +706,9 @@ impl EngineState {
         let held: Vec<&str> = rec
             .ids
             .iter()
-            .filter(|(id, _)| self.is_held(*id))
+            .filter(|(id, _)| {
+                self.in_limbo(*id) || matches!(id, AnyId::Voice(v) if self.goes_with_group(*v))
+            })
             .map(|(_, name)| name.as_str())
             .collect();
         let held = held.join(", ");
@@ -672,22 +744,6 @@ impl EngineState {
         }
     }
 
-    /// Whether `id` is the ID of an object a waiting line will remove.
-    pub(crate) fn is_held(&self, id: AnyId) -> bool {
-        if self.in_limbo(id) {
-            return true;
-        }
-        match id {
-            AnyId::Voice(v) => self.ids.voices.is_held(v),
-            AnyId::Group(g) => self.ids.groups.is_held(g),
-            AnyId::Tempo(t) => self.ids.tempos.is_held(t),
-            AnyId::Proc(p) => self.ids.procs.is_held(p),
-            AnyId::Track(t) => self.ids.tracks.is_held(t),
-            AnyId::Buffer(b) => self.ids.buffers.is_held(b),
-            AnyId::Fx { .. } | AnyId::Wave { .. } => false,
-        }
-    }
-
     /// Whether `id` names an object that a waiting line will make but that
     /// the engine does not have yet. A statement typed now can't name it
     /// (E411); a waiting one may.
@@ -705,16 +761,20 @@ impl EngineState {
                 .any(|w| w.staged.iter().any(|r| r.created.contains(&id)))
     }
 
+    /// The same for a packet, which has no `AnyId`.
+    pub(crate) fn packet_pending(&self, pk: PacketId) -> bool {
+        let made = |r: &StageRec| r.packets.contains(&pk);
+        self.stage_log.iter().any(made) || self.waiting.iter().any(|w| w.staged.iter().any(made))
+    }
+
     // ---- staged creation and removal (PKb2) ----
 
-    /// Starts the record of a statement that waits: remembers the mirror, and
-    /// how far the ID journals are.
+    /// Starts the record of a statement that waits, and lays the plans over the
+    /// mirror: the statement is lowered against what the lines before it will
+    /// leave.
     pub(crate) fn stage_begin(&mut self) -> StageMark {
-        let mut before = self.clone();
-        // a snapshot holds no records of its own
-        before.waiting.clear();
-        before.stage_log.clear();
-        before.notes.clear();
+        let now = self.without_records();
+        self.lay_plans();
         let ids = &self.ids;
         StageMark {
             pools: [
@@ -724,20 +784,35 @@ impl EngineState {
                 ids.procs.marks(),
                 ids.tracks.marks(),
                 ids.buffers.marks(),
+                ids.tunings.marks(),
             ],
-            freed_fx: self.freed_fx.len(),
-            before,
+            now,
+            plan: self.without_records(),
         }
     }
 
-    /// Ends the record: what the statement's `cmds` made and removed is
-    /// filed until its entry is numbered. Removed IDs are held from now.
-    pub(crate) fn stage_end(&mut self, mark: StageMark, cmds: &[Command]) {
-        let StageMark {
-            pools,
-            freed_fx,
-            before,
-        } = mark;
+    fn without_records(&mut self) -> EngineState {
+        let waiting = std::mem::take(&mut self.waiting);
+        let log = std::mem::take(&mut self.stage_log);
+        let copy = self.clone();
+        self.waiting = waiting;
+        self.stage_log = log;
+        copy
+    }
+
+    /// The statement failed: the mirror is as `stage_begin` found it.
+    pub(crate) fn stage_abort(&mut self, mark: StageMark) {
+        let waiting = std::mem::take(&mut self.waiting);
+        let log = std::mem::take(&mut self.stage_log);
+        *self = mark.now;
+        self.waiting = waiting;
+        self.stage_log = log;
+    }
+
+    /// Ends the record and takes the plans off again. What the statement did
+    /// is filed until its entry is numbered; true if it did anything.
+    pub(crate) fn stage_end(&mut self, mark: StageMark, cmds: &[Command]) -> bool {
+        let StageMark { pools, now, plan } = mark;
         let ids = &mut self.ids;
         let mut freed: Vec<AnyId> = Vec::new();
         let mut made: Vec<AnyId> = Vec::new();
@@ -759,14 +834,21 @@ impl EngineState {
         let (f, a) = ids.buffers.since(pools[5]);
         freed.extend(f.into_iter().map(AnyId::Buffer));
         made.extend(a.into_iter().map(AnyId::Buffer));
-        let _ = freed_fx;
+        let (f, a) = ids.tunings.since(pools[6]);
+        freed.extend(f.into_iter().map(AnyId::Tuning));
+        made.extend(a.into_iter().map(AnyId::Tuning));
+        // a removal only marks, and a clock a move leaves stays until the line
+        // runs (`PlaceOp::Free`); buffers and tracks can't wait, which the
+        // caller finds out next (E410)
+        debug_assert!(
+            (freed
+                .iter()
+                .filter(|i| !matches!(i, AnyId::Buffer(_) | AnyId::Track(_))))
+            .all(|i| made.contains(i)),
+            "a waiting statement removed {freed:?}"
+        );
 
         // made and freed inside one statement is nothing
-        let removed: Vec<AnyId> = freed
-            .iter()
-            .copied()
-            .filter(|i| !made.contains(i))
-            .collect();
         let mut created: Vec<AnyId> = made
             .iter()
             .copied()
@@ -779,116 +861,73 @@ impl EngineState {
                 }
             });
         }
-        let mut key = Vec::new();
-        for cmd in cmds {
-            effect_ids(cmd, &mut key);
-        }
         let marked = std::mem::take(&mut self.stage_marks);
-        let mut edited = Vec::new();
+        let mut ops = Vec::new();
         for cmd in cmds {
-            member_edits(cmd, &mut edited);
+            place_ops(cmd, &marked, &mut ops);
         }
-        edited.retain(|v| before.voices.contains_key(v));
-        if created.is_empty() && removed.is_empty() && marked.is_empty() && edited.is_empty() {
-            return;
-        }
-        for id in &removed {
-            self.hold(*id);
-        }
-        let keep = !removed.is_empty() || !edited.is_empty();
-        let before = keep.then(|| Snapshot(Arc::new(before)));
-        self.stage_log.push(StageRec {
-            key,
+        let packets: Vec<PacketId> = self
+            .packets
+            .keys()
+            .copied()
+            .filter(|p| !now.packets.contains_key(p))
+            .collect();
+        let rec = StageRec {
             created,
-            removed,
+            packets,
             marked,
-            edited,
-            before,
-        });
-    }
-
-    fn hold(&mut self, id: AnyId) {
-        let ids = &mut self.ids;
-        match id {
-            AnyId::Voice(v) => ids.voices.hold(v),
-            AnyId::Group(g) => ids.groups.hold(g),
-            AnyId::Tempo(t) => ids.tempos.hold(t),
-            AnyId::Proc(p) => ids.procs.hold(p),
-            AnyId::Track(t) => ids.tracks.hold(t),
-            AnyId::Buffer(b) => ids.buffers.hold(b),
-            AnyId::Fx { .. } | AnyId::Wave { .. } => {}
+            ops,
+            edits: self.edits_since(&plan).and_vis(self.take_vis_log()),
+        };
+        // (`g in 3` changes the mirror only)
+        let filed = !cmds.is_empty() || rec.edits.iter().next().is_some();
+        self.lift_plans(&now);
+        if filed {
+            self.stage_log.push(rec);
         }
+        filed
     }
 
-    fn release(&mut self, id: AnyId) {
-        let ids = &mut self.ids;
-        match id {
-            AnyId::Voice(v) => ids.voices.release(v),
-            AnyId::Group(g) => ids.groups.release(g),
-            AnyId::Tempo(t) => ids.tempos.release(t),
-            AnyId::Proc(p) => ids.procs.release(p),
-            AnyId::Track(t) => ids.tracks.release(t),
-            AnyId::Buffer(b) => ids.buffers.release(b),
-            AnyId::Fx { .. } | AnyId::Wave { .. } => {}
-        }
-    }
-
-    fn unhold(&mut self, id: AnyId) {
-        let ids = &mut self.ids;
-        match id {
-            AnyId::Voice(v) => ids.voices.unhold(v),
-            AnyId::Group(g) => ids.groups.unhold(g),
-            AnyId::Tempo(t) => ids.tempos.unhold(t),
-            AnyId::Proc(p) => ids.procs.unhold(p),
-            AnyId::Track(t) => ids.tracks.unhold(t),
-            AnyId::Buffer(b) => ids.buffers.unhold(b),
-            AnyId::Fx { .. } | AnyId::Wave { .. } => {}
-        }
-    }
-
-    // the statement ran in the engine: the IDs it removed are free, and the
-    // voices and groups it marked go for real
+    // the statement ran in the engine: its edits are in, the effects it made
+    // are now the last of their chains (REQ-162), and what it marked goes for
+    // real
     fn finish_staged(&mut self, rec: &StageRec) {
-        for id in &rec.removed {
-            self.release(*id);
+        let mut owners: Vec<FxOwner> = Vec::new();
+        for id in &rec.created {
+            if let AnyId::Fx { owner, .. } = *id
+                && !owners.contains(&owner)
+            {
+                owners.push(owner);
+            }
         }
+        for owner in owners {
+            if let Some((list, _)) = self.fx_list_mut(owner) {
+                // stable: the others, then these, each in their own order
+                list.sort_by_key(|f| rec.created.contains(&AnyId::Fx { owner, id: f.id }));
+            }
+        }
+        self.replay_places(rec);
+        self.merge_values(&rec.edits);
+        self.line_ran = true;
         for id in &rec.marked {
             self.apply_removal(*id);
         }
+        self.rebuild_names(Some(rec));
+        self.settle_vis();
     }
 
-    // gives the records in the log that a Schedule with these own effects
-    // holds to the entry
-    fn claim_staged(&mut self, own: &[AnyId]) -> Vec<StageRec> {
-        if own.is_empty() || self.stage_log.is_empty() {
-            return Vec::new();
-        }
-        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.stage_log)
-            .into_iter()
-            .partition(|r| r.key.iter().any(|k| own.contains(k)));
-        self.stage_log = rest;
-        mine
-    }
-
-    /// Ends a line's numbering: a record that no entry claimed belongs to
-    /// nothing that waits, so it ran.
+    /// Ends a line's numbering: a record that no entry took belongs to nothing
+    /// that waits, so it ran.
     pub(crate) fn stage_done(&mut self) {
         for rec in std::mem::take(&mut self.stage_log) {
             self.finish_staged(&rec);
         }
     }
 
-    // Takes back what a dropped statement did to the mirror: forgets the
-    // objects it made, brings back the ones it removed. Answers what it did,
-    // for the message.
+    // Forgets what a dropped statement would have done, with the objects it
+    // made. Answers what doesn't happen, for the message.
     fn undo(&mut self, rec: StageRec) -> Vec<String> {
         let mut said = Vec::new();
-        // voices moved into or out of groups go back first
-        if let Some(Snapshot(before)) = &rec.before {
-            for v in rec.edited.iter().rev() {
-                self.restore_membership(*v, before);
-            }
-        }
         // removals that waited are off
         for id in rec.marked.iter().rev() {
             let name = self.name_of(*id);
@@ -903,41 +942,26 @@ impl EngineState {
                 said.push(format!("{name} was not created"));
             }
         }
-        if let Some(Snapshot(before)) = &rec.before {
-            // owners before what they own
-            let rank = |id: &AnyId| match id {
-                AnyId::Voice(_) | AnyId::Group(_) => 0,
-                AnyId::Tempo(_) => 1,
-                _ => 2,
-            };
-            let mut order = rec.removed.clone();
-            order.sort_by_key(rank);
-            for id in &order {
-                let name = before.name_of(*id);
-                if self.restore_object(*id, before) {
-                    said.push(format!("{name} stays"));
-                } else {
-                    self.release(*id);
-                }
+        for op in rec.edits.vis_ops() {
+            if let VisOp::Make(_, name, _) = op
+                && self.vis_named(name).is_none()
+                && !self.name_is_anothers(name)
+            {
+                said.push(format!("{name} was not created"));
             }
         }
+        for pk in &rec.packets {
+            // (another waiting line may have put a seq in it)
+            if self.packets.get(pk).is_some_and(|p| p.seqs.is_empty()) {
+                self.packets.remove(pk);
+            }
+        }
+        self.rebuild_names(Some(&rec));
         said
     }
 
-    // The ID `id` belongs to a made object that will never exist. If a later
-    // waiting removal holds it, that removal has nothing to remove or restore.
+    // The ID `id` belongs to a made object that will never exist.
     fn free_made(&mut self, id: AnyId) {
-        if self.is_held(id) {
-            for w in &mut self.waiting {
-                for s in &mut w.staged {
-                    s.removed.retain(|r| *r != id);
-                }
-            }
-            for s in &mut self.stage_log {
-                s.removed.retain(|r| *r != id);
-            }
-            self.unhold(id);
-        }
         let ids = &mut self.ids;
         match id {
             AnyId::Voice(v) => ids.voices.free(v),
@@ -946,6 +970,7 @@ impl EngineState {
             AnyId::Proc(p) => ids.procs.free(p),
             AnyId::Track(t) => ids.tracks.free(t),
             AnyId::Buffer(b) => ids.buffers.free(b),
+            AnyId::Tuning(t) => ids.tunings.free(t),
             AnyId::Fx { owner, id } => self.freed_fx.push((owner, id)),
             AnyId::Wave { voice, id } => self.freed_waves.push((voice, id)),
         }
@@ -972,6 +997,8 @@ impl EngineState {
                     self.drop_packets_of(ProcOwner::Voice(v));
                     // a pipe that named it stops naming it
                     self.strip_receivers(ProcOwner::Voice(v), &repr.name);
+                    // a comp a dropped line pointed at it is left alone, silently
+                    self.clear_sidechains(KeyTarget::Voice(v));
                     true
                 }
             },
@@ -981,7 +1008,8 @@ impl EngineState {
                 was
             }
             AnyId::Proc(p) => match self.procs.remove(&p) {
-                None => false,
+                // a random value has no name, and no entry in `procs`
+                None => self.rnds.remove(&p).is_some(),
                 Some(repr) => {
                     if let Some(procs) = self.owner_procs_mut(repr.owner)
                         && procs.get(&repr.name) == Some(&p)
@@ -1031,52 +1059,35 @@ impl EngineState {
                             self.ids.procs.free(*p);
                         }
                     }
+                    self.drop_rnds_of(ProcOwner::Group(g));
                     self.drop_packets_of(ProcOwner::Group(g));
                     let _ = self.strip_receivers(ProcOwner::Group(g), &repr.name);
+                    self.clear_sidechains(KeyTarget::Group(g));
                     true
                 }
             },
             // not staged
             AnyId::Track(_) | AnyId::Buffer(_) => false,
+            AnyId::Tuning(t) => {
+                let was = self.tunings.remove(&t).is_some();
+                for g in self.groups.values_mut() {
+                    if g.tuning == Some(t) {
+                        g.tuning = None;
+                    }
+                }
+                for v in self.voices.values_mut() {
+                    if v.tuning == Some(t) {
+                        v.tuning = None;
+                    }
+                }
+                was
+            }
         };
         self.limbo.retain(|l| l.id != id);
-        // gone already: a later waiting removal may hold the ID
-        if there || self.is_held(id) {
+        if there {
             self.free_made(id);
         }
         there
-    }
-
-    // Puts a clock that a dropped line freed (a member's own, when a group
-    // took it over) back from `before`; false if it can't be.
-    fn restore_object(&mut self, id: AnyId, before: &EngineState) -> bool {
-        match id {
-            AnyId::Tempo(t) => {
-                let Some(repr) = before.tempos.get(&t).cloned() else {
-                    return false;
-                };
-                if self.tempos.contains_key(&t) {
-                    return false;
-                }
-                // a voice or seq that was removed with it owns it again
-                self.tempos.insert(t, repr);
-                for (name, c) in &before.context_names {
-                    if *c == t && !self.context_names.contains_key(name) {
-                        self.context_names.insert(name.clone(), t);
-                    }
-                }
-                self.unhold(id);
-                true
-            }
-            // voices, groups, seqs and clocks that wait for their removal
-            // are marked, not removed (PKb3)
-            AnyId::Voice(_) | AnyId::Proc(_) => false,
-            AnyId::Group(_)
-            | AnyId::Track(_)
-            | AnyId::Buffer(_)
-            | AnyId::Fx { .. }
-            | AnyId::Wave { .. } => false,
-        }
     }
 
     // ---- removals that wait: voices and groups stay nameable (PKb3) ----
@@ -1084,6 +1095,41 @@ impl EngineState {
     /// Whether the removal of `id` (a voice or group) waits.
     pub(crate) fn in_limbo(&self, id: AnyId) -> bool {
         self.limbo.iter().any(|l| l.id == id)
+    }
+
+    /// Whether a statement that waits is lowered and an earlier waiting line
+    /// of the same script (or this statement) marked `id` for removal: it
+    /// goes before the line being lowered runs. That line may be in this
+    /// submission, or an entry the running script sent before (its
+    /// `script_seqs`). A mark from another script doesn't count; when that
+    /// one runs is not known.
+    pub(crate) fn marked_here(&self, id: AnyId) -> bool {
+        self.staging
+            && (self.stage_marks.contains(&id)
+                || self.stage_log.iter().any(|r| r.marked.contains(&id))
+                || self.waiting.iter().any(|w| {
+                    self.script_seqs.contains(&w.seq_no)
+                        && w.staged.iter().any(|r| r.marked.contains(&id))
+                }))
+    }
+
+    /// Whether `voice` is gone by the time the line being lowered runs: an
+    /// earlier waiting line of this script removes it, or its group (one
+    /// that doesn't dissolve). Always false for a line typed now.
+    pub(crate) fn gone_here(&self, voice: &VoiceRepr) -> bool {
+        self.marked_here(AnyId::Voice(voice.id))
+            || voice
+                .group
+                .is_some_and(|g| self.marked_here(AnyId::Group(g)) && self.hides_group(g))
+    }
+
+    /// The same for a process or random value's owner.
+    pub(crate) fn owner_gone_here(&self, owner: ProcOwner) -> bool {
+        match owner {
+            ProcOwner::Voice(v) => self.voices.get(&v).is_some_and(|r| self.gone_here(r)),
+            ProcOwner::Group(g) => self.marked_here(AnyId::Group(g)) && self.hides_group(g),
+            ProcOwner::Session => false,
+        }
     }
 
     /// Whether a line that waits can't see group `g`: its removal waits.
@@ -1129,6 +1175,14 @@ impl EngineState {
     pub(crate) fn limbo_tempo(&self, name: &str) -> Option<TempoId> {
         self.limbo.iter().find_map(|l| match l.id {
             AnyId::Tempo(t) if l.name == name => Some(t),
+            _ => None,
+        })
+    }
+
+    /// The tuning called `name` whose removal waits.
+    pub(crate) fn limbo_tuning(&self, name: &str) -> Option<TuningId> {
+        self.limbo.iter().find_map(|l| match l.id {
+            AnyId::Tuning(t) if l.name == name => Some(t),
             _ => None,
         })
     }
@@ -1275,6 +1329,21 @@ impl EngineState {
                 self.stage_marks.push(root);
                 return;
             }
+            AnyId::Tuning(t) => {
+                let Some(name) = self.tuning_by_id(t).map(|r| r.name.clone()) else {
+                    return;
+                };
+                self.limbo.push(Limbo {
+                    id: root,
+                    name,
+                    group: None,
+                    dissolve: false,
+                    owner: None,
+                    packet: None,
+                });
+                self.stage_marks.push(root);
+                return;
+            }
             _ => return,
         };
         self.limbo.push(Limbo {
@@ -1348,6 +1417,22 @@ impl EngineState {
                 }
                 true
             }
+            AnyId::Tuning(t) => {
+                // another tuning may have taken the name by now
+                let Some(name) = self.tunings.get(&t).map(|r| r.name.clone()) else {
+                    return false;
+                };
+                let mut name = name;
+                while self.tunings.values().any(|r| r.id != t && r.name == name)
+                    || self.free_name(&name, None) != name
+                {
+                    name.push('_');
+                }
+                if let Some(r) = self.tunings.get_mut(&t) {
+                    r.name = name;
+                }
+                true
+            }
             AnyId::Tempo(t) => {
                 if !self.tempos.contains_key(&t) {
                     return false;
@@ -1369,6 +1454,7 @@ impl EngineState {
             return;
         }
         let warnings = std::mem::take(&mut self.warnings);
+        let pending = std::mem::take(&mut self.key_gone);
         let dissolve = self.limbo.iter().any(|l| l.id == id && l.dissolve);
         match id {
             AnyId::Voice(v) => {
@@ -1398,10 +1484,16 @@ impl EngineState {
                 self.context_names.retain(|_, c| *c != t);
                 self.ids.tempos.free(t);
             }
+            AnyId::Tuning(t) => self.drop_tuning(t),
             _ => {}
         }
         self.limbo.retain(|l| l.id != id);
+        // the removal's other warnings were said when its line was typed; a
+        // comp losing its key is only known now
         self.warnings = warnings;
+        for (_, _, msg) in std::mem::replace(&mut self.key_gone, pending) {
+            self.push_note(format!("{} {msg}", Code::KeyGone));
+        }
     }
 
     /// Removes a voice with what it owns, or marks it for removal when a
@@ -1414,65 +1506,8 @@ impl EngineState {
         }
     }
 
-    // Puts a voice's group, name and clocks back as `before` had them, after
-    // a dropped line moved it.
-    fn restore_membership(&mut self, v: VoiceId, before: &EngineState) {
-        let (Some(b), Some(cur)) = (before.voices.get(&v), self.voices.get(&v)) else {
-            return;
-        };
-        let cur_name = cur.name.clone();
-        match cur.group.and_then(|g| self.groups.get_mut(&g)) {
-            Some(g) => {
-                g.members.retain(|m| *m != v);
-                g.member_names.remove(&cur_name);
-            }
-            None => {
-                if self.voice_names.get(&cur_name) == Some(&v) {
-                    self.voice_names.remove(&cur_name);
-                }
-            }
-        }
-        let group = b.group.filter(|g| self.groups.contains_key(g));
-        let name = self.free_name(&b.name, group);
-        match group.and_then(|g| self.groups.get_mut(&g)) {
-            Some(g) => {
-                g.member_names.insert(name.clone(), v);
-                if !g.members.contains(&v) {
-                    // where it was, as far as the group still has room
-                    let at = group
-                        .and_then(|g| before.groups.get(&g))
-                        .and_then(|g| g.members.iter().position(|m| *m == v))
-                        .unwrap_or(usize::MAX)
-                        .min(g.members.len());
-                    g.members.insert(at, v);
-                }
-            }
-            None => {
-                self.voice_names.insert(name.clone(), v);
-            }
-        }
-        let procs: Vec<ProcId> = self
-            .voices
-            .get(&v)
-            .map(|r| r.procs.values().copied().collect())
-            .unwrap_or_default();
-        if let Some(r) = self.voices.get_mut(&v) {
-            r.group = group;
-            r.name = name;
-            r.link = b.link;
-            r.tempo = b.tempo;
-            r.active = b.active;
-        }
-        for p in procs {
-            if let (Some(now), Some(was)) = (self.procs.get_mut(&p), before.procs.get(&p)) {
-                now.tempo = was.tempo;
-                now.link = was.link;
-            }
-        }
-    }
-
     // `name`, or `name_` and so on if another voice has it
-    fn free_name(&self, name: &str, group: Option<GroupId>) -> String {
+    pub(crate) fn free_name(&self, name: &str, group: Option<GroupId>) -> String {
         let mut name = name.to_string();
         loop {
             let taken = match group.and_then(|g| self.groups.get(&g)) {
@@ -1494,22 +1529,40 @@ impl EngineState {
     /// the line's command (a `Schedule`, a `Batch` of them, or any command
     /// that holds some). Every `Schedule` in the tree gets the next number,
     /// outermost first, and a record of what it names.
+    ///
+    /// Until then `seq_no` is how many of the filed statements the entry itself
+    /// holds: they are filed in the order the entries come in.
     pub(crate) fn note_scheduled(&mut self, text: &str, cmd: &mut Command) {
-        self.note_scheduled_in(text, cmd, None);
+        self.note_scheduled_in(text, cmd, None, self.sched_sent);
         self.stage_done();
     }
 
-    fn note_scheduled_in(&mut self, text: &str, cmd: &mut Command, parent: Option<u64>) {
+    /// The first `n` of the filed statements are in no entry: they ran.
+    pub(crate) fn note_ran(&mut self, n: u64) {
+        let n = (n as usize).min(self.stage_log.len());
+        for rec in self.stage_log.drain(..n).collect::<Vec<_>>() {
+            self.finish_staged(&rec);
+        }
+    }
+
+    // `first` is the number of the first entry of what is being sent
+    fn note_scheduled_in(
+        &mut self,
+        text: &str,
+        cmd: &mut Command,
+        parent: Option<u64>,
+        first: u64,
+    ) {
         match cmd {
             Command::Schedule(_) => {
-                let seq_no = self.note_entry(text, cmd, parent);
+                let seq_no = self.note_entry(text, cmd, parent, first);
                 if let Command::Schedule(args) = cmd {
-                    self.note_scheduled_in(text, &mut args.cmd, Some(seq_no));
+                    self.note_scheduled_in(text, &mut args.cmd, Some(seq_no), first);
                 }
             }
             Command::Batch(args) => {
                 for c in &mut args.cmds {
-                    self.note_scheduled_in(text, c, parent);
+                    self.note_scheduled_in(text, c, parent, first);
                 }
             }
             _ => {}
@@ -1528,7 +1581,7 @@ impl EngineState {
         texts: &[String],
         cmd: &mut Command,
     ) -> u64 {
-        let seq_no = self.note_entry(wait_text, cmd, None);
+        let seq_no = self.note_entry(wait_text, cmd, None, self.sched_sent);
         let Command::Schedule(args) = cmd else {
             return seq_no;
         };
@@ -1542,27 +1595,42 @@ impl EngineState {
             } else {
                 wait_text
             };
-            self.note_scheduled_in(text, c, Some(seq_no));
+            self.note_scheduled_in(text, c, Some(seq_no), seq_no);
         }
         self.stage_done();
         seq_no
     }
 
     // the record of one `Schedule`: gives it the next number
-    fn note_entry(&mut self, text: &str, cmd: &mut Command, parent: Option<u64>) -> u64 {
+    fn note_entry(
+        &mut self,
+        text: &str,
+        cmd: &mut Command,
+        parent: Option<u64>,
+        first: u64,
+    ) -> u64 {
+        self.unwatch_removed(cmd, first);
         let mut found = Vec::new();
         let free = matches!(&*cmd, Command::Schedule(a)
-            if !matches!(a.when, WhenSpec::AfterGlides { watch: Some(_) })
-                && super::holds_no_statement(&a.cmd));
+            if super::holds_no_statement(&a.cmd));
         if free {
-            // a head, tail or wait names only its clock: the statements
-            // nested in it have records of their own
-            if let Command::Schedule(a) = &*cmd
-                && let WhenSpec::At { tempo, .. }
-                | WhenSpec::After { tempo, .. }
-                | WhenSpec::AfterMark { tempo, .. } = a.when
-            {
-                found.push(AnyId::Tempo(tempo));
+            // a head, tail or wait names only its clock, or what its `thenif`
+            // watches: the statements nested in it have records of their own
+            if let Command::Schedule(a) = &*cmd {
+                match &a.when {
+                    WhenSpec::At { tempo, .. }
+                    | WhenSpec::After { tempo, .. }
+                    | WhenSpec::AfterMark { tempo, .. } => found.push(AnyId::Tempo(*tempo)),
+                    WhenSpec::AfterGlides { watch } => {
+                        for w in watch.iter().flat_map(|w| w.iter()) {
+                            glide_ids(w.glide, &mut |id| {
+                                if !found.contains(&id) {
+                                    found.push(id);
+                                }
+                            });
+                        }
+                    }
+                }
             }
         } else {
             visit_ids(cmd, &mut |id| {
@@ -1571,21 +1639,44 @@ impl EngineState {
                 }
             });
         }
+        // a `thenif` watching a range glide is recorded under the random
+        // value's owner, not the value: when the value is ended the engine
+        // says which parameter was set (W105), and only the owner's going
+        // drops the line here (W103)
+        if let Command::Schedule(a) = &*cmd
+            && let WhenSpec::AfterGlides { watch: Some(watch) } = &a.when
+        {
+            for w in watch.iter() {
+                if let GlideRef::Proc {
+                    id,
+                    setting: ProcSetting::Rnd(owner),
+                } = w.glide
+                {
+                    found.retain(|named| *named != AnyId::Proc(id));
+                    let owner = match owner {
+                        ProcOwner::Voice(v) => Some(AnyId::Voice(v)),
+                        ProcOwner::Group(g) => Some(AnyId::Group(g)),
+                        ProcOwner::Session => None,
+                    };
+                    found.extend(owner.filter(|o| !found.contains(o)));
+                }
+            }
+        }
         let ids = found.into_iter().map(|id| (id, self.name_of(id))).collect();
         let Command::Schedule(args) = cmd else {
             return self.sched_sent;
         };
-        let mut own = Vec::new();
-        effect_ids(&args.cmd, &mut own);
-        let staged = self.claim_staged(&own);
+        let held = (args.seq_no as usize).min(self.stage_log.len());
+        let staged = self.stage_log.drain(..held).collect();
+        let mut keys = Vec::new();
+        key_sets(&args.cmd, &mut keys);
         let mut fm_ids = Vec::new();
         fm_modulator_ids(&args.cmd, &mut fm_ids);
-        let watched = match &args.when {
-            WhenSpec::AfterGlides { watch: Some(w) } => {
-                w.iter().map(|w| self.glide_name(w.glide)).collect()
-            }
-            _ => Vec::new(),
+        let watch = match &args.when {
+            WhenSpec::AfterGlides { watch: Some(w) } => &w[..],
+            _ => &[],
         };
+        let watched = watch.iter().map(|w| self.glide_name(w.glide)).collect();
         let seq_no = self.sched_sent;
         args.seq_no = seq_no;
         self.waiting.push(WaitingLine {
@@ -1596,14 +1687,94 @@ impl EngineState {
             watched,
             fm_ids,
             staged,
+            keys,
         });
         self.sched_sent += 1;
         seq_no
     }
 
+    // Takes out of a `thenif`'s watch the objects its line removes (with
+    // whatever goes with them): gone from the mirror already, or marked by an
+    // entry before this one, from number `first` on.
+    fn unwatch_removed(&self, cmd: &mut Command, first: u64) {
+        let Command::Schedule(args) = cmd else {
+            return;
+        };
+        let WhenSpec::AfterGlides { watch } = &mut args.when else {
+            return;
+        };
+        let Some(list) = watch.take() else {
+            return;
+        };
+        let mut list = list.into_vec();
+        // a voice or group whose removal waits is only marked: take those
+        // out of a copy, to see what goes with them
+        let marked: Vec<AnyId> = self
+            .waiting
+            .iter()
+            .filter(|line| line.seq_no >= first)
+            .flat_map(|line| &line.staged)
+            .flat_map(|s| s.marked.iter().copied())
+            .collect();
+        let without = (!marked.is_empty()).then(|| {
+            let mut copy = self.clone();
+            copy.lay_plans();
+            for id in marked {
+                copy.apply_removal(id);
+            }
+            copy
+        });
+        let left = without.as_ref().unwrap_or(self);
+        list.retain(|w| match w.glide {
+            // a clock nobody named belongs to its object, which is watched:
+            // moving that off it isn't a failure of the line
+            GlideRef::Object(id @ AnyId::Tempo(t)) => {
+                left.has_object(id)
+                    && (left.context_names.values().any(|c| *c == t) || left.in_limbo(id))
+            }
+            GlideRef::Object(id) => left.has_object(id),
+            _ => true,
+        });
+        *watch = (!list.is_empty()).then(|| list.into_boxed_slice());
+    }
+
+    // whether a waiting line removes `id`, itself or with the group or voice
+    // it is part of
+    fn is_going(&self, id: AnyId) -> bool {
+        self.in_limbo(id)
+            || match id {
+                AnyId::Voice(v) => self
+                    .voices
+                    .get(&v)
+                    .and_then(|r| r.group)
+                    .is_some_and(|g| self.in_limbo(AnyId::Group(g))),
+                AnyId::Proc(p) => self.procs.get(&p).is_some_and(|r| match r.owner {
+                    ProcOwner::Voice(v) => self.is_going(AnyId::Voice(v)),
+                    ProcOwner::Group(g) => self.in_limbo(AnyId::Group(g)),
+                    ProcOwner::Session => false,
+                }),
+                _ => false,
+            }
+    }
+
+    pub(crate) fn has_object(&self, id: AnyId) -> bool {
+        match id {
+            AnyId::Voice(v) => self.voices.contains_key(&v),
+            AnyId::Group(g) => self.groups.contains_key(&g),
+            AnyId::Tempo(t) => self.tempos.contains_key(&t),
+            AnyId::Proc(p) => self.procs.contains_key(&p),
+            AnyId::Track(t) => self.tracks.values().any(|r| r.id == t),
+            AnyId::Buffer(b) => self.buffers.values().any(|r| r.id == b),
+            AnyId::Tuning(t) => self.tuning_by_id(t).is_some(),
+            AnyId::Fx { owner, id } => self.fx_list(owner).iter().any(|f| f.id == id),
+            AnyId::Wave { voice, id } => self.wave_list(voice).iter().any(|w| w.id == id),
+        }
+    }
+
     /// What a glide is called in a message: `kick.gain`, `drums.gain`.
     pub(crate) fn glide_name(&self, glide: GlideRef) -> String {
         match glide {
+            GlideRef::Object(id) => self.name_of(id),
             GlideRef::Voice { voice, param } => {
                 format!("{}.{}", self.name_of(AnyId::Voice(voice)), param.name())
             }
@@ -1629,25 +1800,77 @@ impl EngineState {
                 let param = WaveParam::from_index(param).map_or("?", WaveParam::name);
                 format!("{owner}.{wave}.{param}")
             }
-            GlideRef::Proc(p) => self.name_of(AnyId::Proc(p)),
+            GlideRef::Proc { id, setting } => match setting {
+                // a random value has no name: its parameter is what was set
+                ProcSetting::Rnd(owner) => self.rnds.get(&id).map_or_else(
+                    || "a random value".to_string(),
+                    |r| self.owner_path(owner, &r.param),
+                ),
+                _ => {
+                    let name = self.name_of(AnyId::Proc(id));
+                    match setting.word() {
+                        Some(word) => format!("{name}.{word}"),
+                        None => name,
+                    }
+                }
+            },
         }
     }
 
     /// The W105 text for a `thenif` entry the engine dropped (the engine
-    /// reports `watch`: the index of the glide that was cut short, or
-    /// `u16::MAX` when an object is gone). Asked before the entry's
-    /// `ScheduleFired` is fed to the mirror.
+    /// reports `watch`: the index of the glide that was cut short, or of what
+    /// is gone with `WATCH_GONE`, or `u16::MAX` for something unwatched).
+    /// Asked before the entry's `ScheduleFired` is fed to the mirror.
+    ///
+    /// Empty when the mirror has no record of the entry: it dropped it
+    /// itself, and said so then (W103).
     pub fn chain_dropped_text(&self, seq_no: u64, watch: u16) -> String {
         let tail = "the rest of the line was dropped";
-        let line = self.waiting.iter().find(|w| w.seq_no == seq_no);
-        let why = match (line, watch) {
-            (Some(w), i) if i != u16::MAX && usize::from(i) < w.watched.len() => {
-                format!("the glide on {} was cut short", w.watched[usize::from(i)])
+        let Some(line) = self.waiting.iter().find(|w| w.seq_no == seq_no) else {
+            return String::new();
+        };
+        let gone = watch & WATCH_GONE != 0;
+        let name = |i: u16| line.watched.get(usize::from(i));
+        // not made yet rather than gone
+        let pending = |n: &str| {
+            line.ids
+                .iter()
+                .any(|(id, name)| name == n && self.is_pending(*id))
+        };
+        let why = match name(watch & !WATCH_GONE) {
+            // something its right side names, which it doesn't watch
+            _ if watch == u16::MAX => {
+                let names = |is: &dyn Fn(AnyId) -> bool| {
+                    let found: Vec<&str> = line
+                        .ids
+                        .iter()
+                        .filter(|(id, _)| is(*id))
+                        .map(|(_, name)| name.as_str())
+                        .collect();
+                    found.join(", ")
+                };
+                let going = names(&|id| self.in_limbo(id));
+                let unmade = names(&|id| self.is_pending(id));
+                if !going.is_empty() {
+                    format!("{going} is gone")
+                } else if !unmade.is_empty() {
+                    format!("{unmade} didn't exist yet when it was due")
+                } else {
+                    "an object it names is gone".to_string()
+                }
             }
-            (Some(w), _) if !w.watched.is_empty() => {
-                format!("{} is gone", w.watched.join(", "))
+            Some(n) if gone && pending(n) => format!("{n} didn't exist yet when it was due"),
+            // a glide whose object is being removed: name the object
+            Some(n) if gone => {
+                let object = line.ids.iter().find(|(id, name)| {
+                    self.is_going(*id)
+                        && n.strip_prefix(name.as_str())
+                            .is_some_and(|rest| rest.starts_with('.'))
+                });
+                format!("{} is gone", object.map_or(n, |(_, name)| name))
             }
-            _ => "a glide was cut short".to_string(),
+            Some(n) => format!("the glide on {n} was cut short"),
+            None => "a glide was cut short".to_string(),
         };
         format!("{} thenif: {why}; {tail}", Code::ChainCutShort)
     }
@@ -1688,6 +1911,7 @@ impl EngineState {
                 .values()
                 .find(|r| r.id == b)
                 .map(|r| r.name.clone()),
+            AnyId::Tuning(t) => self.tuning_by_id(t).map(|r| r.name.clone()),
         };
         named.unwrap_or_else(|| match id {
             AnyId::Voice(v) => format!("voice #{}", v.0),
@@ -1696,6 +1920,7 @@ impl EngineState {
             AnyId::Proc(p) => format!("seq #{}", p.0),
             AnyId::Track(t) => format!("track #{}", t.0),
             AnyId::Buffer(b) => format!("buffer #{}", b.0),
+            AnyId::Tuning(t) => format!("tuning #{}", t.0),
             AnyId::Fx { id, .. } => format!("effect #{id}"),
             AnyId::Wave { id, .. } => format!("wave #{id}"),
         })
@@ -1710,6 +1935,7 @@ impl EngineState {
         freed.extend(ids.procs.take_freed().into_iter().map(AnyId::Proc));
         freed.extend(ids.tracks.take_freed().into_iter().map(AnyId::Track));
         freed.extend(ids.buffers.take_freed().into_iter().map(AnyId::Buffer));
+        freed.extend(ids.tunings.take_freed().into_iter().map(AnyId::Tuning));
         freed.extend(
             std::mem::take(&mut self.freed_fx)
                 .into_iter()
@@ -1739,6 +1965,12 @@ impl EngineState {
                 break;
             }
         }
+        // the comps that lost a key they held (W110)
+        warns.extend(
+            std::mem::take(&mut self.key_gone)
+                .into_iter()
+                .map(|(_, _, m)| (Code::KeyGone, m)),
+        );
         warns
     }
 
@@ -1809,6 +2041,15 @@ impl EngineState {
     /// Where the tracks were loaded from, if known.
     pub fn assets_dir(&self) -> Option<&Path> {
         self.assets_dir.as_deref()
+    }
+
+    /// The same for a folder the user named.
+    pub(crate) fn name_audio_dir(&mut self, dir: &Path) {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if self.audio_dirs.last() != Some(&dir) {
+            self.audio_dirs.push(dir.clone());
+        }
+        self.assets_dir = Some(dir);
     }
 
     /// Records where the tracks were loaded from.
@@ -1901,6 +2142,10 @@ impl EngineState {
     /// tempos from the mirror and returns the Command that does the same in
     /// the engine (REQ-039 item 4).
     pub(crate) fn unload_voice(&mut self, voice: VoiceId) -> CmdResult<Command> {
+        let display = self.display_name(voice).unwrap_or_default();
+        // a comp on this voice goes with it: no W110 for it
+        self.key_gone
+            .retain(|(o, _, _)| *o != FxOwner::Voice(voice));
         let Some(removed) = self.voices.remove(&voice) else {
             return Err(no_item("Voice", &voice.0.to_string()));
         };
@@ -1925,6 +2170,7 @@ impl EngineState {
             self.procs.remove(proc);
             self.ids.procs.free(*proc);
         }
+        self.drop_rnds_of(ProcOwner::Voice(voice));
 
         // its own tempo and its processes' own tempos
         let owned: Vec<TempoId> = self
@@ -1939,6 +2185,8 @@ impl EngineState {
         }
 
         self.ids.voices.free(voice);
+        // a comp that listened to it goes back to its own input (W110)
+        self.drop_key_refs(KeyTarget::Voice(voice), &display);
         self.drop_packets_of(ProcOwner::Voice(voice));
         // a pipe that named the voice stops naming it
         let mut cmds = self.strip_receivers(ProcOwner::Voice(voice), &removed.name);

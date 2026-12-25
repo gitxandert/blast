@@ -36,14 +36,26 @@ impl Conductor {
                 param,
                 value,
                 frames,
+                curve,
             } => {
                 // an owner that isn't running can't glide (nothing advances it)
                 let frames = if active { frames } else { 0 };
-                let used = chain.set(id, param, value, frames);
+                let used = chain.set(id, param, value, frames, curve);
                 self.note_glide(used);
             }
             FxOp::Bypass { on, clear } => chain.bypass(id, on, clear),
-            FxOp::Remove => chain.remove(id),
+            FxOp::Remove => {
+                chain.remove(id);
+                self.recount_keys();
+            }
+            FxOp::SetRef { which, target } => {
+                chain.set_ref(id, which, target);
+                self.recount_keys();
+            }
+            FxOp::SetTap { which: _, pre } => {
+                chain.set_tap(id, pre);
+                self.recount_keys();
+            }
         }
     }
 }

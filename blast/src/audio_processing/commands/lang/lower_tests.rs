@@ -42,6 +42,7 @@ fn name_of(cmd: &Command) -> &'static str {
         Command::TempoSet(_) => "TempoSet",
         Command::TempoFree(_) => "TempoFree",
         Command::TempoAssign(_) => "TempoAssign",
+        Command::Tuning(_) => "Tuning",
         Command::Seq(_) => "Seq",
         Command::SeqEdit(_) => "SeqEdit",
         Command::SeqRecv(_) => "SeqRecv",
@@ -49,6 +50,8 @@ fn name_of(cmd: &Command) -> &'static str {
         Command::LfoEdit(_) => "LfoEdit",
         Command::Env(_) => "Env",
         Command::EnvEdit(_) => "EnvEdit",
+        Command::Rnd(_) => "Rnd",
+        Command::RndEdit(_) => "RndEdit",
         Command::ProcEdit(_) => "ProcEdit",
         Command::Fx(_) => "Fx",
         Command::Wave(_) => "Wave",
@@ -1980,6 +1983,7 @@ mod prc {
 
 mod rcv {
     use super::*;
+    use crate::audio_processing::commands::procs::seq::MeloOrder;
 
     fn session() -> CmdProcessor {
         let mut cp = lang_processor();
@@ -2097,12 +2101,140 @@ mod rcv {
     }
 
     #[test]
+    fn melo_order_and_rand_lower() {
+        let mut cp = session();
+        lok(&mut cp, "kick { seq beat 1 }");
+        let bass = id(&cp, "bass");
+        let notes = vec![36.0, 43.0, 48.0];
+        for (line, order, stray) in [
+            ("order=random", MeloOrder::Random, 0.0),
+            ("order=urn", MeloOrder::Urn, 0.0),
+            ("order=walk", MeloOrder::Walk, 0.0),
+            ("o=urn", MeloOrder::Urn, 0.0),
+            ("rand=0.25", MeloOrder::Seq, 0.25),
+            ("r=1", MeloOrder::Seq, 1.0),
+            ("order=urn rand=0.5", MeloOrder::Urn, 0.5),
+            ("r=0.5 o=walk", MeloOrder::Walk, 0.5),
+        ] {
+            lok(&mut cp, &format!("kick.beat | melo bass 36 43 48 {line}"));
+            assert_eq!(
+                recv_of(&cp, "kick", "beat"),
+                vec![RecvSpec::melo_with(bass, notes.clone(), order, stray)],
+                "{line}"
+            );
+        }
+        // the defaults are the plain receiver, however they are written
+        for line in ["", "order=seq", "rand=0", "order=seq rand=0"] {
+            lok(&mut cp, "kick.beat | melo bass 36 43 48 order=walk");
+            lok(&mut cp, &format!("kick.beat | melo bass 36 43 48 {line}"));
+            assert_eq!(
+                recv_of(&cp, "kick", "beat"),
+                vec![RecvSpec::melo(bass, notes.clone())],
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn melo_settings_errors() {
+        let mut cp = session();
+        lok(&mut cp, "kick { seq beat 1 }");
+        assert_eq!(
+            code(&mut cp, "kick.beat | melo bass 36 rand=2"),
+            Code::OutOfRange
+        );
+        assert_eq!(
+            code(&mut cp, "kick.beat | melo bass 36 rand=-0.1"),
+            Code::OutOfRange
+        );
+        let e = lerr(&mut cp, "kick.beat | melo bass 36 order=sideways");
+        assert_eq!(e[0].code, Code::WrongType);
+        assert!(
+            e[0].to_string().contains("seq, random, urn, walk"),
+            "{}",
+            e[0]
+        );
+        let e = lerr(&mut cp, "kick.beat | melo bass 36 order=rnadom");
+        assert!(
+            e[0].to_string().contains("did you mean 'random'"),
+            "{}",
+            e[0]
+        );
+        // settings go after the notes
+        for line in [
+            "kick.beat | melo bass order=urn 36 43",
+            "kick.beat | melo bass 36 order=urn 43",
+            "kick.beat | melo bass order=urn",
+        ] {
+            let e = lerr(&mut cp, line);
+            assert!(
+                e[0].to_string().contains("after the notes"),
+                "{line}: {}",
+                e[0]
+            );
+        }
+        let e = lerr(&mut cp, "kick.beat | melo bass 36 ordr=urn");
+        assert_eq!(e[0].code, Code::UnknownSetting);
+        assert!(
+            e[0].to_string().contains("did you mean 'order'"),
+            "{}",
+            e[0]
+        );
+        assert_eq!(
+            code(&mut cp, "kick.beat | melo bass 36 order=urn order=walk"),
+            Code::WrongType
+        );
+        assert_eq!(
+            code(&mut cp, "kick.beat | melo bass 36 rand=0.5 over 1"),
+            Code::WrongType
+        );
+    }
+
+    #[test]
+    fn state_prints_melo_order() {
+        let mut cp = session();
+        lok(&mut cp, "kick { seq beat 1 2 | melo bass 36 43 }");
+        let plain = round_trips(&cp);
+        assert!(
+            !plain.contains("order=") && !plain.contains("rand="),
+            "{plain}"
+        );
+        lok(&mut cp, "kick.beat | melo bass 36 43 order=walk");
+        let text = round_trips(&cp);
+        assert!(text.contains("melo bass 36 43 order=walk"), "{text}");
+        assert!(!text.contains("rand="), "{text}");
+        lok(&mut cp, "kick.beat | melo bass 36 43 rand=0.2");
+        let text = round_trips(&cp);
+        assert!(text.contains("melo bass 36 43 rand=0.2"), "{text}");
+        assert!(!text.contains("order="), "{text}");
+        lok(&mut cp, "kick.beat | melo bass 36 43 order=urn rand=0.5");
+        let text = round_trips(&cp);
+        assert!(
+            text.contains("melo bass 36 43 order=urn rand=0.5"),
+            "{text}"
+        );
+        // the printed line lowers back to the same receiver
+        assert_eq!(
+            recv_of(&cp, "kick", "beat"),
+            vec![RecvSpec::melo_with(
+                id(&cp, "bass"),
+                vec![36.0, 43.0],
+                MeloOrder::Urn,
+                0.5
+            )]
+        );
+    }
+
+    #[test]
     fn melo_note_range() {
         let mut cp = session();
         lok(&mut cp, "kick { seq beat 1 }");
-        assert_eq!(code(&mut cp, "kick.beat | melo bass 128"), Code::OutOfRange);
         assert_eq!(
-            code(&mut cp, "kick.beat | melo bass 60 -1"),
+            code(&mut cp, "kick.beat | melo bass 1025"),
+            Code::OutOfRange
+        );
+        assert_eq!(
+            code(&mut cp, "kick.beat | melo bass 60 -1024.5"),
             Code::OutOfRange
         );
         assert_eq!(code(&mut cp, "kick.beat | melo bass"), Code::MissingItem);
@@ -2114,11 +2246,14 @@ mod rcv {
             code(&mut cp, "kick.beat | melo bass 60%50"),
             Code::WrongType
         );
-        // the ends are fine
-        lok(&mut cp, "kick.beat | melo bass 0 127 60.5");
+        // the ends are fine, and so is anything from -1024 to 1024
+        lok(&mut cp, "kick.beat | melo bass 0 127 60.5 -1024 1024");
         assert_eq!(
             recv_of(&cp, "kick", "beat"),
-            vec![RecvSpec::melo(id(&cp, "bass"), vec![0.0, 127.0, 60.5])]
+            vec![RecvSpec::melo(
+                id(&cp, "bass"),
+                vec![0.0, 127.0, 60.5, -1024.0, 1024.0]
+            )]
         );
     }
 
@@ -2740,7 +2875,7 @@ pause g.hat.hh";
         let edit = fx_cmds(lok(&mut cp, "kick.t amt=1 over 4"));
         assert!(matches!(
             edit[0].op,
-            FxOp::Set { param: 0, value, frames } if value == 1.0 && frames > 0
+            FxOp::Set { param: 0, value, frames, .. } if value == 1.0 && frames > 0
         ));
         let glide = GlideRef::Fx {
             owner: edit[0].owner,
@@ -2792,12 +2927,12 @@ pause g.hat.hh";
         assert_eq!(edit.len(), 2);
         assert!(matches!(
             edit[0].op,
-            FxOp::Set { param, value, frames }
+            FxOp::Set { param, value, frames, .. }
                 if param == ix(FILTER, "cutoff") as u8 && value == 2000.0 && frames > 0
         ));
         assert!(matches!(
             edit[1].op,
-            FxOp::Set { param, value, frames: 0 } if param == ix(FILTER, "q") as u8 && value == 2.0
+            FxOp::Set { param, value, frames: 0, .. } if param == ix(FILTER, "q") as u8 && value == 2.0
         ));
         assert_eq!(
             effect(&cp, "kick", "lo").params[ix(FILTER, "cutoff")],
@@ -3143,6 +3278,10 @@ pause g.hat.hh";
                 kind: LOWPASS,
                 params: defaults(FILTER),
                 bypass: None,
+                sidechain: None,
+                tap_pre: false,
+                held: None,
+                held_unknown: false,
             });
         }
         let errs = lerr(&mut cp, "g { filter one_too_many }");
@@ -3474,4 +3613,26 @@ fn wait_after_and_pieces() {
         lerr(&mut cp, "wait 1ms by nope then kick gain=0.1")[0].code,
         Code::UnknownName
     );
+}
+
+#[cfg(test)]
+mod melo_help {
+    use super::*;
+
+    #[test]
+    fn help_melo_shows_the_settings() {
+        let mut cp = lang_processor();
+        let text = local(&mut cp, "help melo");
+        assert!(text.starts_with("melo:"), "{text}");
+        assert!(
+            text.contains("order (o)") && text.contains("seq|random|urn|walk"),
+            "{text}"
+        );
+        assert!(
+            text.contains("rand (r)") && text.contains("number 0..1"),
+            "{text}"
+        );
+        let trig = local(&mut cp, "help trig");
+        assert!(trig.starts_with("trig:"), "{trig}");
+    }
 }

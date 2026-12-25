@@ -7,8 +7,10 @@ use super::reprs::{
 use super::tempo::{
     ClockRun, TempoChoice, TempoTarget, TempoUse, TempoUser, tempo_users, voice_followers,
 };
-use super::{AnyId, BatchArgs, CmdProcessor, Command, TempoAssignArgs, TempoFreeArgs};
+use super::{AnyId, BatchArgs, CmdProcessor, Command, TempoFreeArgs};
 use crate::audio_processing::engine::BufSource;
+use crate::audio_processing::engine::glide::Curve;
+use crate::audio_processing::processes::LfoTarget;
 use std::collections::{BTreeMap, HashMap};
 
 /// A Group in the mirror.
@@ -35,6 +37,8 @@ pub struct GroupRepr {
     pub(crate) fx: Vec<super::FxRepr>,
     /// Room the engine's chain has (see `VoiceRepr::fx_cap`).
     pub(crate) fx_cap: usize,
+    /// Its `tuning=`: members without their own use it (TUNa).
+    pub(crate) tuning: Option<super::TuningId>,
 }
 
 /// Arguments for `Command::Group`.
@@ -50,11 +54,23 @@ pub struct GroupArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupOp {
     /// A top-level voice becomes a member.
-    Join(VoiceId),
-    /// A member returns to the top level.
-    Leave(VoiceId),
-    /// The group itself goes, after its members left or were removed.
-    Remove,
+    /// (`follows`: it follows its parent, so it goes on the group's clock.)
+    Join { voice: VoiceId, follows: bool },
+    /// A member returns to the top level, if it is still in this group: to
+    /// follow its parent (`follows`) or on the clock it hears.
+    Leave { voice: VoiceId, follows: bool },
+    /// A voice on its way into another group leaves the one it is in, if any,
+    /// whichever that is when the line runs (`GroupEditArgs::group` is where
+    /// it goes; REQ-160).
+    Move(VoiceId),
+    /// The group itself goes. What is still in it is removed with it
+    /// (`members`), or leaves it as `Leave` does. In a line that waited
+    /// (`waits`) its clocks go too, if nothing reads them by then.
+    Remove {
+        members: bool,
+        follows: bool,
+        waits: bool,
+    },
 }
 
 /// Arguments for `Command::GroupEdit`.
@@ -69,6 +85,7 @@ pub struct GroupGainArgs {
     pub group: GroupId,
     pub gain: f32,
     pub frames: u32,
+    pub curve: Curve,
 }
 
 fn edit(group: GroupId, op: GroupOp) -> Command {
@@ -89,22 +106,41 @@ pub(crate) fn remove_group_in(es: &mut EngineState, group: GroupId) -> Command {
         .unwrap_or_default();
     let mut cmds: Vec<Command> = Vec::new();
     for m in members {
-        if let Ok(cmd) = es.unload_voice(m) {
-            cmds.push(cmd);
+        match es.unload_voice(m) {
+            // a line that waits takes who is in the group when it runs, so it
+            // names no member (`GroupOp::Remove`)
+            Ok(Command::Batch(b)) if es.staging => {
+                cmds.extend((b.cmds.into_iter()).filter(|c| !matches!(c, Command::Unload(_))))
+            }
+            Ok(Command::Unload(_)) if es.staging => {}
+            Ok(cmd) => cmds.push(cmd),
+            Err(_) => {}
         }
     }
-    cmds.push(drop_group_in(es, group));
+    cmds.push(drop_group_in(es, group, true));
     Command::Batch(BatchArgs { cmds })
 }
 
 // Takes an empty group out of the mirror. Its clock is promoted to a
 // clock named after the group if anything still reads it (what was on
 // the group goes on the clock), or freed.
-fn drop_group_in(es: &mut EngineState, group: GroupId) -> Command {
-    let mut cmds = vec![edit(group, GroupOp::Remove)];
-    let Some(repr) = es.groups.remove(&group) else {
+fn drop_group_in(es: &mut EngineState, group: GroupId, members: bool) -> Command {
+    let waits = es.staging;
+    let removed = es.groups.remove(&group);
+    let follows = removed.as_ref().is_some_and(|g| g.link.follows_parent());
+    let op = GroupOp::Remove {
+        members,
+        follows,
+        waits,
+    };
+    let mut cmds = vec![edit(group, op)];
+    let Some(repr) = removed else {
         return Command::Batch(BatchArgs { cmds });
     };
+    // a comp that listened to it goes back to its own input (W110)
+    es.key_gone
+        .retain(|(o, _, _)| *o != super::FxOwner::Group(group));
+    es.drop_key_refs(super::KeyTarget::Group(group), &repr.name);
     if es.group_names.get(&repr.name) == Some(&group) {
         es.group_names.remove(&repr.name);
     }
@@ -116,6 +152,7 @@ fn drop_group_in(es: &mut EngineState, group: GroupId) -> Command {
         es.procs.remove(p);
         es.ids.procs.free(*p);
     }
+    es.drop_rnds_of(ProcOwner::Group(group));
 
     // its packets go with its seqs, and a pipe that named the group (or
     // a member it removed) stops naming it
@@ -140,7 +177,14 @@ fn drop_group_in(es: &mut EngineState, group: GroupId) -> Command {
         } else {
             es.tempos.remove(&t);
             es.ids.tempos.free(t);
-            cmds.push(Command::TempoFree(TempoFreeArgs { id: t }));
+            // (the engine sees to it when the group goes with a line that
+            // waits: what reads the clock may have changed by then)
+            if !es.staging {
+                cmds.push(Command::TempoFree(TempoFreeArgs {
+                    id: t,
+                    waits: false,
+                }));
+            }
         }
     }
 
@@ -168,8 +212,31 @@ pub(crate) fn dissolve_group_in(es: &mut EngineState, group: GroupId) -> Command
         .into_iter()
         .map(|m| leave_group_in(es, m, false))
         .collect();
-    cmds.push(drop_group_in(es, group));
+    cmds.push(drop_group_in(es, group, false));
     Command::Batch(BatchArgs { cmds })
+}
+
+/// The link of a voice that had `link` once it is out of `group`, which has
+/// `group_link`: see `CmdProcessor::leave_group`.
+pub(crate) fn left_link(
+    link: TempoLink,
+    group: GroupId,
+    group_link: TempoLink,
+    moving: bool,
+) -> TempoLink {
+    if link != TempoLink::Group(group) {
+        return link;
+    }
+    if moving {
+        return TempoLink::Parent;
+    }
+    match group_link {
+        TempoLink::Parent => TempoLink::Parent,
+        TempoLink::Context => TempoLink::Context,
+        follow @ (TempoLink::Follow(_) | TempoLink::Group(_)) => follow,
+        // its own clock, which stays the group's
+        TempoLink::Own | TempoLink::Voice => TempoLink::Group(group),
+    }
 }
 
 fn leave_group_in(es: &mut EngineState, voice: VoiceId, moving: bool) -> Command {
@@ -181,18 +248,8 @@ fn leave_group_in(es: &mut EngineState, voice: VoiceId, moving: bool) -> Command
         return no_cmds();
     };
 
-    if v.link == TempoLink::Group(group) && moving {
-        v.link = TempoLink::Parent;
-    } else if v.link == TempoLink::Group(group) {
-        v.link = match group_link {
-            TempoLink::Parent => TempoLink::Parent,
-            TempoLink::Context => TempoLink::Context,
-            follow @ (TempoLink::Follow(_) | TempoLink::Group(_)) => follow,
-            // its own clock, which stays the group's
-            TempoLink::Own | TempoLink::Voice => TempoLink::Group(group),
-        };
-    }
-    let (name, tempo, link) = (v.name.clone(), v.tempo, v.link);
+    v.link = left_link(v.link, group, group_link, moving);
+    let (name, link) = (v.name.clone(), v.link);
     v.group = None;
     // what you hear stays: a member of a paused group was silent, and is
     // silent on its own too (the engine's `Leave`)
@@ -204,22 +261,45 @@ fn leave_group_in(es: &mut EngineState, voice: VoiceId, moving: bool) -> Command
     }
     es.voice_names.insert(name, voice);
 
-    let mut cmds = vec![edit(group, GroupOp::Leave(voice))];
-    // the engine makes the voice follow its parent again; any other link
-    // says so with an assignment to the clock it already has
-    if !link.follows_parent() {
-        cmds.push(Command::TempoAssign(TempoAssignArgs {
-            target: TempoTarget::Voice(voice),
-            tempo: TempoUse::Shared(tempo),
-        }));
-    }
-    Command::Batch(BatchArgs { cmds })
+    let follows = link.follows_parent();
+    edit(
+        group,
+        match moving {
+            true => GroupOp::Move(voice),
+            false => GroupOp::Leave { voice, follows },
+        },
+    )
 }
 
 impl CmdProcessor {
     /// Sets a group's gain in the mirror (the glide's target, for
-    /// `frames > 0`) and returns the command.
-    pub(crate) fn set_group_gain(&mut self, group: GroupId, gain: f32, frames: u32) -> Command {
+    /// `frames > 0`) and returns the command. A random gain ends (RNDc).
+    pub(crate) fn set_group_gain(
+        &mut self,
+        group: GroupId,
+        gain: f32,
+        frames: u32,
+        curve: Curve,
+    ) -> Command {
+        let removed = self.engine_state.remove_rnd_on(
+            ProcOwner::Group(group),
+            LfoTarget::Voice(crate::audio_processing::engine::VoiceParam::Gain),
+        );
+        let set = self.set_group_gain_raw(group, gain, frames, curve);
+        match removed {
+            Some(r) => super::procs::rnd::batch(vec![r, set]),
+            None => set,
+        }
+    }
+
+    /// `set_group_gain` that leaves a random value alone: its first value.
+    pub(crate) fn set_group_gain_raw(
+        &mut self,
+        group: GroupId,
+        gain: f32,
+        frames: u32,
+        curve: Curve,
+    ) -> Command {
         if let Some(repr) = self.engine_state.groups.get_mut(&group) {
             repr.gain = gain;
         }
@@ -227,6 +307,7 @@ impl CmdProcessor {
             group,
             gain,
             frames,
+            curve,
         })
     }
 
@@ -258,11 +339,49 @@ impl CmdProcessor {
 
         let mut cmds: Vec<Command> = Vec::new();
         if follows_parent {
-            cmds.push(self.move_to_clock(
+            let waits = self.engine_state.staging || self.engine_state.move_waits(voice);
+            let moved = self.move_to_clock(
                 TempoTarget::Voice(voice),
                 TempoChoice::Shared(group_tempo),
                 TempoLink::Group(group),
-            )?);
+            )?;
+            // by the time a line that waits runs, the voice may have a clock
+            // of its own: the engine moves it then (`GroupOp::Join`), and what
+            // it owns, but not the voices that follow it
+            match moved {
+                Command::Batch(b) if waits => {
+                    let es = &self.engine_state;
+                    let own = |c: &Command| match c {
+                        Command::TempoAssign(a) => match a.target {
+                            TempoTarget::Voice(v) => v == voice,
+                            TempoTarget::Proc(p) => {
+                                let owner = (es.procs.get(&p).map(|r| r.owner))
+                                    .or_else(|| es.rnds.get(&p).map(|r| r.owner));
+                                owner == Some(ProcOwner::Voice(voice))
+                            }
+                            TempoTarget::Group(_) => false,
+                        },
+                        _ => false,
+                    };
+                    cmds.extend(b.cmds.into_iter().filter(|c| !own(c)));
+                    // but not a seq on a clock it names (`seq s on main`)
+                    let named = (es.procs.values())
+                        .filter(|p| p.owner == ProcOwner::Voice(voice) && !p.link.goes_along(voice))
+                        .map(|p| p.id)
+                        .chain(
+                            (es.rnds.values())
+                                .filter(|r| r.owner == ProcOwner::Voice(voice) && r.by)
+                                .map(|r| r.id),
+                        );
+                    cmds.extend(named.map(|id| {
+                        Command::ProcEdit(super::ProcEditArgs {
+                            id,
+                            op: super::ProcOp::KeepClock,
+                        })
+                    }));
+                }
+                cmd => cmds.push(cmd),
+            }
         }
 
         let es = &mut self.engine_state;
@@ -274,7 +393,13 @@ impl CmdProcessor {
         if let Some(v) = es.voices.get_mut(&voice) {
             v.group = Some(group);
         }
-        cmds.push(edit(group, GroupOp::Join(voice)));
+        cmds.push(edit(
+            group,
+            GroupOp::Join {
+                voice,
+                follows: follows_parent,
+            },
+        ));
         Ok(Command::Batch(BatchArgs { cmds }))
     }
 
@@ -288,6 +413,14 @@ impl CmdProcessor {
     /// next join or `group` takes it to the new group's clock.
     pub(crate) fn leave_group(&mut self, voice: VoiceId, moving: bool) -> Command {
         leave_group_in(&mut self.engine_state, voice, moving)
+    }
+
+    /// The command that takes `voice` out of whatever group it is in when the
+    /// line runs, on its way into another, though the mirror has it in none:
+    /// a line typed before may run after this one (REQ-160).
+    pub(crate) fn move_out(&self, voice: VoiceId) -> Option<Command> {
+        let es = &self.engine_state;
+        (es.staging || es.move_waits(voice)).then(|| edit(GroupId(0), GroupOp::Move(voice)))
     }
 
     /// Dissolves `group`: every member leaves (`leave_group`), then the
@@ -322,7 +455,7 @@ impl CmdProcessor {
                 .procs
                 .get(&p)
                 .is_some_and(|r| matches!(r.owner, ProcOwner::Voice(v) if members.contains(&v))),
-            TempoUser::Group(_) => false,
+            TempoUser::Group(_) | TempoUser::Vis(_) => false,
         };
         let followers: Vec<TempoUser> = members
             .iter()
@@ -385,6 +518,21 @@ impl CmdProcessor {
                 }
             }
         }
+
+        // the processes that go to the group's clock with their voices
+        let es = &self.engine_state;
+        let moving: Vec<TempoTarget> = members
+            .iter()
+            .filter_map(|m| es.voices.get(m))
+            .filter(|v| v.link.follows_parent() && choice != TempoChoice::Shared(v.tempo))
+            .flat_map(|v| {
+                v.procs
+                    .values()
+                    .filter(|p| es.procs.get(p).is_some_and(|r| r.tempo == v.tempo))
+            })
+            .map(|p| TempoTarget::Proc(*p))
+            .collect();
+        self.movers_exist(&moving)?;
 
         // everything is valid; allocate, undoing on failure
         let group = alloc(&mut self.engine_state.ids.groups, "groups")?;
@@ -454,6 +602,7 @@ impl CmdProcessor {
                 active: false,
                 fx: Vec::new(),
                 fx_cap: 0,
+                tuning: None,
             },
         );
         es.group_names.insert(name.to_string(), group);

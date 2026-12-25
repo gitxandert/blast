@@ -272,9 +272,9 @@ impl CmdProcessor {
 mod tests {
     use super::*;
     use crate::audio_processing::blast_time::sample_rate;
-    use crate::audio_processing::commands::Parsed;
     use crate::audio_processing::commands::lang::Code;
     use crate::audio_processing::commands::testing::{lerr, local, ok, processor, processor_with};
+    use crate::audio_processing::commands::{CmdErr, Parsed, cmd_queue};
     use crate::audio_processing::engine::arena::Limits;
     use crate::audio_processing::engine::{Conductor, EngineRx, Garbage};
     use crate::audio_processing::test_util::{render_i16, run, rx, setup, track};
@@ -741,5 +741,312 @@ mod tests {
             ok(&mut again, line);
         }
         assert_eq!(local(&mut again, "state"), text);
+    }
+
+    // ---- `audio from` (VISa) ----
+
+    fn audio_line(dir: &TempDir) -> String {
+        format!("audio from \"{}\"", dir.0.display())
+    }
+
+    // types a line the way the prompt does; what it printed
+    fn say(cp: &mut CmdProcessor, c: &mut Conductor, line: &str) -> String {
+        let (mut tx, mut rx) = cmd_queue(8);
+        let text = cp
+            .submit(line, &mut tx)
+            .unwrap_or_else(|e| panic!("'{line}' failed: {e}"));
+        while let Some(cmd) = rx.try_pop() {
+            c.apply(cmd);
+        }
+        text.unwrap_or_default()
+    }
+
+    fn at_dir(cp: &CmdProcessor, want: &Path) {
+        let got = cp.engine_state.assets_dir().expect("a folder is set");
+        assert_eq!(got.canonicalize().unwrap(), want.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn audio_from_imports_what_is_in_the_folder() {
+        let (first, second) = (TempDir::new("aud-a"), TempDir::new("aud-b"));
+        first.wav("a.wav", 48000, 1, &[1, 2, 3]);
+        second.wav("b.wav", 48000, 1, &[4, 5]);
+        second.wav("drums/x.wav", 48000, 1, &[6]);
+        second.write("notes.txt", b"no audio");
+        let (mut cp, mut c) = rig(&first);
+        say(&mut cp, &mut c, "rescan");
+        say(&mut cp, &mut c, "voice v from \"a\" on 1000ms");
+        // `rescan`'s message, with its own name in front
+        let text = say(&mut cp, &mut c, &audio_line(&second));
+        assert_eq!(text, "audio: 2 new (b, drums/x)");
+        at_dir(&cp, &second.0);
+        assert_eq!(play(&mut cp, &mut c, "b", 2), [4, 5]);
+        assert_eq!(play(&mut cp, &mut c, "drums/x", 1), [6]);
+        // what was loaded stays, and plays on
+        assert_eq!(play(&mut cp, &mut c, "a", 3), [1, 2, 3]);
+        assert_eq!(play(&mut cp, &mut c, "kick", 1), [1000]);
+        run(&mut cp, &mut c, "start v");
+        assert_eq!(render_i16(&mut c, 1, 3), [1, 2, 3]);
+        assert_eq!(cp.engine_state.tracks.len(), 4);
+        assert_eq!(live_tracks(&cp), (4, 4));
+    }
+
+    #[test]
+    fn audio_from_keeps_a_track_whose_name_a_file_has() {
+        let (first, second) = (TempDir::new("aud-keep-a"), TempDir::new("aud-keep-b"));
+        first.wav("t.wav", 48000, 1, &[1, 2]);
+        // a startup track, an imported one, and one new file
+        second.wav("kick.wav", 48000, 1, &[9, 9]);
+        second.wav("t.wav", 48000, 1, &[8, 8]);
+        let (mut cp, mut c) = rig(&first);
+        run(&mut cp, &mut c, "track \"t\" from \"t.wav\"");
+        let text = say(&mut cp, &mut c, &audio_line(&second));
+        assert_eq!(text, "audio: no new files");
+        at_dir(&cp, &second.0);
+        assert_eq!(play(&mut cp, &mut c, "kick", 1), [1000]);
+        assert_eq!(play(&mut cp, &mut c, "t", 2), [1, 2]);
+        second.wav("new.wav", 48000, 1, &[7]);
+        // the same folder again takes what is new in it
+        let text = say(&mut cp, &mut c, &audio_line(&second));
+        assert_eq!(text, "audio: 1 new (new)");
+        assert_eq!(play(&mut cp, &mut c, "kick", 1), [1000]);
+        assert_eq!(play(&mut cp, &mut c, "t", 2), [1, 2]);
+        assert_eq!(play(&mut cp, &mut c, "new", 1), [7]);
+    }
+
+    #[test]
+    fn audio_from_moves_rescan_and_relative_paths() {
+        let (first, second) = (TempDir::new("aud-mv-a"), TempDir::new("aud-mv-b"));
+        let (mut cp, mut c) = rig(&first);
+        // an empty folder is a folder
+        assert_eq!(
+            say(&mut cp, &mut c, &audio_line(&second)),
+            "audio: no new files"
+        );
+        first.wav("old.wav", 48000, 1, &[1]);
+        first.wav("sub/hit.wav", 48000, 1, &[2]);
+        second.wav("later.wav", 48000, 1, &[3]);
+        second.wav("sub/hit.wav", 48000, 1, &[4]);
+        run(&mut cp, &mut c, "track \"h\" from \"sub/hit.wav\"");
+        assert_eq!(play(&mut cp, &mut c, "h", 1), [4]);
+        assert_eq!(
+            lerr(&mut cp, "track \"o\" from \"old.wav\"")[0].code,
+            Code::ImportFailed
+        );
+        let text = say(&mut cp, &mut c, "rescan");
+        assert_eq!(text, "rescan: 2 new (later, sub/hit)");
+        assert!(!cp.engine_state.tracks.contains_key("old"));
+    }
+
+    #[test]
+    fn audio_from_works_without_a_folder_before() {
+        let dir = TempDir::new("aud-none");
+        dir.wav("a.wav", 48000, 1, &[5]);
+        sample_rate::set(48000);
+        let (mut cp, mut c) = setup(1, Vec::new());
+        assert_eq!(cp.engine_state.assets_dir(), None);
+        // one text names the folder and plays from it, as a script would
+        let text = format!(
+            "{}\nvoice v from \"a\" on 1000ms\nstart v",
+            audio_line(&dir)
+        );
+        run(&mut cp, &mut c, &text);
+        assert_eq!(render_i16(&mut c, 1, 1), [5]);
+        at_dir(&cp, &dir.0);
+    }
+
+    #[test]
+    fn audio_from_a_missing_folder_changes_nothing() {
+        let dir = TempDir::new("aud-miss");
+        let (mut cp, _c) = rig(&dir);
+        let before = live_tracks(&cp);
+        let line = format!("audio from \"{}\"", dir.0.join("nope").display());
+        assert_eq!(lerr(&mut cp, &line)[0].code, Code::ImportFailed);
+        at_dir(&cp, &dir.0);
+        assert_eq!(live_tracks(&cp), before);
+        // nor does a text that fails after it
+        let good = TempDir::new("aud-miss-b");
+        good.wav("a.wav", 48000, 1, &[5]);
+        let text = format!("{}\nstart nosuch", audio_line(&good));
+        assert_eq!(lerr(&mut cp, &text)[0].code, Code::UnknownName);
+        at_dir(&cp, &dir.0);
+        assert_eq!(live_tracks(&cp), before);
+    }
+
+    #[test]
+    fn audio_from_capacity_is_all_or_nothing() {
+        let (first, second) = (TempDir::new("aud-cap-a"), TempDir::new("aud-cap-b"));
+        second.wav("a.wav", 48000, 1, &[1]);
+        second.wav("b.wav", 48000, 1, &[2]);
+        let limits = Limits {
+            tracks: 2,
+            ..Limits::default()
+        };
+        let mut cp = processor_with(&["kick"], limits);
+        cp.engine_state.set_assets_dir(Some(first.0.clone()));
+        let before = live_tracks(&cp);
+        let errs = lerr(&mut cp, &audio_line(&second));
+        assert_eq!(errs[0].code, Code::LimitReached);
+        assert_eq!(live_tracks(&cp), before);
+        at_dir(&cp, &first.0);
+    }
+
+    #[test]
+    fn audio_from_cannot_wait() {
+        let (first, second) = (TempDir::new("aud-wait-a"), TempDir::new("aud-wait-b"));
+        second.wav("a.wav", 48000, 1, &[1]);
+        let (mut cp, mut c) = rig(&first);
+        c.apply(cp.boot());
+        run(&mut cp, &mut c, "voice v from \"kick\"");
+        let from = audio_line(&second);
+        for line in [
+            format!("wait 4 then {from}"),
+            format!("v gain=0.5 then {from}"),
+            format!("v gain=0.5 thenif {from}"),
+            format!("{from} at 4 by main"),
+            format!("{from} after 4 by main"),
+        ] {
+            assert_eq!(lerr(&mut cp, &line)[0].code, Code::CannotWait, "{line}");
+        }
+        let script = format!("start v\nwait 4\n{from}\n");
+        let Err(CmdErr::Lang(errs)) = cp.check_text("t", &script) else {
+            panic!("the script should be refused");
+        };
+        assert_eq!((errs[0].code, errs[0].span.line), (Code::CannotWait, 3));
+        assert!(!cp.engine_state.tracks.contains_key("a"));
+        at_dir(&cp, &first.0);
+    }
+
+    #[test]
+    fn audio_from_is_in_state_and_replays() {
+        let (first, second) = (TempDir::new("aud-st-a"), TempDir::new("aud-st-b"));
+        second.wav("a.wav", 48000, 1, &[5, 6]);
+        second.wav("sub/hit.wav", 48000, 1, &[7]);
+        let (mut cp, mut c) = rig(&first);
+        say(&mut cp, &mut c, &audio_line(&second));
+        run(&mut cp, &mut c, "track \"h\" from \"sub/hit.wav\"");
+        run(&mut cp, &mut c, "voice v from \"a\" on 1000ms");
+        run(&mut cp, &mut c, "voice w from \"h\" on 1000ms");
+        let text = local(&mut cp, "state");
+        let folders = text.lines().filter(|l| l.starts_with("audio from \""));
+        assert_eq!(folders.count(), 1, "{text}");
+        // a session that knows no folder has all of it afterwards
+        let (mut again, mut c2) = setup(1, Vec::new());
+        for line in text.lines() {
+            run(&mut again, &mut c2, line);
+        }
+        at_dir(&again, &second.0);
+        assert_eq!(play(&mut again, &mut c2, "a", 2), [5, 6]);
+        assert_eq!(play(&mut again, &mut c2, "h", 1), [7]);
+        assert_eq!(local(&mut again, "state"), text);
+    }
+
+    #[test]
+    fn audio_alone_is_e201_and_a_relative_folder_is_from_the_working_directory() {
+        let (first, second) = (TempDir::new("aud-rel-a"), TempDir::new("aud-rel-b"));
+        second.wav("a.wav", 48000, 1, &[5]);
+        let (mut cp, mut c) = rig(&first);
+        assert_eq!(lerr(&mut cp, "audio")[0].code, Code::Unexpected);
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let up = "../".repeat(cwd.components().count() - 1);
+        let down = second.0.canonicalize().unwrap();
+        let rel = format!("{up}{}", down.strip_prefix("/").unwrap().display());
+        say(&mut cp, &mut c, &format!("audio from \"{rel}\""));
+        at_dir(&cp, &second.0);
+        assert_eq!(play(&mut cp, &mut c, "a", 1), [5]);
+    }
+
+    #[test]
+    fn audio_from_keeps_relative_tracks_replayable() {
+        let (first, second) = (TempDir::new("aud-two-a"), TempDir::new("aud-two-b"));
+        first.wav("sub/hit.wav", 48000, 1, &[5, 6]);
+        // the same path in the other folder is another sound
+        second.wav("sub/hit.wav", 48000, 1, &[8, 8]);
+        second.wav("b.wav", 48000, 1, &[9]);
+        let (mut cp, mut c) = rig(&first);
+        run(&mut cp, &mut c, "track \"h\" from \"sub/hit.wav\"");
+        say(&mut cp, &mut c, &audio_line(&second));
+        run(&mut cp, &mut c, "track \"i\" from \"sub/hit.wav\"");
+        run(&mut cp, &mut c, "voice v from \"h\" on 1000ms");
+        let text = local(&mut cp, "state");
+        let (mut again, mut c2) = setup(1, Vec::new());
+        for line in text.lines() {
+            run(&mut again, &mut c2, line);
+        }
+        assert_eq!(play(&mut again, &mut c2, "h", 2), [5, 6], "{text}");
+        assert_eq!(play(&mut again, &mut c2, "i", 2), [8, 8], "{text}");
+        assert_eq!(play(&mut again, &mut c2, "b", 1), [9], "{text}");
+        at_dir(&again, &second.0);
+        assert_eq!(local(&mut again, "state"), text);
+    }
+
+    #[test]
+    fn audio_folder_at_startup_may_be_missing_or_empty() {
+        use crate::audio_processing::runtime::scan_start;
+        let dir = TempDir::new("aud-start");
+        dir.write("empty/notes.txt", b"no audio");
+        for name in ["empty", "nowhere"] {
+            let path = dir.0.join(name);
+            let start = scan_start(&path);
+            assert_eq!((start.rate, start.channels), (48_000, 2), "{name}");
+            let warning = start.warning.clone().unwrap_or_default();
+            assert!(warning.contains(name), "{name}: {warning}");
+            assert!(start.load(48_000, 2).unwrap().is_empty(), "{name}");
+        }
+        // with files: their own rate and channels, and nothing to say
+        dir.wav("full/a.wav", 44_100, 2, &[1; 20]);
+        dir.wav("full/sub/b.wav", 44_100, 2, &[2; 20]);
+        let start = scan_start(&dir.0.join("full"));
+        assert_eq!((start.rate, start.channels), (44_100, 2));
+        assert_eq!(start.warning, None);
+        let files = start.load(44_100, 2).unwrap();
+        let mut names: Vec<&str> = files.iter().map(|f| f.file_name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a", "sub/b"]);
+    }
+
+    #[test]
+    fn audio_folders_are_all_in_state_in_order() {
+        let (first, second) = (TempDir::new("aud-all-a"), TempDir::new("aud-all-b"));
+        first.wav("aa.wav", 48000, 1, &[5, 6]);
+        first.wav("both.wav", 48000, 1, &[1]);
+        second.wav("bb.wav", 48000, 1, &[9]);
+        second.wav("both.wav", 48000, 1, &[2]);
+        let (mut cp, mut c) = setup(1, Vec::new());
+        let (a, b) = (audio_line(&first), audio_line(&second));
+        // the same folder twice in a row is named once
+        for line in [a.as_str(), &a, "voice v from \"aa\" on 1000ms", &b, &b] {
+            say(&mut cp, &mut c, line);
+        }
+        say(&mut cp, &mut c, "voice w from \"bb\" on 1000ms");
+        say(&mut cp, &mut c, "voice x from \"both\" on 1000ms");
+        let folders = |text: &str| -> Vec<String> {
+            let lines = text.lines().filter(|l| l.starts_with("audio from"));
+            lines.map(str::to_string).collect()
+        };
+        let text = local(&mut cp, "state");
+        assert_eq!(folders(&text), [a.clone(), b.clone()], "{text}");
+        let replay = |text: &str| {
+            let (mut again, mut c2) = setup(1, Vec::new());
+            for line in text.lines() {
+                run(&mut again, &mut c2, line);
+            }
+            assert_eq!(local(&mut again, "state"), text);
+            let mut names: Vec<_> = again.engine_state.tracks.keys().cloned().collect();
+            names.sort();
+            assert_eq!(names, ["aa", "bb", "both"]);
+            assert_eq!(again.engine_state.voices.len(), 3);
+            assert_eq!(play(&mut again, &mut c2, "aa", 2), [5, 6]);
+            assert_eq!(play(&mut again, &mut c2, "bb", 1), [9]);
+            // the first folder's, as in the session itself
+            assert_eq!(play(&mut again, &mut c2, "both", 1), [1]);
+            again
+        };
+        at_dir(&replay(&text), &second.0);
+        // back to the first: the folder that counts is the last one named
+        say(&mut cp, &mut c, &a);
+        let text = local(&mut cp, "state");
+        assert_eq!(folders(&text).last(), Some(&a), "{text}");
+        at_dir(&replay(&text), &first.0);
     }
 }
