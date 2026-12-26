@@ -85,10 +85,10 @@ fi
 # markers: no todo!/unimplemented!/dbg! in source; unsafe only where allowed
 markers="$logs/markers.log"
 {
-  rg -n 'todo!\(|unimplemented!\(|dbg!\(' -g '*.rs' blast/src blast_server/src blast_macros/src
+  rg -n 'todo!\(|unimplemented!\(|dbg!\(' -g '*.rs' descant/src descant_server/src descant_macros/src
   # tests/rt_alloc.rs needs an unsafe impl GlobalAlloc (its own crate)
-  rg -n '\bunsafe\s*(\{|fn\b|impl\b|extern\b)' -g '*.rs' -g '!blast/tests/rt_alloc.rs' \
-    blast blast_server blast_macros
+  rg -n '\bunsafe\s*(\{|fn\b|impl\b|extern\b)' -g '*.rs' -g '!descant/tests/rt_alloc.rs' \
+    descant descant_server descant_macros
 } >"$markers" 2>&1
 if [ -s "$markers" ]; then
   printf 'FAIL  markers (todo!/unimplemented!/dbg!/unsafe)\n'

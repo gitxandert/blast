@@ -1,0 +1,27 @@
+[package]
+name = "descant_server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "dsc server: the Descant REPL in a browser, hosting a Descant engine and streaming its output"
+
+# `dsc server ARGS` execs this binary (it sits next to `dsc`), so Descant's
+# own build and tests don't compile the web stack.
+[[bin]]
+name = "dsc-server"
+path = "src/main.rs"
+
+# New crates approved by the user for the server only (plans/README.md §1.1).
+[dependencies]
+descant = { path = "../descant" }
+# must match Descant's: its open_device/choose_config hand us cpal types
+cpal = "0.18.2"
+rtrb = "0.4.0"
+lexopt = "0.3.2"
+axum = { version = "0.8", default-features = false, features = ["ws", "http1", "tokio", "query", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

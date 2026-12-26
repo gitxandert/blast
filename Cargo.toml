@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-  "blast",
-  "blast_macros",
-  "blast_server",
-  "blast_vis",
+  "descant",
+  "descant_macros",
+  "descant_server",
+  "descant_vis",
 ]
 
 # No debug info for dependencies: keeps target/ small; own crates keep full debug info.

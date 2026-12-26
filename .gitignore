@@ -5,8 +5,8 @@ target/
 notes*
 *swo
 *swp
-blast/assets/
-blast/sources/
+descant/assets/
+descant/sources/
 .claude/
 scripts
 recordings/

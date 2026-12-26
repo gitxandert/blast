@@ -1,0 +1,17 @@
+[package]
+name = "descant_vis"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "dsc vis: pictures as ASCII or half-block pixels, morphing on the beats of a clock"
+
+# New crates approved by the user for descant_vis (2026-12-13): png and
+# zune-jpeg instead of `image` (14 crates and 3.3 s clean release, against 20
+# and 18.4 s). crossterm and lexopt are Descant's own (plans/README.md §1.1).
+[dependencies]
+png = "0.18.1"
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
+zune-core = { version = "0.5.4", default-features = false, features = ["std"] }
+crossterm = { version = "0.29.0", default-features = false, features = ["events"] }
+lexopt = "0.3.2"

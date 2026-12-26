@@ -1,21 +1,21 @@
-# BLAST command reference
+# Descant command reference
 
-Everything you can type at the BLAST prompt (or put in a script), with
+Everything you can type at the Descant prompt (or put in a script), with
 examples. Every example was checked against the current build.
 
 Examples that name your own files (`~/samples/bass.wav`, `loop.raw`) need
 those files to exist; the examples use the voices `kick`, `hat`, `snare`,
 `rim`, `bass` and so on as if you had created them.
 
-You can get much of this from inside BLAST too:
+You can get much of this from inside Descant too:
 
 - `help` lists every kind, action and script word.
 - `help voice` (or any kind or action) prints its full schema: every setting, its range, default and short form.
-- `blast --card` prints a one-page summary and exits.
+- `dsc --card` prints a one-page summary and exits.
 
 ## Contents
 
-1. [Starting BLAST](#1-starting-blast)
+1. [Starting Descant](#1-starting-descant)
 2. [The prompt: keys, history, completion](#2-the-prompt-keys-history-completion)
 3. [How statements work](#3-how-statements-work)
 4. [Values: numbers, decibels, pitches, durations](#4-values-numbers-decibels-pitches-durations)
@@ -46,15 +46,17 @@ pictures, [Visuals](#visuals), after that.
 
 ---
 
-## 1. Starting BLAST
+## 1. Starting Descant
 
 ```
-blast [OPTIONS] [ASSETS_DIR]
+dsc [OPTIONS] [ASSETS_DIR]
+dsc server [COMMAND] [OPTIONS]      # the web UI
+dsc vis [OPTIONS] PICTURE|DIR...    # pictures without a session
 ```
 
 | Option | What it does |
 |---|---|
-| `ASSETS_DIR` | Folder of audio files to load as tracks (default: the crate's `assets/`). Subfolders become track paths: `drums/kick.wav` is the track `"drums/kick"`. If it is missing or has no audio, BLAST starts without tracks, at 48 kHz stereo. |
+| `ASSETS_DIR` | Folder of audio files to load as tracks (default: the crate's `assets/`). Subfolders become track paths: `drums/kick.wav` is the track `"drums/kick"`. If it is missing or has no audio, Descant starts without tracks, at 48 kHz stereo. |
 | `--audio <DIR>` | The same folder, by name. |
 | `--images <DIR>` | Folder of images for `vis` (see [Visuals](#visuals)). |
 | `--device <NAME>` | Output device: an id or a name from `--list-devices`. |
@@ -62,19 +64,19 @@ blast [OPTIONS] [ASSETS_DIR]
 | `--script <NAME>` | Run a script before the prompt appears. It looks in the working directory first, then in the sources folder. The whole script is checked first; if anything is wrong, none of it runs. |
 | `--sources <DIR>` | Folder that `source NAME` reads from and `state to NAME` writes to (default: the crate's `sources/`). |
 | `--card` | Print the one-page language card and exit. |
-| `--agent` | No terminal UI. Reads JSON requests on stdin, one per line, and answers on stdout. See "Driving BLAST from a program" in the README. |
+| `--agent` | No terminal UI. Reads JSON requests on stdin, one per line, and answers on stdout. See [Driving Descant from a program](AGENT.md). |
 | `--export <NAME> [OUT.wav]` | Render a script to a WAV file without a device or a prompt (see below). |
 | `--length 64b\|90s\|N`, `--bits 16\|24\|32`, `--rate HZ` | Export only: fixed length (bare number = beats of `main`), sample format, sample rate. |
 | `--seed N` | Seed for `chance`, `jitter`, random choices and dither (export default 0; a live session accepts it but ignores it for now). |
 | `-h`, `--help` | Print usage. |
 
 ```sh
-blast                                   # default assets, default device
-blast ~/samples                         # your own sample folder
-blast --list-devices
-blast --device alsa:pipewire ~/samples
-blast --script groove ~/samples         # runs sources/groove.blast first
-blast --sources ~/sets --script live    # runs ~/sets/live.blast first
+dsc                                   # default assets, default device
+dsc ~/samples                         # your own sample folder
+dsc --list-devices
+dsc --device alsa:pipewire ~/samples
+dsc --script groove ~/samples         # runs sources/groove.dsc first
+dsc --sources ~/sets --script live    # runs ~/sets/live.dsc first
 ```
 
 `--list-devices` ends a direct device's summary with `, direct`. Use the
@@ -82,10 +84,10 @@ sound server (`alsa:default`, `alsa:pipewire`, `alsa:pulse`, `alsa:jack`)
 and pick a USB interface as its sink: a direct ALSA device takes the card
 exclusively, and on snd-usb-audio a direct 128- or 256-frame two-period
 ring can run about 25% slow with no xrun (workaround: `options snd_usb_audio lowlatency=0`,
-which is machine-wide and needs root; blast-server also has
+which is machine-wide and needs root; dsc-server also has
 `period_frames = 512`).
 
-At startup BLAST prints the tracks it loaded and the output device line
+At startup Descant prints the tracks it loaded and the output device line
 (rate, channels, buffer size). Supported files: WAV, AIFF/AIFC, FLAC, MP3
 (and MP1/MP2), AAC (MP4/ADTS), ALAC, ADPCM, Sun `.au`/`.snd`, and raw PCM.
 Every file is resampled and remixed to the output format when it loads.
@@ -93,10 +95,10 @@ Every file is resampled and remixed to the output format when it loads.
 ### Rendering a script to a file: `--export`
 
 ```sh
-blast [ASSETS_DIR] --export finished.blast [out.wav] [--length 64b|90s|N] [--bits 16|24|32] [--rate HZ] [--seed N]
+dsc [ASSETS_DIR] --export finished.dsc [out.wav] [--length 64b|90s|N] [--bits 16|24|32] [--rate HZ] [--seed N]
 ```
 
-`blast --export finished.blast` plays the script without a device or a
+`dsc --export finished.dsc` plays the script without a device or a
 prompt, as fast as it can compute, and writes `finished.wav` in the working
 directory (an existing file is overwritten). The script is found like
 `--script`. Name an output with a second argument ending in `.wav`.
@@ -147,7 +149,7 @@ while a `{` is open, when the line ends with `|`, `,`, `and`, `then` or `thenif`
 ends with `\`. The whole block runs when it closes, and it becomes a single
 history entry.
 
-```blast
+```dsc
 kick {
   seq pat 1 2 3 4 in 4
   filter lo cutoff=800
@@ -165,7 +167,7 @@ creates it; if it exists, the statement updates it.
 [kind] name [from "track"] [on clock] [in N] [setting=value ...] [{ ... }] [| receiver, ...] [at N | after N [by clock]]
 ```
 
-```blast
+```dsc
 voice kick from "kick" gain=0.8     # create (kind word + new name)
 kick gain=0.5                       # update (no kind word needed)
 voice kick gain=0.5                 # also an update
@@ -200,7 +202,7 @@ The rules:
 - **Short forms.** Every setting has a one-letter form: `kick r=1.5` is
   `kick rate=1.5`. `help <kind>` shows them in brackets.
 
-```blast
+```dsc
 voice snare from "snare"; snare { seq back 2 4 }   # two statements, one line
 kick g=0.5 p=-0.3 r=0.9                             # gain, pan, rate
 ```
@@ -228,7 +230,7 @@ kick g=0.5 p=-0.3 r=0.9                             # gain, pan, rate
 of its clock, set with `in N` (default 4). Bare durations count periods,
 so with `in 4`, `over 1` means 4 beats and `decay=0.25` means one beat.
 
-```blast
+```dsc
 kick in 8          # kick's period is now 8 beats
 kick gain=0 over 1 # fades over 8 beats
 ```
@@ -265,7 +267,7 @@ Anywhere else (`let`, seq steps, melo notes, an lfo's `to`, `shape`, `phase`
 or `seed`, a mode or word setting like `loop` or `curve`) it is E208. `state` prints the setting as
 written.
 
-```blast
+```dsc
 lead { env amp attack=5ms decay=rand(50ms, 300ms) sustain=pick(0.3, 0.6) hold=pick(0.5b, 1b, 2b) release=200ms }
 lead.amp hold=rand(0.25b, 2b, 0.25b) seed=3   # steps of 0.25b; repeatable
 ```
@@ -275,7 +277,7 @@ seq step, `trig` or `melo` note; for a group, a hit of any member), or on a
 clock when you write `every`. Put the value in parentheses to add `every`,
 `by` and `over`, in that order:
 
-```blast
+```dsc
 lead.lo cutoff=rand(500, 4000, 100)                   # each hit of lead
 lead.lo cutoff=(rand(500, 4000) every 4b)             # every 4 beats of lead's clock
 lead.lo cutoff=(rand(500, 4000) every 4b over 1b)     # and slides there over a beat
@@ -316,7 +318,7 @@ lfo cycle, an `every` roll) takes the ends where they are at that moment. It
 works on parameters, env settings and lfo settings, not after `pick(...)`
 (E402).
 
-```blast
+```dsc
 lead.lo cutoff=rand(800, 3000) over 300s log     # the range glides
 lead gain=rand(0.2, 0.4) over 120s               # draws on each hit
 lead.amp decay=rand(100ms, 400ms) over 64b       # env: read at each trigger
@@ -365,7 +367,7 @@ session level follows `main`.
 
 ### Setting the tempo
 
-```blast
+```dsc
 clock main 124b       # main at 124 bpm
 clock main 500ms      # one beat every 500 ms (= 120 bpm)
 clock main 24000f     # one beat every 24000 frames (= 0.5 s at 48 kHz)
@@ -376,7 +378,7 @@ place in the bar.
 
 ### Changing tempo gradually (accelerando / ritardando)
 
-```blast
+```dsc
 clock main 140b over 8      # glide to 140 bpm over 8 periods (32 beats)
 clock main 140b over 16b    # ... over 16 beats
 clock main 90b over 10s     # ... over 10 seconds
@@ -390,7 +392,7 @@ or change the rate without over").
 
 ### Changing tempo on a beat
 
-```blast
+```dsc
 clock main 120b at 4             # on the next multiple of 4 beats (next bar in 4/4)
 clock main 100b after 2          # 2 beats from now
 clock main 128b at 16 by slow    # count the wait on another (running) clock
@@ -404,7 +406,7 @@ See [Scheduling](#14-scheduling-at-after-by-and-).
 runs from startup. A private clock (`on 93b`) starts by itself when its
 owner is playing.
 
-```blast
+```dsc
 clock slow 80b                # a named clock anyone can share
 start slow                    # new named clocks are stopped until started
 voice snare from "snare" on slow
@@ -419,7 +421,7 @@ it moves too (its seqs, LFOs and so on).
 
 ### Starting, stopping and removing clocks
 
-```blast
+```dsc
 stop main       # stop and rewind everything on main
 start main      # play everything on main from the top
 pause main      # hold everything on main in place
@@ -436,7 +438,7 @@ track at startup, named by its path without the extension
 (`assets/drums/kick.wav` becomes `"drums/kick"`). Track names are always
 quoted.
 
-```blast
+```dsc
 track "snare2" from "snare.wav"           # import (a relative path starts in the audio folder)
 track "bass" from "~/samples/bass.wav"    # absolute or ~ paths work too
 track "snare2" from "kick.wav"            # re-import: every voice playing "snare2" swaps samples
@@ -465,7 +467,7 @@ A raw file can also carry its format in its name, e.g.
 
 A **voice** plays a track (or a [buffer](#19-buffers-recording-and-resampling)), [waves](#18-waves-oscillators), or both. Its `from` is optional when its block holds a wave.
 
-```blast
+```dsc
 voice kick from "kick"                    # create
 voice hat from "shaker" gain=0.4 pan=0.3  # create with settings
 voice pad from "pad" on slow in 8         # on a clock, with an 8-beat period
@@ -495,7 +497,7 @@ start kick                                # play it once from its start point
 | `intonation` | `i` | 0..1 | 1 | no | 1 keeps the instances identical; lower values detune, spread, soften and delay each one. |
 | `tuning` | `y` | a tuning's name, or `none` | none | no | The [tuning](#tunings) `melo` plays degrees of. `none` takes it away. A voice without one uses its group's. |
 
-```blast
+```dsc
 kick rate=-1                       # backwards
 kick pitch=1.5                     # up by a 3:2 ratio (a fifth), same speed
 kick pitch=7st                     # up seven semitones (a fifth)
@@ -525,7 +527,7 @@ head of a track or buffer voice; `pitch`/`stretch` (grains, spectral) read
 the source themselves. `state` prints `resample=cubic` when it isn't the
 default.
 
-```blast
+```dsc
 voice shaker from "shaker" loop=forward rate=3 resample=cubic
 shaker resample=iir                # band-limited from the next hit
 ```
@@ -544,7 +546,7 @@ hit, `kick gain=(rand(0.5, 1) every 1b over 0.25b)` on the beat.
 A **group** holds voices that start, stop and share a clock together. A
 group can own seqs, LFOs, envelopes and effects, and has its own `gain`.
 
-```blast
+```dsc
 group drums { kick; hat }               # put existing voices in a group
 group drums {                           # or declare voices inside it
   voice snare from "snare"
@@ -570,7 +572,7 @@ A group's `tuning` reaches the members that have no `tuning` of their own
 
 ### Editing membership
 
-```blast
+```dsc
 group drums { hat }    # add a voice; a voice in another group moves here
 ungroup drums.hat      # take one member out (it stays on the clock it was hearing)
 ungroup drums          # dissolve the group; the members stay
@@ -593,7 +595,7 @@ A **seq** is a list of positions on a clock. Each position sends a "bang".
 By itself a seq makes no sound: its owner, or its [pipe](#10-pipes-trig-and-melo),
 decides what each bang plays.
 
-```blast
+```dsc
 kick { seq pat 1 2 3 4 in 4 }          # kick.pat: four on the floor, cycle of 4 beats
 kick { seq pat 1 2 3 4 in 4 | trig }   # the same, with an explicit pipe
 snare { seq back 2 4 }                  # `in` defaults to the owner's period (4)
@@ -619,7 +621,7 @@ Steps count **from 1**, in beats: with `in 4`, the positions are 1 up to
 | `2~0.05` | Lands up to 0.05 beat early or late. |
 | `1..16%70~0.02` | Marks on a range apply to every step in it. |
 
-```blast
+```dsc
 shk { seq s 1..16%70~0.02 in 16 }   # 16 steps, each 70% likely, a little loose
 ```
 
@@ -633,7 +635,7 @@ wrapping within the cycle (a negative N moves earlier). Without `grid=`, a slot
 is a beat, so `rot=1` moves every step one beat later. A step must be inside
 the grid: `step 17 is outside the grid of 16`.
 
-```blast
+```dsc
 hat { seq e 1 5 9 13 grid=16 in 4 }          # beats 1, 2, 3 and 4 (sixteenth slots)
 hat { seq off 3 7 11 15 grid=16 in 4 }       # the "and" of every beat
 hat.e rot=2                                   # every step two slots later
@@ -663,7 +665,7 @@ steps as written, with `grid=` and `rot=` when they are set.
 Use either `jitter`, or `late`/`early`, not both. For seq settings, a bare
 number counts **beats**; `10ms` or `480f` count time.
 
-```blast
+```dsc
 kick.pat seed=7 chance=70        # the same 70% pattern every cycle
 snare { seq back 2 4~0.05 late=0.03 in 4 | trig }   # lazy backbeat
 kick.pat late=10ms
@@ -672,7 +674,7 @@ kick.pat chance=100 over 4       # bring every step back gradually
 
 ### Euclidean rhythms
 
-```blast
+```dsc
 rim { seq euc steps=3 grid=8 in 8 | trig }   # 3 steps spread over 8 slots (tresillo)
 rim.euc steps=5 rot=2                        # 5 over 8, rotated two slots later
 ```
@@ -681,7 +683,7 @@ rim.euc steps=5 rot=2                        # 5 over 8, rotated two slots later
 
 Restating a seq changes it without restarting it:
 
-```blast
+```dsc
 kick.pat 1 3          # new steps (replaces the old list)
 kick.pat 1..4
 kick.pat in 8         # new cycle length
@@ -690,7 +692,7 @@ kick.pat on slow      # move just this seq to another clock
 
 ### Controlling a seq
 
-```blast
+```dsc
 pause kick.pat     # stop firing (the voice rings out), keep the position
 resume kick.pat    # carry on from where it paused
 stop kick.pat      # stop firing and rewind
@@ -711,7 +713,7 @@ receivers with commas.
 | `trig VOICE_OR_GROUP` | Restart that voice, or every member of that group. |
 | `melo VOICE n n n ...` | On each bang, set the voice's pitch to the next note in the list (MIDI note numbers, 60 = no shift) and play it. The list wraps around. Values run from -1024 to 1024, fractions too. On a voice with a [tuning](#tunings) the numbers are scale degrees instead: 0 is the root, negative goes below it, `3.5` is halfway between degrees 3 and 4. |
 
-```blast
+```dsc
 kick { seq pat 1 2 3 4 in 4 | trig }       # restart kick
 kick.pat | trig snare                      # restating only the pipe replaces it
 kick.pat | trig, melo bass 36 36 43 41     # fan-out: kick plays, AND bass plays a riff
@@ -738,7 +740,7 @@ On an untuned voice a note is `note - 60` semitones, and the voice's pitch range
 (+-48 semitones) clamps it: `melo bass 0` plays at -48, and `melo bass 200` at
 +48.
 
-```blast
+```dsc
 lead { seq s 1..16%70 in 16 | melo lead 71 73 74 76 78 order=random }
 lead.s | melo lead 71 73 74 76 78 order=urn          # each note once per pass, then refill
 lead.s | melo lead 71 73 74 76 78 order=walk         # a step up or down the list
@@ -754,7 +756,7 @@ A **packet** bundles seqs that share one pipe. `on` and `in` on the packet
 become the defaults for its seqs. Actions on the packet act on all of its
 seqs.
 
-```blast
+```dsc
 packet fills {
   seq a 4 4.5 in 4
   seq b 2.75 4.25 in 8
@@ -775,7 +777,7 @@ A packet can also live in a voice's or group's block, like a seq.
 at once. Each setting can have its own `over`. A bare number counts
 periods; `b` counts beats; you can also use time.
 
-```blast
+```dsc
 kick gain=0 over 2                        # fade out over 2 periods
 kick gain=1 over 1b                       # fade in over one beat
 kick rate=2 over 1                        # speed up over a period
@@ -850,7 +852,7 @@ Actions take one or more names separated by spaces, or `all`.
 | `ungroup` | a group, or `group.member`, `all` | A member goes back to the session level; a whole group dissolves and keeps its members. |
 | `rescan` | nothing | Import files that are new in the audio folder. |
 
-```blast
+```dsc
 start kick hat           # several at once
 stop all
 start drums
@@ -891,7 +893,7 @@ the line with:
 The beats are counted on the clock of the line's first target (for a
 `clock` statement, on that clock itself).
 
-```blast
+```dsc
 start kick at 4                       # on the next bar (in 4)
 start rim after 2 by main
 start lead at 16 by main              # on main's next 16-beat boundary
@@ -986,7 +988,7 @@ start pulse and stop hat at 4 by main
   only the statement that names it; the rest of the chain still runs).
 - A line with `then`s counts every waiting piece against the table (E601).
 
-```blast
+```dsc
 clock main 128b and hat on main                    # retime and move hat in one instant
 snare gain=0 over 2b then stop snare               # fade, then stop
 kick gain=0 over 4b thenif start lead              # lead only if the fade ran its course
@@ -1001,7 +1003,7 @@ snare gain=0 over 1b then wait 2b then snare gain=1
 An **lfo** is owned by a voice or group. It adds a wave to one parameter
 (the parameter's base value doesn't change).
 
-```blast
+```dsc
 kick { lfo wob to=pan depth=0.8 freq=2 }               # pan swings ±0.8, one cycle per 2 periods
 kick { lfo vib to=pitch depth=0.5 freq=5hz }           # vibrato: ±0.5 semitone at 5 Hz
 drums { lfo swell to=gain depth=0.5 offset=0.5 freq=8b }  # group gain moves 0..1 over 8 beats
@@ -1040,7 +1042,7 @@ plain value (`kick.wob depth=0.5 over 2b`) makes it fixed again and glides from
 the value it has now; a random value that replaces a plain one starts at the
 next cycle. `state` prints the setting as written.
 
-```blast
+```dsc
 kick.wob depth=0.3 over 4       # glide the depth
 kick.wob freq=5hz shape=tri
 kick.wob freq=4b shape=square phase=0.25
@@ -1063,7 +1065,7 @@ An **env** is owned by a voice or group. It fires every time its owner is trigge
 (a `start`, a seq step, a `trig`, a `melo` note) and shapes one parameter.
 On `gain` it multiplies; on any other target it adds `depth × level`.
 
-```blast
+```dsc
 kick { env amp attack=5ms decay=200ms sustain=0 }              # a percussive gain envelope
 kick { env pe to=pitch depth=12 decay=50ms sustain=0 }          # pitch drop: +12 st falling to 0
 snare { env gate decay=0.25 sustain=0.3 hold=0.5 release=100ms } # ADSR with a timed hold
@@ -1095,12 +1097,12 @@ once). `attack`, `decay`, `sustain`, `hold`, `release` and `depth` take
 setting once, and the running envelope keeps what it drew; an edit takes
 effect from the next trigger. A random `hold` gives random note lengths.
 
-```blast
+```dsc
 lead { env amp attack=5ms decay=50ms sustain=0.6 hold=pick(0.5b, 1b, 2b) release=200ms }
 lead.amp decay=rand(50ms, 300ms, 50ms) seed=3
 ```
 
-```blast
+```dsc
 kick.amp decay=400ms curve=lin
 snare.gate hold=retrigger
 pause kick.amp     # hold the current level
@@ -1117,7 +1119,7 @@ Effects belong to a voice or group and run **in the order you write
 them**. Each one is named, so you can edit it later as `owner.NAME`. An effect
 that a waiting line makes goes after the ones that are there when the line runs.
 
-```blast
+```dsc
 kick { filter lo type=lp cutoff=800 q=2 }
 kick { drive dirt amount=24 mix=0.5 }
 kick { crush bit bits=6 down=4 mix=0.7 }
@@ -1170,7 +1172,7 @@ level of pink noise (an automatic make-up), so 1 kHz is not exactly 0 dB;
 `gain` trims after it. Lower `phon` means a stronger correction: it is the
 level you listen at, not an output level.
 
-```blast
+```dsc
 pads { loud ear }                            # 60 phon, boosts capped at +6 dB
 pads { loud ear phon=40 max=18db }           # quieter listening: more bass
 pads.ear amount=0.5 over 8                   # half the correction, gliding in
@@ -1200,7 +1202,7 @@ A feed-forward compressor. By itself it listens to its own input; with
 pump. It lowers the level of everything it is on (all channels together)
 whenever the key is above `thresh`.
 
-```blast
+```dsc
 group pads { comp c thresh=-24db ratio=4 attack=5ms release=200ms sidechain=kick }
 voice bass { comp c thresh=-18db ratio=3 }        # compresses itself
 pads.c sidechain=none                              # back to its own input
@@ -1256,7 +1258,7 @@ can't target them. Everything else glides and can be modulated.
 
 LFOs and envelopes reach effect parameters as `FX.PARAM`:
 
-```blast
+```dsc
 kick { lfo sweep to=lo.cutoff depth=2 freq=8b }
 kick { env fenv to=lo.cutoff depth=3 decay=100ms sustain=0 }
 ```
@@ -1266,7 +1268,7 @@ removed too (warning W102).
 
 ### Bypassing
 
-```blast
+```dsc
 stop kick.dirt      # bypass and clear its memory
 start kick.dirt     # back in, from a clean state
 pause kick.bit      # bypass, keep its memory
@@ -1284,7 +1286,7 @@ voice's block (up to 8 per voice). A voice that holds only waves needs no
 `pan`, `pitch`, `rate`, effects, lfos, envs, seqs, `trig`, `melo`, `choir`,
 groups, buffers that record it, `--export`.
 
-```blast
+```dsc
 voice organ {
   wave s1 shape=sine freq=220
   wave s2 shape=sine freq=a4          # a note name: 440 Hz
@@ -1321,7 +1323,7 @@ frequency: `pitch=2` or `pitch=12st` is an octave up. `melo` sets the pitch,
 so a melody plays on a synth voice with no new syntax (60 is the note as
 written; 72 is an octave up):
 
-```blast
+```dsc
 voice bass gain=0.5 {
   wave b shape=saw freq=a1
   filter lo type=lp cutoff=500
@@ -1341,7 +1343,7 @@ LFOs and envelopes reach a wave's `freq`, `gain`, `pw`, `index` and `ratio`
 as `NAME.PARAM`. `freq` and `ratio` move in octaves (an lfo `depth=1` is one
 octave); `index` adds; an env on `gain` multiplies, as on a voice.
 
-```blast
+```dsc
 organ { lfo wob to=s3.freq depth=0.05 freq=5hz }
 organ { env pluck to=s1.gain decay=300ms sustain=0 }
 ```
@@ -1355,7 +1357,7 @@ One wave can phase-modulate another. `fm=NAME` makes the wave NAME (of the
 same voice, made earlier) the modulator of this one, the carrier; `index` is
 the depth in radians. A wave used only as a modulator is not heard: `out=no`.
 
-```blast
+```dsc
 voice bell { wave m ratio=3.5 out=no; wave c fm=m index=4 }
 bell.c index=0 over 2        # the bell's brightness dies away
 bell.c fm=none               # the carrier plays plain again
@@ -1379,7 +1381,7 @@ times its `index`, and each modulator's own `gain` sets its share.
 `fm=a+b` replaces the whole set, `fm=none` clears it, and a name twice is
 E402. Any wave in the set that would loop back is E412.
 
-```blast
+```dsc
 voice ep { wave a ratio=1 out=no; wave b ratio=14 out=no gain=0.3; wave c fm=a+b index=2 fb=0.5 }
 ```
 
@@ -1409,7 +1411,7 @@ nature.
 
 ### Starting, stopping, removing
 
-```blast
+```dsc
 stop organ.s1      # silence it and put its phase back
 start organ.s1
 pause organ.s2     # silence it, keep its phase
@@ -1437,7 +1439,7 @@ each level halves that. The reader picks the level for the pitch it plays
 (fading into the next over the top tenth of each level's range), so no
 partial passes 90 % of Nyquist.
 
-```blast
+```dsc
 voice pad gain=0.35 {
   wave t shape=table from="pad" slices=8 freq=110 pos=0
 }
@@ -1499,7 +1501,7 @@ A **buffer** is memory that records audio. Voices can play a buffer, even
 while it is still recording. Optionally, each finished take can be written
 to a WAV file or turned into a track.
 
-```blast
+```dsc
 buffer take from=out length=4b on main      # 4 beats of main's output
 start take at 4                             # record on the next bar
 voice re from take                          # a voice that plays the buffer
@@ -1519,7 +1521,7 @@ re { seq b 1 3 in 4 | trig }
 
 `on CLOCK` (a clock name) sets the clock that `b` lengths count on.
 
-```blast
+```dsc
 buffer loopy from=kick length=2s loop=yes live=yes bits=16   # a live looping sampler of kick
 start loopy
 voice re2 from loopy rate=0.5 loop=forward                   # half-speed playback of it
@@ -1540,7 +1542,7 @@ remove loopy
 - When a file or track is written, a `buf` notice is printed (for example
   `buf take: wrote take.wav (0:42, 8.1 MB)`).
 - Takes that are still running when you quit are written out first.
-- BLAST only opens an output stream, so there is no microphone or line
+- Descant only opens an output stream, so there is no microphone or line
   input.
 
 ---
@@ -1552,7 +1554,7 @@ root. Give one to a voice (or a group) with `tuning=NAME`, and `melo` plays
 its **scale degrees** instead of MIDI notes. Several tunings can sound at
 once, and a tuning can glide into another, carrying the notes sounding on it.
 
-```blast
+```dsc
 tuning t19 edo=19                               # 19 equal steps of the octave
 tuning ji ratios="9/8 5/4 4/3 3/2 5/3 15/8"     # just intonation
 tuning bp edo=13 period=3                       # Bohlen-Pierce: 13 steps of 3/1
@@ -1595,8 +1597,8 @@ freq=` stay 12-EDO; a wave on a tuned voice follows the voice's pitch.
 A **vis** is a picture on the screen. It is made from the images folder, as a
 voice is made from a track, and takes the same actions.
 
-```blast
-images from "~/pics"              # the images folder (or: blast --images ~/pics)
+```dsc
+images from "~/pics"              # the images folder (or: dsc --images ~/pics)
 images                            # list what is in it
 vis logo from "logo"              # ~/pics/logo.png: a standalone image
 vis sky from "space" on c in 8    # ~/pics/space/: a collection
@@ -1633,7 +1635,7 @@ remove sky
 `morph` makes the images of a collection turn into each other, in order and
 round again, on the beats of the clock the vis is on.
 
-```blast
+```dsc
 morph sky                                       # a change every period that takes 1b
 morph sky every=2b over=1b                      # a change every 2 beats that takes 1
 morph sky every=2b over=1b pattern=wipe glitch=0.3
@@ -1671,7 +1673,7 @@ remove sky.morph                                # stays on the image that shows
 
 ## 20. Variables: `let`
 
-```blast
+```dsc
 let bpm = 96
 let tempo = 96b
 let half = ($bpm / 2)
@@ -1694,11 +1696,13 @@ kick gain=0 over $fade
 
 ## 21. Scripts: `source`, `check`, `--script`
 
-A script is a text file of statements, saved as `NAME.blast` in the
-sources folder (default `sources/`, or set it with `--sources`).
+A script is a text file of statements, saved as `NAME.dsc` in the
+sources folder (default `sources/`, or set it with `--sources`). Older
+scripts named `NAME.blast` (Descant was called BLAST) still work; if both
+exist, `NAME.dsc` runs.
 
-```blast
-# sources/groove.blast
+```dsc
+# sources/groove.dsc
 clock main 124b
 voice kick from "kick"
 kick { seq pat 1 2 3 4 in 4 | trig }
@@ -1709,14 +1713,14 @@ group drums { kick; hat }
 
 | Command | Does |
 |---|---|
-| `source groove` | Run `sources/groove.blast`. |
-| `source "path/to/file.blast"` | Run a file by path (quoted). |
+| `source groove` | Run `sources/groove.dsc`. |
+| `source "path/to/file.dsc"` | Run a file by path (quoted). |
 | `source groove read` | Print the file without running it. |
-| `source groove history` | Add the file's statements to your history (Up arrow) without running them, so you can step through and fire them one at a time. Prints `history: 6 statements from groove.blast`. |
+| `source groove history` | Add the file's statements to your history (Up arrow) without running them, so you can step through and fire them one at a time. Prints `history: 6 statements from groove.dsc`. |
 | `source groove stop` | Cancel a running timed script: its unsent lines and waiting entries go; nothing is stopped. |
 | `end groove` | End a running timed script as its own `end` would (stops what it started). |
 | `check groove` | Check the whole file against the current session; nothing changes. Prints `ok` or every error. |
-| `blast --script groove` | Run it at startup, before the prompt. |
+| `dsc --script groove` | Run it at startup, before the prompt. |
 
 How a script runs:
 
@@ -1736,8 +1740,8 @@ and the lines after it run D later. Waits add up (the script has a cursor).
 A bare number is beats of `main`, `by CLOCK` counts another clock, and
 `500ms`, `2s` are clock time at that clock's rate.
 
-```blast
-# sources/build.blast
+```dsc
+# sources/build.dsc
 start kick
 wait 16
 start hat
@@ -1771,13 +1775,13 @@ drums gain=0 over 8 then end
 - A script with no lone wait and no `end` runs exactly as described above.
 
 ```text
-src/broken.blast:1:16: E301 unknown track 'nope'
+src/broken.dsc:1:16: E301 unknown track 'nope'
 ```
 
 ### Saving the session as a script
 
-```blast
-state to snapshot      # writes sources/snapshot.blast
+```dsc
+state to snapshot      # writes sources/snapshot.dsc
 source snapshot        # rebuilds it later (on a fresh session)
 ```
 
@@ -1789,11 +1793,11 @@ source snapshot        # rebuilds it later (on a fresh session)
 |---|---|
 | `state` | Print the whole session as a script. |
 | `state kick` / `state drums` / `state take` | Print one object (with what it owns). |
-| `state to NAME` | Write the session to `sources/NAME.blast`. |
+| `state to NAME` | Write the session to `sources/NAME.dsc`. |
 | `help` | List the kinds, actions and script words. |
 | `help KIND` / `help ACTION` / `help WORD` | One page: `help voice`, `help seq`, `help lfo`, `help start`, `help source`. `help gain` tells you which kinds have that setting. |
 | `clear` | Clear the terminal window. |
-| `quit` | Leave BLAST. Ctrl-C twice on an empty prompt does the same. |
+| `quit` | Leave Descant. Ctrl-C twice on an empty prompt does the same. |
 
 While timed scripts run, `state` ends with a comment line, `# scripts: demo  line 12, next wait 4 by main; ...`.
 
@@ -1818,24 +1822,24 @@ hat { seq off 1.5 2.5 3.5 4.5%40 }
 
 - Every line you run is saved, and survives restarts. A multi-line block
   is saved as one entry. Empty lines and immediate repeats aren't saved.
-- The history file is `$XDG_STATE_HOME/blast/history`, or
-  `~/.local/state/blast/history` if `XDG_STATE_HOME` isn't set. It keeps
+- The history file is `$XDG_STATE_HOME/descant/history`, or
+  `~/.local/state/descant/history` if `XDG_STATE_HOME` isn't set. It keeps
   the last 1000 entries, one per line (multi-line entries are stored with
-  `\n` escapes). To see your full history outside BLAST:
+  `\n` escapes). To see your full history outside Descant:
 
   ```sh
-  cat ~/.local/state/blast/history
-  tail -n 50 ~/.local/state/blast/history
+  cat ~/.local/state/descant/history
+  tail -n 50 ~/.local/state/descant/history
   ```
 
-- Inside BLAST, press **Up/Down** to browse, and **Ctrl-R** to search (see
+- Inside Descant, press **Up/Down** to browse, and **Ctrl-R** to search (see
   [the prompt](#2-the-prompt-keys-history-completion)).
 - `source NAME history` loads a script's statements into history without
   running them, which is handy for a prepared set you want to play line
   by line.
 - `--agent` mode has no history.
 
-BLAST has no command that prints the history inside the session; use Ctrl-R
+Descant has no command that prints the history inside the session; use Ctrl-R
 or the file above.
 
 ---
