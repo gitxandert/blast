@@ -1,14 +1,43 @@
 //! The per-frame mix (README §3.4).
 
-use crate::audio_processing::commands::{ProcOwner, TempoOwner};
+use crate::audio_processing::commands::{GroupId, ProcOwner, TempoOwner};
 use crate::audio_processing::dsc_time::dsc_time::clock;
 use crate::audio_processing::dsc_time::sample_rate;
+use crate::audio_processing::engine::arena::Arena;
 use crate::audio_processing::engine::buffer::{BufSource, BufferSlot};
-use crate::audio_processing::engine::fx::FxCtx;
+use crate::audio_processing::engine::fx::{FxChain, FxCtx};
+use crate::audio_processing::engine::group::{inward, outward, voices_in};
 use crate::audio_processing::engine::shift::ColdBudget;
 use crate::audio_processing::engine::{
-    Conductor, Event, Garbage, group_running, retire_into, voice_is_running, voice_running,
+    Conductor, Event, Garbage, Group, MAX_VOICE_CHANNELS, group_running, retire_into,
+    voice_is_running, voice_running,
 };
+
+// a voice in a group that is being unmuted has gone quiet below this
+const QUIET: f32 = 1e-3;
+
+// where a playing voice mixes: a grouped one into its group's bus (the
+// group's chain and gain come after all its members)
+fn mix_of<'a>(
+    group: Option<GroupId>,
+    bus: &'a mut [f32],
+    frame: &'a mut [f32],
+    width: usize,
+) -> &'a mut [f32] {
+    match group {
+        Some(g) => &mut bus[g.index() * width..(g.index() + 1) * width],
+        None => frame,
+    }
+}
+
+fn loud(frame: &[f32]) -> bool {
+    frame.iter().any(|x| x.abs() > QUIET)
+}
+
+// how much of its members' sends a group lets through, with those around it
+fn group_mute(groups: &Arena<Group>, group: Option<GroupId>) -> f32 {
+    outward(groups, group).fold(1.0, |level, (_, g)| level * g.mute.level())
+}
 
 // writes one frame to the buffer in `slot`, if it is recording; a take that
 // the frame filled is reported
@@ -51,6 +80,54 @@ fn mean(frame: &[f32]) -> f32 {
     frame.iter().sum::<f32>() / frame.len().max(1) as f32
 }
 
+// `dest - before`: what was just added to it
+fn added(dest: &[f32], before: &[f32; MAX_VOICE_CHANNELS]) -> [f32; MAX_VOICE_CHANNELS] {
+    let mut out = [0.0; MAX_VOICE_CHANNELS];
+    for ((o, d), b) in out.iter_mut().zip(dest).zip(before) {
+        *o = d - b;
+    }
+    out
+}
+
+// adds a voice's frame, before (`pre`) or after its effects, to the bus of
+// every group it sends to that runs (whose bus was cleared for this frame)
+fn send(
+    bus: &mut [f32],
+    groups: &Arena<Group>,
+    fx: &FxChain,
+    (pre, post): (&[f32], &[f32]),
+    heard: f32,
+) {
+    let width = post.len();
+    for s in fx.sends() {
+        let level = s.level * heard;
+        if level == 0.0 || !group_running(groups, GroupId(s.group as u32)) {
+            continue;
+        }
+        let from = if s.pre { pre } else { post };
+        let to = &mut bus[s.group * width..(s.group + 1) * width];
+        for (o, x) in to.iter_mut().zip(from) {
+            *o += level * x;
+        }
+    }
+}
+
+// a frame of a muted voice, or of one that is fading out or in
+fn scale(frame: &mut [f32], by: f32) {
+    for s in frame {
+        *s *= by;
+    }
+}
+
+// the first channels of a frame
+fn head(frame: &[f32]) -> [f32; MAX_VOICE_CHANNELS] {
+    let mut out = [0.0; MAX_VOICE_CHANNELS];
+    for (o, s) in out.iter_mut().zip(frame) {
+        *o = *s;
+    }
+    out
+}
+
 // `tap` over the fields it needs, so the render loop can call it while
 // other arenas are borrowed
 macro_rules! tap {
@@ -74,8 +151,8 @@ impl Conductor {
     /// full scale ±1.0. Never allocates or frees. Retries parked garbage
     /// first, and reports leaked garbage at the end.
     ///
-    /// Every frame runs, in order: (1) every process whose owner is
-    /// playing, (2) every scheduled line that is due, (3) every tempo whose
+    /// Every frame runs, in order: (1) every scheduled line that is due,
+    /// (2) every process whose owner is playing, (3) every tempo whose
     /// owner is playing (contexts always), (4) the pending shifter hits of every
     /// playing voice, then its mix, (5) their `advance`, (6) the clock.
     pub fn render(&mut self, out: &mut [f32], channels: usize) {
@@ -102,16 +179,19 @@ impl Conductor {
         for frame in &mut frames {
             frame.fill(0.0);
             self.retune();
-            self.run_processes();
-            // before the tempos tick, so a scheduled `start` sounds on the
-            // frame it is due
+            // before the seqs, so one started (or edited) on a beat plays the
+            // step on that beat, and before the tempos tick, so a scheduled
+            // `start` sounds on the frame it is due
             self.fire_due();
+            self.halt_if_ended();
+            self.run_processes();
             self.tick_tempos();
 
             // each running group's bus starts silent
-            for (i, group) in self.groups.iter() {
-                if group.state.active {
+            for (i, _) in self.groups.iter() {
+                if group_running(&self.groups, GroupId(i as u32)) {
                     self.bus[i * width..(i + 1) * width].fill(0.0);
+                    self.bus_at[i] = self.frame + 1;
                 }
             }
 
@@ -122,8 +202,92 @@ impl Conductor {
             }
             let ctx = FxCtx::new(sr, &self.keys, voice_slots);
 
+            // a group unmuted on a beat: the notes on it are heard (and sent)
+            // whole, if nothing else sounds in it that would jump
+            for i in 0..self.groups.capacity() {
+                let Some(group) = self.groups.get(i) else {
+                    continue;
+                };
+                if !group.mute.moving() || group.mute.on() {
+                    continue;
+                }
+                let g = GroupId(i as u32);
+                if inward(&self.groups, g).any(|x| x.fx.rings()) {
+                    continue;
+                }
+                let (mut fresh, mut carries) = (false, false);
+                for m in voices_in(&self.groups, g) {
+                    let Some(voice) = self.voices.get(m.index()) else {
+                        continue;
+                    };
+                    let running = voice_is_running(voice, &self.groups);
+                    if running && voice.has_new_note() {
+                        fresh = true;
+                        carries |= voice.overlaps();
+                    } else {
+                        carries |=
+                            !running && voice.fx.rings() || voice.hidden || loud(&voice.last);
+                    }
+                }
+                if fresh
+                    && !carries
+                    && let Some(group) = self.groups.get_mut(i)
+                {
+                    group.mute.land();
+                }
+            }
+
             for (i, voice) in self.voices.iter_mut() {
                 if !voice_is_running(voice, &self.groups) {
+                    // stopped, but its echoes ring: the chain runs on over
+                    // silence, and mixes where the voice did
+                    if voice.fx.rings() {
+                        self.fx_scratch.fill(0.0);
+                        let ctx = ctx.at_beat(
+                            self.tempos
+                                .get(voice.state.tempo.index())
+                                .map(|t| t.state.interval),
+                        );
+                        voice.fx.ring(&mut self.fx_scratch, &ctx);
+                        let heard = voice.mute.level() * group_mute(&self.groups, voice.group);
+                        send(
+                            &mut self.bus,
+                            &self.groups,
+                            &voice.fx,
+                            (&[], &self.fx_scratch),
+                            heard,
+                        );
+                        if voice.mute.active() {
+                            scale(&mut self.fx_scratch, voice.mute.level());
+                        }
+                        let dest: &mut [f32] = match voice.group {
+                            Some(g) => {
+                                let i = g.index();
+                                let bus = &mut self.bus[i * width..(i + 1) * width];
+                                // a group that isn't running clears its bus
+                                // when a member first needs it
+                                if self.bus_at[i] != self.frame + 1 {
+                                    bus.fill(0.0);
+                                    self.bus_at[i] = self.frame + 1;
+                                }
+                                bus
+                            }
+                            None => &mut *frame,
+                        };
+                        for (o, s) in dest.iter_mut().zip(&self.fx_scratch) {
+                            *o += s;
+                        }
+                        voice.last = head(&self.fx_scratch);
+                        if self.any_key && self.is_key[i] {
+                            self.keys_next[i] = mean(&self.fx_scratch);
+                        }
+                        for &slot in &voice.taps {
+                            tap!(self, slot, &self.fx_scratch);
+                        }
+                        continue;
+                    }
+                    voice.last = [0.0; MAX_VOICE_CHANNELS];
+                    voice.hidden = false;
                     // a buffer recording a voice that isn't playing records
                     // the silence: time passes in the take
                     if !voice.taps.is_empty() {
@@ -138,22 +302,54 @@ impl Conductor {
                 // hits since the last frame (seqs, `start`, a changed
                 // setting) get their shifter state before the voice sounds
                 voice.resolve_hits(&mut budget);
-                // a grouped voice mixes into its group's bus; the group's
-                // chain and gain come after all its members
-                let dest: &mut [f32] = match voice.group {
-                    Some(g) => &mut self.bus[g.index() * width..(g.index() + 1) * width],
-                    None => &mut *frame,
-                };
                 let keyed = self.any_key && self.is_key[i];
-                if !voice.fx.is_empty() || !voice.taps.is_empty() || keyed {
+                let group_muted = outward(&self.groups, voice.group).any(|(_, g)| g.mute.on());
+                if voice.new_note() {
+                    voice.fx.note();
+                    // what sounded is over, unless it overlaps: a mute or
+                    // an unmute on the beat has this note whole
+                    let overlaps = voice.overlaps();
+                    if !overlaps {
+                        voice.mute.land();
+                    }
+                    voice.hushed = group_muted && !overlaps;
+                } else {
+                    voice.hushed &= group_muted;
+                }
+                let muted = voice.mute.active() || voice.hushed;
+                if !voice.fx.is_empty() || !voice.taps.is_empty() || keyed || muted {
                     // a voice with effects, a buffer recording it or a comp
                     // listening to it renders alone, runs its chain, is
                     // tapped (after its effects, pan and gain, before its
                     // group), and then mixes in
                     self.fx_scratch.fill(0.0);
                     voice.render_frame(&mut self.fx_scratch, &self.blep, self.frame);
-                    if !voice.fx.is_empty() {
+                    let before = match voice.fx.has_sends() {
+                        true => head(&self.fx_scratch),
+                        false => [0.0; MAX_VOICE_CHANNELS],
+                    };
+                    if voice.fx.has_line() {
+                        let beat = self.tempos.get(voice.state.tempo.index());
+                        let ctx = ctx.at_beat(beat.map(|t| t.state.interval));
                         voice.fx.process(&mut self.fx_scratch, &ctx);
+                    } else if !voice.fx.is_empty() {
+                        voice.fx.process(&mut self.fx_scratch, &ctx);
+                    }
+                    if voice.fx.has_sends() {
+                        let heard = match voice.hushed {
+                            true => 0.0,
+                            false => voice.mute.level() * group_mute(&self.groups, voice.group),
+                        };
+                        send(
+                            &mut self.bus,
+                            &self.groups,
+                            &voice.fx,
+                            (&before, &self.fx_scratch),
+                            heard,
+                        );
+                    }
+                    if voice.mute.active() {
+                        scale(&mut self.fx_scratch, voice.mute.level());
                     }
                     for &slot in &voice.taps {
                         tap!(self, slot, &self.fx_scratch);
@@ -161,20 +357,41 @@ impl Conductor {
                     if keyed {
                         self.keys_next[i] = mean(&self.fx_scratch);
                     }
+                    voice.hidden = voice.hushed && loud(&self.fx_scratch);
+                    if voice.hushed {
+                        self.fx_scratch.fill(0.0);
+                    }
+                    let dest = mix_of(voice.group, &mut self.bus, frame, width);
                     for (o, s) in dest.iter_mut().zip(&self.fx_scratch) {
                         *o += s;
                     }
+                    voice.last = head(&self.fx_scratch);
                 } else {
+                    let dest = mix_of(voice.group, &mut self.bus, frame, width);
+                    // straight into the mix, and what it added is noted
+                    let before = head(dest);
                     voice.render_frame(dest, &self.blep, self.frame);
+                    voice.last = added(dest, &before);
+                    voice.hidden = false;
                 }
                 if self.any_key && self.is_key[half + i] {
                     self.keys_next[half + i] = voice.pre_key;
                 }
             }
 
-            // then each group's bus: its chain, its gain, into the output
-            for (i, group) in self.groups.iter_mut() {
-                if !group.state.active {
+            // then each group's bus: its chain, its gain, into the output, or
+            // into the bus of the group it is in, which comes after it
+            for k in 0..self.bus_order.len() {
+                let i = self.bus_order[k] as usize;
+                let active = group_running(&self.groups, GroupId(i as u32));
+                let Some(group) = self.groups.get_mut(i) else {
+                    continue;
+                };
+                // a stopped group still renders while a member rings (which
+                // cleared the bus), it rings itself, or a fade is in it
+                let cleared = self.bus_at[i] == self.frame + 1;
+                if !(active || cleared || group.fx.rings() || self.fades[i].active()) {
+                    group.last = [0.0; MAX_VOICE_CHANNELS];
                     // as for a voice: a stopped group records silence
                     if !group.taps.is_empty() {
                         self.fx_scratch.fill(0.0);
@@ -185,18 +402,34 @@ impl Conductor {
                     continue;
                 }
                 let bus = &mut self.bus[i * width..(i + 1) * width];
+                if !cleared {
+                    bus.fill(0.0);
+                }
+                self.fades[i].mix(bus);
                 let key = voice_slots + i;
                 if self.any_key && self.is_key[half + key] {
                     self.keys_next[half + key] = mean(bus);
                 }
                 if !group.fx.is_empty() {
-                    group.fx.process(bus, &ctx);
+                    let ctx = ctx.at_beat(
+                        self.tempos
+                            .get(group.state.tempo.index())
+                            .map(|t| t.state.interval),
+                    );
+                    match active {
+                        true => group.fx.process(bus, &ctx),
+                        false => group.fx.ring(bus, &ctx),
+                    }
                 }
-                let gain = group.state.gain;
+                let gain = group.frame_gain(active);
                 if self.any_key && self.is_key[key] {
                     self.keys_next[key] = mean(bus) * gain;
                 }
-                if group.taps.is_empty() {
+                for (l, s) in group.last.iter_mut().zip(bus.iter()) {
+                    *l = s * gain;
+                }
+                let parent = group.parent.map(GroupId::index);
+                if group.taps.is_empty() && parent.is_none() {
                     for (o, s) in frame.iter_mut().zip(bus.iter()) {
                         *o += s * gain;
                     }
@@ -208,11 +441,25 @@ impl Conductor {
                     for &slot in &group.taps {
                         tap!(self, slot, &self.fx_scratch);
                     }
-                    for (o, m) in frame.iter_mut().zip(self.fx_scratch.iter()) {
+                    let dest: &mut [f32] = match parent {
+                        Some(p) => {
+                            let bus = &mut self.bus[p * width..(p + 1) * width];
+                            // as for a voice that rings in it
+                            if self.bus_at[p] != self.frame + 1 {
+                                bus.fill(0.0);
+                                self.bus_at[p] = self.frame + 1;
+                            }
+                            bus
+                        }
+                        None => &mut *frame,
+                    };
+                    for (o, m) in dest.iter_mut().zip(self.fx_scratch.iter()) {
                         *o += m;
                     }
                 }
             }
+            let out = self.fades.len() - 1;
+            self.fades[out].mix(frame);
 
             // the whole mix, as it stands before the output clamp
             for i in 0..self.out_taps.len() {
@@ -233,18 +480,29 @@ impl Conductor {
             // advance once per frame, after the frame is mixed
             let groups = &self.groups;
             for (_, voice) in self.voices.iter_mut() {
+                voice.mute.advance();
                 if voice_is_running(voice, groups) {
                     voice.advance();
+                } else if voice.fx.has_line() {
+                    // glides on a chain with echoes reach their end, though
+                    // the echoes may go quiet first
+                    voice.fx.advance();
                 }
             }
 
             for (_, group) in self.groups.iter_mut() {
+                group.lost_line = false;
+                group.handed = [0.0; MAX_VOICE_CHANNELS];
+                group.mute.advance();
                 group.state.advance();
                 group.fx.advance();
             }
 
             clock::advance(1);
             self.frame += 1;
+            if self.halted_at.is_some() && self.quiet_at.is_none() && !self.rings() {
+                self.quiet_at = Some(self.frame);
+            }
         }
 
         // a trailing partial frame isn't rendered; keep it silent

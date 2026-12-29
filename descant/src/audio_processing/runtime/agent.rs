@@ -425,6 +425,34 @@ mod tests {
         assert_eq!(cp.engine_state.voices.len(), 1);
     }
 
+    // NAMES: a started voice whose group is stopped, untimed and timed
+    #[test]
+    fn w113_is_in_the_answer_once() {
+        for rest in ["", r"\nwait 1\nkick gain=0.5"] {
+            for word in ["script", "check"] {
+                let mut cp = processor();
+                let (mut tx, _rx) = cmd_queue(16);
+                let made = r#"voice kick from \"kick\"\ngroup drums { kick }"#;
+                let line = format!(r#"{{"{word}": "{made}\nstart kick{rest}"}}"#);
+                let answer = handle_line(&mut cp, &mut tx, &line);
+                assert_eq!(answer.matches("W113").count(), 1, "{line}: {answer}");
+                let a = parse(&answer).unwrap();
+                assert_eq!(a.get("ok"), Some(&Json::Bool(true)));
+                let Some(Json::Arr(warns)) = a.get("warnings") else {
+                    panic!("no warnings: {a:?}");
+                };
+                assert_eq!(warns.len(), 1, "{a:?}");
+                assert_eq!(warns[0].get("code"), Some(&Json::Str("W113".into())));
+                assert_eq!(
+                    warns[0].get("message"),
+                    Some(&Json::Str(
+                        "'kick' is silent until its group plays: start drums".into()
+                    ))
+                );
+            }
+        }
+    }
+
     #[test]
     fn script_error_answer_has_code_line_col_suggestion() {
         let mut cp = processor();

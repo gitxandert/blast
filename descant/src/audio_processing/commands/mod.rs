@@ -5,6 +5,7 @@
 pub mod buffer;
 mod edits;
 mod errors;
+mod follow;
 pub mod fx;
 pub mod group;
 pub mod inspect;
@@ -14,7 +15,9 @@ mod places;
 pub mod process;
 pub mod procs;
 pub mod queue;
+mod recipes;
 pub mod reprs;
+pub(crate) mod space;
 pub mod tempo;
 pub mod track;
 pub mod tuning;
@@ -40,7 +43,7 @@ pub use process::{ProcEditArgs, ProcOp, ProcRepr, SeqRepr};
 pub use procs::env::{EnvArgs, EnvEditArgs, EnvRepr};
 pub use procs::lfo::{LfoArgs, LfoEditArgs, LfoRepr};
 pub use procs::packet::PacketRepr;
-pub use procs::rnd::{RndArgs, RndEditArgs};
+pub use procs::rnd::{RndArgs, RndDrawArgs, RndEditArgs};
 pub use procs::seq::{
     FOLLOWS_CHANCE, FOLLOWS_JITTER, FeelEdit, Pending, RecvSpec, SeqArgs, SeqEditArgs, SeqRecvArgs,
     SeqStep, SeqVecs, TrigTarget,
@@ -58,9 +61,9 @@ pub use track::{AddTrackArgs, DropTrackArgs, TrackRepr, TrackSource};
 pub use tuning::{TuningArgs, TuningOp, TuningRepr};
 pub use vis::{VisId, VisMode, VisMorph, VisPlay, VisRepr};
 pub use voice::{
-    LoadArgs, LoadSource, PauseArgs, ResampleMode, ResumeArgs, SetModeArgs, SetParamArgs,
-    SetShiftersArgs, SetTrackArgs, ShiftMode, StartArgs, StopArgs, UnloadArgs, VoiceMode,
-    VoiceRepr, VoiceSrc,
+    CutArgs, LoadArgs, LoadSource, MuteArgs, PauseArgs, ResampleMode, ResumeArgs, SetModeArgs,
+    SetParamArgs, SetShiftersArgs, SetTrackArgs, ShiftMode, StartArgs, StopArgs, UnloadArgs,
+    VoiceMode, VoiceRepr, VoiceSrc,
 };
 pub use wave::{DEFAULT_TABLE_FRAMES, DEFAULT_TABLE_SLICES, WaveArgs, WaveFrom, WaveOp, WaveRepr};
 
@@ -86,6 +89,8 @@ commands! {
     Pause,
     Resume,
     Stop,
+    Cut,
+    Mute,
     Unload,
     SetParam,
     SetMode,
@@ -114,6 +119,7 @@ commands! {
     EnvEdit,
     Rnd,
     RndEdit,
+    RndDraw,
     ProcEdit,
     // Effects
     Fx,
@@ -127,6 +133,7 @@ commands! {
     // Program
     Schedule,
     MarkGlides,
+    Unschedule,
     SetMark,
     CancelScript,
     Batch,
@@ -280,6 +287,12 @@ pub struct ScheduleArgs {
     pub script: Option<u8>,
 }
 
+/// The mark slots of the timers of `reroll … every`, after those of the
+/// scripts. More than may run, since one that ended keeps its slot until its
+/// entries have retired.
+pub const TIMER_BASE: u8 = 192;
+pub const TIMER_SLOTS: u8 = 48;
+
 /// Arguments for `Command::SetMark`: script `slot` has reached its segment
 /// `seq`. The engine records where `tempo` (the clock the next wait counts
 /// on) is now; `AfterMark` entries count from it.
@@ -301,6 +314,12 @@ pub struct CancelScriptArgs {
 /// Arguments for `Command::MarkGlides`: the engine forgets the glides it has
 /// started, so the next `AfterGlides` counts only the ones after this.
 pub struct MarkGlidesArgs {}
+
+/// Arguments for `Command::Unschedule`: drops the waiting entry with this
+/// number, if it still waits (what it would set was set since).
+pub struct UnscheduleArgs {
+    pub seq_no: u64,
+}
 
 /// Arguments for `Command::Batch`: commands applied in order, within one
 /// period.
@@ -344,8 +363,16 @@ pub struct CmdProcessor {
     pub sources_dir: std::path::PathBuf,
     /// True in the copy a script is checked against: nothing is written.
     checking: bool,
+    /// The recordings reverbs use, prepared.
+    spaces: space::Spaces,
     /// The timed scripts that are running (`lang::runner`).
     runner: lang::runner::Runner,
+    /// Set while the values of a `reroll` are lowered: a random value is
+    /// edited in place, by a line that waits too.
+    rerolling: bool,
+    /// Voices started while their group isn't playing, since the line or
+    /// script began (`lang::silent`).
+    silent: lang::silent::Silent,
 }
 
 impl CmdProcessor {
@@ -360,7 +387,10 @@ impl CmdProcessor {
             history_out: Vec::new(),
             sources_dir: std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/sources")),
             checking: false,
+            spaces: space::Spaces::default(),
             runner: lang::runner::Runner::default(),
+            rerolling: false,
+            silent: lang::silent::Silent::default(),
         }
     }
 

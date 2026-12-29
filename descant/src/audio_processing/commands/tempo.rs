@@ -1,6 +1,7 @@
 //! Tempo states and clocks.
 
 use super::errors::CmdResult;
+use super::follow::ClockOf;
 use super::lang::ast::ActionWord;
 use super::reprs::Target;
 use super::reprs::{
@@ -49,14 +50,25 @@ pub struct TempoInit {
 pub enum TempoUse {
     Own(TempoInit),
     Shared(TempoId),
+    /// For a process that a line which waits makes: the clock its owner is on
+    /// when the line runs (this one, as far as the line knows).
+    Owner(TempoId),
 }
 
 impl TempoUse {
+    /// `tempo`, for a process that is on it because its owner is (`along`).
+    pub(crate) fn for_proc(self, along: bool) -> Self {
+        match self {
+            TempoUse::Shared(id) if along => TempoUse::Owner(id),
+            tempo => tempo,
+        }
+    }
+
     /// The tempo's ID, own or shared.
     pub fn id(self) -> TempoId {
         match self {
             TempoUse::Own(init) => init.id,
-            TempoUse::Shared(id) => id,
+            TempoUse::Shared(id) | TempoUse::Owner(id) => id,
         }
     }
 }
@@ -92,6 +104,17 @@ pub struct TempoFreeArgs {
 pub struct TempoAssignArgs {
     pub target: TempoTarget,
     pub tempo: TempoUse,
+    /// For a voice: it takes the clock of the next group it is put in
+    /// (`TempoLink::follows_parent`).
+    pub adopts: bool,
+    /// For a voice: whether it is on this clock because its group is; `None`
+    /// leaves that as it was.
+    pub of_group: Option<bool>,
+    /// Only if this voice or group is in that group when the line runs (or in
+    /// none): it is what the clock was chosen by.
+    pub placed: Option<(TempoTarget, Option<GroupId>)>,
+    /// A line that waited: a group takes along who came since it was typed.
+    pub waits: bool,
 }
 
 /// What a `TempoAssign` points at another tempo.
@@ -199,11 +222,7 @@ fn user_name(state: &EngineState, user: TempoUser) -> String {
             .map(|r| r.name.clone())
             .unwrap_or_default(),
         TempoUser::Voice(v) => state.display_name(v).unwrap_or_default(),
-        TempoUser::Group(g) => state
-            .groups
-            .get(&g)
-            .map(|g| g.name.clone())
-            .unwrap_or_default(),
+        TempoUser::Group(g) => state.group_path(g).unwrap_or_default(),
         TempoUser::Proc(p) => state
             .procs
             .get(&p)
@@ -211,15 +230,9 @@ fn user_name(state: &EngineState, user: TempoUser) -> String {
                 ProcOwner::Voice(v) => {
                     format!("{}.{}", state.display_name(v).unwrap_or_default(), r.name)
                 }
-                ProcOwner::Group(g) => format!(
-                    "{}.{}",
-                    state
-                        .groups
-                        .get(&g)
-                        .map(|g| g.name.as_str())
-                        .unwrap_or_default(),
-                    r.name
-                ),
+                ProcOwner::Group(g) => {
+                    format!("{}.{}", state.group_path(g).unwrap_or_default(), r.name)
+                }
                 ProcOwner::Session => r.name.clone(),
             })
             .unwrap_or_default(),
@@ -239,7 +252,10 @@ pub(crate) fn tempo_users(state: &EngineState, id: TempoId) -> Vec<TempoUser> {
         state
             .voices
             .values()
-            .filter(|v| v.tempo == id && !state.gone_here(v))
+            .filter(|v| {
+                (v.tempo == id || state.names_clock(TempoTarget::Voice(v.id), ClockOf::Tempo(id)))
+                    && !state.gone_here(v)
+            })
             .map(|v| TempoUser::Voice(v.id)),
     );
     users.extend(
@@ -254,7 +270,8 @@ pub(crate) fn tempo_users(state: &EngineState, id: TempoId) -> Vec<TempoUser> {
             .groups
             .values()
             .filter(|g| {
-                g.tempo == id && !(state.marked_here(AnyId::Group(g.id)) && state.hides_group(g.id))
+                (g.tempo == id || state.names_clock(TempoTarget::Group(g.id), ClockOf::Tempo(id)))
+                    && !(state.marked_here(AnyId::Group(g.id)) && state.hides_group(g.id))
             })
             .map(|g| TempoUser::Group(g.id)),
     );
@@ -346,13 +363,13 @@ pub(crate) fn describe_users(state: &EngineState, users: &[TempoUser]) -> String
 
 /// What follows a voice's clock: voices, groups and seqs linked `Follow`.
 pub(crate) fn voice_followers(state: &EngineState, leader: VoiceId) -> Vec<TempoUser> {
-    let link = TempoLink::Follow(leader);
+    let (link, named) = (TempoLink::Follow(leader), ClockOf::Voice(leader));
     let mut users: Vec<TempoUser> = Vec::new();
     users.extend(
         state
             .voices
             .values()
-            .filter(|v| v.link == link)
+            .filter(|v| v.link == link || state.names_clock(TempoTarget::Voice(v.id), named))
             .map(|v| TempoUser::Voice(v.id)),
     );
     users.extend(
@@ -366,7 +383,7 @@ pub(crate) fn voice_followers(state: &EngineState, leader: VoiceId) -> Vec<Tempo
         state
             .groups
             .values()
-            .filter(|g| g.link == link)
+            .filter(|g| g.link == link || state.names_clock(TempoTarget::Group(g.id), named))
             .map(|g| TempoUser::Group(g.id)),
     );
     sort_users(state, &mut users);
@@ -387,6 +404,15 @@ fn link_of(state: &EngineState, t: TempoTarget) -> Option<TempoLink> {
         TempoTarget::Group(g) => state.groups.get(&g).map(|r| r.link),
         TempoTarget::Proc(p) => state.procs.get(&p).map(|r| r.link),
     }
+}
+
+fn follows_parent(state: &EngineState, t: TempoTarget) -> bool {
+    link_of(state, t).is_some_and(|l| l.follows_parent())
+}
+
+// whether `t` is on a clock because its group is
+fn on_group(state: &EngineState, t: TempoTarget) -> bool {
+    link_of(state, t).is_some_and(|l| matches!(l, TempoLink::Group(_)))
 }
 
 fn set_tempo_link(
@@ -490,7 +516,13 @@ pub(crate) fn movers(state: &EngineState, target: TempoTarget) -> Vec<TempoTarge
             TempoTarget::Proc(_) => {}
         }
         for m in more {
-            if !out.contains(&m) {
+            // (what a line before a waiting one removes is gone by then)
+            let gone = match m {
+                TempoTarget::Voice(v) => state.in_limbo(AnyId::Voice(v)),
+                TempoTarget::Group(g) => state.in_limbo(AnyId::Group(g)),
+                TempoTarget::Proc(p) => state.in_limbo(AnyId::Proc(p)),
+            };
+            if !out.contains(&m) && !(state.staging && gone) {
                 out.push(m);
             }
         }
@@ -586,11 +618,44 @@ impl EngineState {
                 break;
             }
         }
+        for t in std::mem::take(&mut self.unsure) {
+            let rnd = match t {
+                TempoTarget::Proc(p) => self.rnds.get(&p).map(|r| r.tempo),
+                _ => None,
+            };
+            if let Some(tempo) = rnd.or(tempo_of(self, t)) {
+                moves.retain(|m| m.0 != t);
+                moves.push((t, tempo));
+            }
+        }
+        // where those that joined a group are now, with what goes along
+        for v in std::mem::take(&mut self.joined) {
+            if let Some(r) = self.voices.get(&v) {
+                moves.retain(|m| m.0 != TempoTarget::Voice(v));
+                moves.push((TempoTarget::Voice(v), r.tempo));
+                let own = |p: &&super::ProcRepr| {
+                    p.owner == ProcOwner::Voice(v) && p.link == TempoLink::Voice
+                };
+                let procs = self.procs.values().filter(own).map(|p| p.id);
+                let rnds = self.rnds.values();
+                let rnds = rnds.filter(|p| p.owner == ProcOwner::Voice(v) && !p.by);
+                let all = procs.chain(rnds.map(|p| p.id));
+                let there = all.filter(|p| !self.is_pending(AnyId::Proc(*p)));
+                for p in there {
+                    moves.retain(|m| m.0 != TempoTarget::Proc(p));
+                    moves.push((TempoTarget::Proc(p), r.tempo));
+                }
+            }
+        }
         let mut cmds: Vec<Command> = (moves.into_iter())
             .map(|(target, to)| {
                 Command::TempoAssign(TempoAssignArgs {
                     target,
                     tempo: TempoUse::Shared(to),
+                    adopts: follows_parent(self, target),
+                    of_group: Some(on_group(self, target)),
+                    placed: None,
+                    waits: false,
                 })
             })
             .collect();
@@ -611,7 +676,7 @@ impl EngineState {
         }
     }
 
-    /// `voice_running` in the engine: active, and its group too.
+    /// `voice_running` in the engine: active, and every group around it too.
     fn voice_plays(&self, v: VoiceId) -> bool {
         self.voices
             .get(&v)
@@ -619,7 +684,7 @@ impl EngineState {
     }
 
     fn group_plays(&self, g: GroupId) -> bool {
-        self.groups.get(&g).is_some_and(|r| r.active)
+        self.groups.contains_key(&g) && self.outward(Some(g)).all(|r| r.active)
     }
 
     /// Whether `assign_tempo` starts the own clock it creates for `target`.
@@ -637,12 +702,12 @@ impl EngineState {
     }
 
     /// Whether the engine's `seq` starts the own clock it creates for a seq
-    /// owned by `owner`: the owner's own `active` flag (a voice's group is
+    /// owned by `owner`: the owner's own `active` flag (the groups around it are
     /// not asked), or always for a session seq.
     pub(crate) fn seq_starts(&self, owner: ProcOwner) -> bool {
         match owner {
             ProcOwner::Voice(v) => self.voices.get(&v).is_some_and(|r| r.active),
-            ProcOwner::Group(g) => self.group_plays(g),
+            ProcOwner::Group(g) => self.groups.get(&g).is_some_and(|r| r.active),
             ProcOwner::Session => true,
         }
     }
@@ -673,13 +738,11 @@ impl EngineState {
                     r.active = true;
                 }
                 self.set_owned_run(TempoOwner::Group(g), ClockRun::Running);
-                for m in self
-                    .groups
-                    .get(&g)
-                    .map(|r| r.members.clone())
-                    .unwrap_or_default()
-                {
+                for m in self.members_there(g) {
                     self.run_start_voice(m);
+                }
+                for inner in self.inner_groups(g) {
+                    self.run_transport(word, Target::Group(inner));
                 }
             }
             (ActionWord::Start | ActionWord::Resume, Target::Tempo(t)) => {
@@ -718,19 +781,24 @@ impl EngineState {
                 if let Some(r) = self.groups.get_mut(&g) {
                     r.active = false;
                 }
-                for m in self
-                    .groups
-                    .get(&g)
-                    .map(|r| r.members.clone())
-                    .unwrap_or_default()
-                {
+                for m in self.members_there(g) {
                     self.run_stop_voice(m);
+                }
+                for inner in self.inner_groups(g) {
+                    self.run_transport(word, Target::Group(inner));
                 }
                 self.set_owned_run(TempoOwner::Group(g), ClockRun::Stopped);
             }
             (ActionWord::Stop, Target::Tempo(t)) => self.set_run(t, ClockRun::Stopped),
             _ => {}
         }
+    }
+
+    // the voices in `g`, without those a waiting line has yet to make
+    fn members_there(&self, g: GroupId) -> Vec<VoiceId> {
+        let members = self.groups.get(&g).map(|r| r.members.iter().copied());
+        let there = |v: &VoiceId| self.staging || !self.is_pending(AnyId::Voice(*v));
+        members.into_iter().flatten().filter(there).collect()
     }
 
     fn set_run(&mut self, t: TempoId, run: ClockRun) {
@@ -812,6 +880,24 @@ impl CmdProcessor {
         // the same clock reached another way: only the link changes
         if choice == TempoChoice::Shared(current) {
             set_tempo_link(&mut self.engine_state, target, None, Some(link));
+            // the engine has to know whether it takes a group's clock now
+            let of_group = |l: TempoLink| matches!(l, TempoLink::Group(_));
+            if matches!(target, TempoTarget::Voice(_))
+                && (old_link.follows_parent() != link.follows_parent()
+                    || of_group(old_link) != of_group(link))
+            {
+                // (a batch, as below: `join_group` sorts out what a line that
+                // waits may do)
+                let assign = Command::TempoAssign(TempoAssignArgs {
+                    target,
+                    tempo: TempoUse::Shared(current),
+                    adopts: link.follows_parent(),
+                    of_group: Some(of_group(link)),
+                    placed: None,
+                    waits: false,
+                });
+                return Ok(Command::Batch(BatchArgs { cmds: vec![assign] }));
+            }
             return Ok(empty_batch());
         }
 
@@ -830,6 +916,32 @@ impl CmdProcessor {
         let es = &mut self.engine_state;
         let mut cmds: Vec<Command> = Vec::new();
         let mut olds: Vec<TempoId> = Vec::new();
+        // (those that join a group before this line runs go along then, but for
+        // what names its clock)
+        if let TempoTarget::Group(g) = target
+            && es.staging
+        {
+            let ours = |o: ProcOwner| match o {
+                ProcOwner::Voice(v) => es.voices.get(&v).is_some_and(|r| r.group == Some(g)),
+                o => o == ProcOwner::Group(g),
+            };
+            let along = |p: &super::ProcRepr| match p.owner {
+                ProcOwner::Voice(v) => p.link.goes_along(v),
+                o => p.link.by_owner(o),
+            };
+            let named = (es.procs.values())
+                .filter(|p| p.tempo == current && ours(p.owner) && !along(p))
+                .map(|p| p.id);
+            let rnds = (es.rnds.values())
+                .filter(|r| r.tempo == current && r.by && ours(r.owner))
+                .map(|r| r.id);
+            cmds.extend(named.chain(rnds).map(|id| {
+                Command::ProcEdit(super::ProcEditArgs {
+                    id,
+                    op: super::ProcOp::KeepClock,
+                })
+            }));
+        }
         for (i, &m) in movers.iter().enumerate() {
             if let Some(old) = tempo_of(es, m)
                 && !olds.contains(&old)
@@ -840,6 +952,10 @@ impl CmdProcessor {
             cmds.push(Command::TempoAssign(TempoAssignArgs {
                 target: m,
                 tempo: if i == 0 { tempo } else { TempoUse::Shared(id) },
+                adopts: follows_parent(es, m),
+                of_group: (i == 0).then(|| on_group(es, m)),
+                placed: None,
+                waits: es.staging,
             }));
         }
 
@@ -870,6 +986,10 @@ impl CmdProcessor {
             cmds.push(Command::TempoAssign(TempoAssignArgs {
                 target: TempoTarget::Proc(rid),
                 tempo: TempoUse::Shared(id),
+                adopts: false,
+                of_group: None,
+                placed: None,
+                waits: false,
             }));
         }
 

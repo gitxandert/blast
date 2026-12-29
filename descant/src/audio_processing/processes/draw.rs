@@ -1,4 +1,4 @@
-//! A value that may be drawn at random (`rand(…)`, `pick(…)`): fixed, a
+//! A value that may be drawn at random (`(roll(…) every …)`, or `pick`): fixed, a
 //! range (optionally on a step grid), or one of up to 16 picks. Plain
 //! `Copy` data, so it can sit in a command and be drawn on the audio thread
 //! without allocating. The env draws one per hit (RNDb); parameters (RNDc)
@@ -203,7 +203,7 @@ impl RangeGlide<f32> {
     }
 
     /// Where a glide to a new range with `step` starts from, when `old` is
-    /// what was drawn: a `rand`'s ends and step as they are now; else the
+    /// what was drawn: a `roll`'s ends and step as they are now; else the
     /// lowest and highest values, with the new step.
     pub fn start_ends(&self, old: &Draw<f32>, step: f32) -> Ends<f32> {
         let now = self.current(old);

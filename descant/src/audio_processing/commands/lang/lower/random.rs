@@ -1,8 +1,7 @@
-//! Random values (RND) in lowering: a `rand(…)`/`pick(…)` becomes a `Draw`,
+//! Values with `every` (RND) in lowering: `(roll(…) every note)` becomes a `Draw`,
 //! and any value can be printed back as it was written. Env settings (RNDb)
 //! and parameters (RNDc) use it; LFO settings (RNDd) will.
 
-use super::lfo::unit_text;
 use super::*;
 use crate::audio_processing::commands::procs::rnd::NewRnd;
 use crate::audio_processing::commands::tempo::TempoUse;
@@ -11,67 +10,9 @@ use crate::audio_processing::dsc_rand::{X128P, fast_seed};
 use crate::audio_processing::processes::{Draw, LfoTarget, RangeOver};
 
 /// A value as it was written (variables are the numbers they held):
-/// `200ms`, `0.5`, `7st`, `pick(0.5b, 1b, 2b)`.
+/// `200ms`, `0.5`, `7st`, `(pick(0.5b, 1b, 2b) every note)`.
 pub(super) fn value_text(value: &Value) -> Res<String> {
-    Ok(match value {
-        Value::Num(n) | Value::Typed(n, _) => format!("{}", eval_num(n)?),
-        Value::Duration(n, unit) => format!("{}{}", eval_num(n)?, unit_text(*unit)),
-        Value::Db(n) => format!("{}db", eval_num(n)?),
-        Value::Pitch(n, unit) => format!(
-            "{}{}",
-            eval_num(n)?,
-            match unit {
-                PitchUnit::Semitones => "st",
-                PitchUnit::Cents => "c",
-                PitchUnit::Ratio => "x",
-            }
-        ),
-        Value::Word(w) => w.name.clone(),
-        Value::Words(w) => w
-            .iter()
-            .map(|w| w.name.as_str())
-            .collect::<Vec<_>>()
-            .join("+"),
-        Value::Str(s) => format!("\"{s}\""),
-        Value::Random(r) => {
-            let list = |values: &[&Value]| -> Res<String> {
-                let parts: Res<Vec<String>> = values.iter().map(|v| value_text(v)).collect();
-                Ok(parts?.join(", "))
-            };
-            let body = match &r.kind {
-                RandomKind::Rand { lo, hi, step } => {
-                    let mut args = vec![lo, hi];
-                    args.extend(step);
-                    format!("rand({})", list(&args)?)
-                }
-                RandomKind::Pick(values) => {
-                    format!("pick({})", list(&values.iter().collect::<Vec<_>>())?)
-                }
-            };
-            // `(rand(1, 2) every 4b by main over 1b)`
-            match &r.timing {
-                Some(t) => {
-                    let mut text = format!("({body}");
-                    if let Some(every) = &t.every {
-                        text.push_str(&format!(" every {}", value_text(every)?));
-                        if let Some(ClockRef::Path(path)) = &t.by {
-                            let names: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
-                            text.push_str(&format!(" by {}", names.join(".")));
-                        }
-                    }
-                    if let Some(over) = &t.over {
-                        text.push_str(&format!(" over {}", value_text(over)?));
-                        if t.over_curve != Curve::Lin {
-                            text.push_str(&format!(" {}", t.over_curve.text()));
-                        }
-                    }
-                    text.push(')');
-                    text
-                }
-                None => body,
-            }
-        }
-    })
+    Ok(roll::value_text(value))
 }
 
 /// A setting's value as a `Draw`: a plain value is `Fix`. `one` lowers a
@@ -86,7 +27,7 @@ pub(super) fn lower_draw<T: Copy + PartialOrd>(
         return Ok(Draw::Fix(one(value)?));
     };
     match &r.kind {
-        RandomKind::Rand { lo, hi, step } => {
+        RandomKind::Roll { lo, hi, step } => {
             let (a, b) = (one(lo)?, one(hi)?);
             let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
             let step = match step {
@@ -134,6 +75,8 @@ pub(super) fn plain_param(name: &str, v: &Value, span: Span) -> Res<f32> {
             .ok_or_else(|| wrong_type(span, "a pitch ratio must be above 0"))?
             as f32,
         Value::Duration(n, DurUnit::Hz) => eval_num(n)? as f32,
+        // a delay's time in beats is held as beats
+        Value::Duration(n, DurUnit::Ticks) if name == "time" => eval_num(n)? as f32,
         // a time setting (`.ms()`) is held in milliseconds; the schema only
         // lets one through for those
         Value::Duration(n, DurUnit::Ms) => eval_num(n)? as f32,
@@ -193,7 +136,9 @@ impl CmdProcessor {
         let Value::Random(r) = value else {
             return Ok(false);
         };
-        self.check_rnd_editable(owner, target, span)?;
+        if !(self.rerolling && self.engine_state.staging) {
+            self.check_rnd_editable(owner, target, span)?;
+        }
         let text = value_text(value)?;
         let timing = r.timing.as_ref();
         let (tempo, by) = match timing.and_then(|t| t.by.as_ref()) {
@@ -211,16 +156,19 @@ impl CmdProcessor {
         }
         // a step is a difference on the parameter's own scale, so it can't be
         // a decibel value or a pitch ratio
-        if let RandomKind::Rand {
+        if let RandomKind::Roll {
             lo,
             hi,
             step: Some(step),
         } = &r.kind
         {
             if [lo, hi, step].iter().any(|v| matches!(v, Value::Db(_))) {
-                return Err(wrong_type(r.span, "a stepped rand can't be written in db")
-                    .with_hint("steps count in the plain value: gain=rand(0.25, 1, 0.25)")
-                    .into());
+                return Err(wrong_type(
+                    r.span,
+                    "a stepped roll with 'every' can't be written in db",
+                )
+                .with_hint("steps count in the plain value: gain=(roll(0.25, 1, 0.25) every note)")
+                .into());
             }
             if target == LfoTarget::Voice(VoiceParam::Pitch)
                 && !matches!(
@@ -231,9 +179,9 @@ impl CmdProcessor {
                 return Err(LangErr::new(
                     Code::WrongType,
                     span,
-                    "the step of a rand on pitch is in semitones or cents",
+                    "the step of a roll on pitch is in semitones or cents",
                 )
-                .with_hint("write the step in st or c: pitch=rand(-12st, 12st, 1st)")
+                .with_hint("write the step in st or c: pitch=(roll(-12st, 12st, 1st) every note)")
                 .into());
             }
         }
@@ -246,7 +194,7 @@ impl CmdProcessor {
             return Err(LangErr::new(
                 Code::OutOfRange,
                 span,
-                "the step of rand(…) must be above 0",
+                "the step of roll(…) must be above 0",
             )
             .into());
         }
@@ -286,14 +234,21 @@ impl CmdProcessor {
         let mut rng = X128P::new(fast_seed());
         let x = draw.draw(&mut rng);
         let mut cmds = Vec::new();
-        if let Some(over) = range {
+        let there = self.engine_state.rnd_on(owner, target).is_some();
+        let edit = range.or((self.rerolling && there).then_some(RangeOver {
+            frames: 0,
+            curve: Curve::Lin,
+        }));
+        if let Some(over) = edit {
             // the mirror keeps a value from the new range, but nothing is
             // set: the engine draws if the owner isn't playing
             let _ = first(self, x, 0, Curve::Lin);
             if let Some(r) = self.engine_state.rnd_on(owner, target) {
                 // the parser refuses `over` after a pick
-                let Draw::Range { lo, hi, step } = draw else {
-                    return Err(wrong_type(span, "only rand ranges glide").into());
+                let (lo, hi, step, pick) = match draw {
+                    Draw::Range { lo, hi, step } => (lo, hi, step, None),
+                    _ if range.is_none() => (0.0, 0.0, None, Some(Box::new(draw))),
+                    _ => return Err(wrong_type(span, "only the range of a roll glides").into()),
                 };
                 let (id, old_tempo) = (r.id, r.tempo);
                 if let Some(r) = self.engine_state.rnds.get_mut(&id) {
@@ -305,6 +260,10 @@ impl CmdProcessor {
                     out.push(Command::TempoAssign(TempoAssignArgs {
                         target: TempoTarget::Proc(id),
                         tempo: TempoUse::Shared(tempo),
+                        adopts: false,
+                        of_group: None,
+                        placed: None,
+                        waits: false,
                     }));
                 }
                 out.push(Command::RndEdit(RndEditArgs {
@@ -317,6 +276,7 @@ impl CmdProcessor {
                     glide: frames,
                     curve: glide.curve,
                     over,
+                    pick,
                 }));
                 return Ok(true);
             }
@@ -455,11 +415,7 @@ impl CmdProcessor {
         };
         let who = match owner {
             ProcOwner::Voice(v) => es.display_name(v).unwrap_or_default(),
-            ProcOwner::Group(g) => es
-                .groups
-                .get(&g)
-                .map(|g| g.name.clone())
-                .unwrap_or_default(),
+            ProcOwner::Group(g) => es.group_path(g).unwrap_or_default(),
             ProcOwner::Session => String::new(),
         };
         if es.staging {
@@ -513,6 +469,10 @@ impl CmdProcessor {
             out.push(Command::TempoAssign(TempoAssignArgs {
                 target: TempoTarget::Proc(id),
                 tempo: TempoUse::Shared(tempo),
+                adopts: false,
+                of_group: None,
+                placed: None,
+                waits: false,
             }));
         }
     }

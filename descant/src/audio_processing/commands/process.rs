@@ -124,7 +124,7 @@ impl EngineState {
     pub(crate) fn owner_path(&self, owner: ProcOwner, name: &str) -> String {
         let owner = match owner {
             ProcOwner::Voice(v) => self.display_name(v),
-            ProcOwner::Group(g) => self.groups.get(&g).map(|g| g.name.clone()),
+            ProcOwner::Group(g) => self.group_path(g),
             ProcOwner::Session => None,
         };
         match owner {

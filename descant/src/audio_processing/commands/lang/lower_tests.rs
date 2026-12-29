@@ -28,6 +28,8 @@ fn name_of(cmd: &Command) -> &'static str {
         Command::Pause(_) => "Pause",
         Command::Resume(_) => "Resume",
         Command::Stop(_) => "Stop",
+        Command::Cut(_) => "Cut",
+        Command::Mute(_) => "Mute",
         Command::Unload(_) => "Unload",
         Command::SetParam(_) => "SetParam",
         Command::SetMode(_) => "SetMode",
@@ -52,6 +54,7 @@ fn name_of(cmd: &Command) -> &'static str {
         Command::EnvEdit(_) => "EnvEdit",
         Command::Rnd(_) => "Rnd",
         Command::RndEdit(_) => "RndEdit",
+        Command::RndDraw(_) => "RndDraw",
         Command::ProcEdit(_) => "ProcEdit",
         Command::Fx(_) => "Fx",
         Command::Wave(_) => "Wave",
@@ -61,6 +64,7 @@ fn name_of(cmd: &Command) -> &'static str {
         Command::SetSource(_) => "SetSource",
         Command::Schedule(_) => "Schedule",
         Command::MarkGlides(_) => "MarkGlides",
+        Command::Unschedule(_) => "Unschedule",
         Command::SetMark(_) => "SetMark",
         Command::CancelScript(_) => "CancelScript",
         Command::Batch(_) => "Batch",
@@ -767,8 +771,8 @@ fn seq_restate_noop() {
     }
     assert_eq!(proc_of(&cp, "kick", "beat").seq.period, 8);
     // restating the clock it has is a no-op too
-    lok(&mut cp, "kick { seq own 1 on 93b }");
-    assert!(local(&mut cp, "kick { seq own 1 on 93b }").contains("W101"));
+    lok(&mut cp, "kick { seq mine 1 on 93b }");
+    assert!(local(&mut cp, "kick { seq mine 1 on 93b }").contains("W101"));
     lok(&mut cp, "kick { seq pinned 1 on main }");
     assert!(local(&mut cp, "kick.pinned on main").contains("W101"));
 }
@@ -1370,7 +1374,7 @@ mod clocks {
         assert_eq!(snapshot(&cp), before);
         // a voice's own seqs don't hold it back
         run(&mut cp, &mut c, "remove hat");
-        run(&mut cp, &mut c, "kick { seq own 1 on kick }");
+        run(&mut cp, &mut c, "kick { seq mine 1 on kick }");
         run(&mut cp, &mut c, "remove kick");
         tempo_ids_agree(&cp, &c);
         assert_eq!(cp.engine_state.ids.tempos.live(), 1);
@@ -1814,10 +1818,12 @@ mod clocks {
         for line in ["kick on slow", "hat on 93b"] {
             assert!(local(&mut cp, line).contains("W101"), "{line}");
         }
-        // a voice that follows main, told so, stays as it is
+        // for a voice without one `main` is a clock of its own (FOLLOW): it is
+        // new once
         lok(&mut cp, "voice snare from \"snare\"");
+        lok(&mut cp, "snare on main");
+        assert_eq!(link_of(&cp, "snare"), TempoLink::Context);
         assert!(local(&mut cp, "snare on main").contains("W101"));
-        assert_eq!(link_of(&cp, "snare"), TempoLink::Parent);
     }
 }
 
@@ -3086,7 +3092,7 @@ pause g.hat.hh";
         // the plan's shelf and bell examples
         for line in [
             "kick { filter shelf type=lp cutoff=400 base=-12db gain=12db }",
-            "kick { filter cut type=hp cutoff=400 base=-6db }",
+            "kick { filter bell type=hp cutoff=400 base=-6db }",
             "kick { filter mid type=notch cutoff=2000 q=2 base=-6db }",
         ] {
             lok(&mut cp, line);
@@ -3278,6 +3284,7 @@ pause g.hat.hh";
                 kind: LOWPASS,
                 params: defaults(FILTER),
                 bypass: None,
+                space: None,
                 sidechain: None,
                 tap_pre: false,
                 held: None,
@@ -3634,5 +3641,272 @@ mod melo_help {
         );
         let trig = local(&mut cp, "help trig");
         assert!(trig.starts_with("trig:"), "{trig}");
+    }
+}
+
+// ---- NAMES: settings for several names ----
+
+mod several_names {
+    use super::*;
+    use crate::audio_processing::dsc_rand::set_session_seed;
+
+    // `a`, `b` and `c` top-level, `g` and `h` groups, and one of each thing a
+    // voice can own on `a` and `b`
+    fn session() -> CmdProcessor {
+        set_session_seed(7);
+        let mut cp = lang_processor();
+        for line in [
+            "clock slow 93b",
+            "voice a from \"kick\"",
+            "voice b from \"hat\"",
+            "voice c from \"snare\"",
+            "group g { voice ga from \"bass\" }",
+            "group h { voice ha from \"bass\" }",
+            "a { filter lo cutoff=1000; seq pat 1 2 3; lfo wob to=pan depth=0.1; env e to=rate depth=0.1 }",
+            "b { filter lo cutoff=2000; seq pat 1 3; lfo wob to=pan depth=0.2; env e to=rate depth=0.2 }",
+            "voice o { wave s shape=sine freq=220 }",
+            "voice p { wave s shape=saw freq=110 }",
+            "tuning t edo=12",
+            "tuning u edo=24",
+            "start a b c g h",
+        ] {
+            lok(&mut cp, line);
+        }
+        cp
+    }
+
+    // the commands, with what the ones that set and wait carry
+    fn shape(cmd: &Command, out: &mut Vec<String>) {
+        match cmd {
+            Command::Batch(b) => b.cmds.iter().for_each(|c| shape(c, out)),
+            Command::Schedule(a) => {
+                out.push(format!("Schedule {:?} [", a.when));
+                shape(&a.cmd, out);
+                out.push("]".to_string());
+            }
+            Command::SetParam(a) => out.push(format!(
+                "SetParam {:?} {:?} {} {} {:?}",
+                a.voice, a.param, a.value, a.frames, a.curve
+            )),
+            Command::GroupGain(a) => out.push(format!(
+                "GroupGain {:?} {} {} {:?}",
+                a.group, a.gain, a.frames, a.curve
+            )),
+            other => out.push(name_of(other).to_string()),
+        }
+    }
+
+    // what a line printed, without the positions; what it sent; and `state`
+    fn effect(line: &str) -> (Vec<String>, Vec<String>, String) {
+        let mut cp = session();
+        let (mut tx, mut rx) = cmd_queue(16);
+        let text = cp
+            .submit(line, &mut tx)
+            .unwrap_or_else(|e| panic!("'{line}' failed: {e}"))
+            .unwrap_or_default();
+        let said = text
+            .lines()
+            .map(|l| match l.split_once(": ") {
+                Some((at, rest)) if at.chars().all(|c| c.is_ascii_digit() || c == ':') => rest,
+                _ => l,
+            })
+            .map(str::to_string)
+            .collect();
+        let mut sent = Vec::new();
+        while let Some(cmd) = rx.try_pop() {
+            shape(&cmd, &mut sent);
+        }
+        (said, sent, local(&mut cp, "state"))
+    }
+
+    // `names settings` does what the statements written out with `and` do;
+    // `line` is where the statement stands, as `<>`
+    fn same_as_and(line: &str, names: &str, settings: &str) {
+        let short = line.replace("<>", &format!("{names} {settings}"));
+        let each: Vec<String> = names
+            .split(' ')
+            .map(|n| format!("{n} {settings}"))
+            .collect();
+        let long = line.replace("<>", &each.join(" and "));
+        let want = effect(&long);
+        assert!(!want.1.is_empty(), "'{long}' sent nothing");
+        assert_eq!(effect(&short), want, "'{short}' is not '{long}'");
+    }
+
+    #[test]
+    fn settings_reach_every_kind_of_name() {
+        for (names, settings) in [
+            ("a b c", "gain=0 over 4b"),
+            ("a b", "gain=0.5 pan=0.2"),
+            ("a b", "gain=0.5 over 2b exp pan=0.2 over 1b"),
+            ("a b", "gain=(roll(0.2, 0.8) every note)"),
+            ("a b", "gain=(roll(0.2, 0.8) every 1b)"),
+            ("a b", "pan=(pick(-1, 0, 1) every note)"),
+            ("a b", "tuning=t"),
+            ("a b", "on slow"),
+            ("a b", "in 8"),
+            ("a b", "on slow gain=0.5 in 8"),
+            // groups, and a voice beside a group
+            ("g h", "gain=0.5 over 2b"),
+            ("a g", "gain=0.5"),
+            // paths
+            ("a.lo b.lo", "cutoff=500"),
+            ("a.lo b.lo", "cutoff=500 over 2b"),
+            ("a.pat b.pat", "rot=2 grid=16"),
+            ("a.pat b.pat", "chance=50 over 2b"),
+            ("a.wob b.wob", "depth=0.3 freq=2b"),
+            ("a.e b.e", "attack=5ms"),
+            ("o.s p.s", "freq=330 over 1b"),
+            ("g.ga h.ha", "rate=2"),
+            ("t u", "edo=19"),
+            // the same name twice: the second changes nothing (W101)
+            ("a a", "gain=0.5"),
+        ] {
+            same_as_and("<>", names, settings);
+        }
+    }
+
+    #[test]
+    fn several_names_stand_wherever_a_statement_does() {
+        for line in [
+            "<> and c pan=0.5",
+            "c pan=0.5 and <>",
+            "start a b and <>",
+            "<> then c pan=0.5",
+            "<> thenif c pan=0.5",
+            "c pan=0.5 then <>",
+            "c pan=0.5 over 1b thenif <> then c pan=0",
+            "wait 1b then <>",
+            "<> at 4",
+            "<> after 2 by main",
+            "<> then c pan=0.5 at 4 by main",
+            "c pan=0.5\n<>\nc rate=2",
+            "let x = 1; <>",
+        ] {
+            same_as_and(line, "a b", "gain=0 over 4b");
+            same_as_and(line, "a b", "gain=0.25 rate=2");
+        }
+    }
+
+    #[test]
+    fn a_line_of_several_names_goes_on_after_and() {
+        let mut cp = session();
+        assert_eq!(local(&mut cp, "a b gain=0.5 and"), "");
+        assert!(cp.pending());
+        let cmds = batch(lok(&mut cp, "c gain=0.5"));
+        assert_eq!(names(&cmds), ["SetParam", "SetParam", "SetParam"]);
+    }
+
+    #[test]
+    fn one_wrong_name_or_setting_refuses_the_whole_line() {
+        // (names, settings, the name that is wrong or that the setting is
+        // wrong for)
+        let cases: &[(&[&str], &str, usize)] = &[
+            (&["a", "nope", "c"], "gain=0.5", 1),
+            (&["a", "b", "nope"], "gain=0.5 over 2b", 2),
+            (&["nope", "a"], "gain=0.5", 0),
+            (&["a.lo", "b.nope"], "cutoff=500", 1),
+            (&["a", "a.lo"], "rate=2", 1),
+            (&["a", "g"], "gain=0.5 pan=0.5", 1),
+            (&["a", "b"], "gian=0.5", 0),
+            (&["a", "b"], "gain=0.5 rate=40", 0),
+            (&["a", "b"], "gain=0.5 on nowhere", 0),
+            (&["a", "b"], "gain=0.5 over 2b wobbly", 0),
+        ];
+        for &(names, settings, bad) in cases {
+            // what the wrong statement says on its own, and where
+            let alone = format!("{} {settings}", names[bad]);
+            let want = lerr(&mut session(), &alone).remove(0);
+            for before in ["", "c pan=0.5 and "] {
+                let line = format!("{before}{} {settings}", names.join(" "));
+                let col = want.span.col as usize;
+                let len = names[bad].len();
+                let moved = if col <= len {
+                    let skipped: usize = names[..bad].iter().map(|n| n.len() + 1).sum();
+                    before.len() + skipped + col
+                } else {
+                    line.len() - alone.len() + col
+                };
+                let mut cp = session();
+                let (mut tx, mut rx) = cmd_queue(16);
+                let state = local(&mut cp, "state");
+                let Err(CmdErr::Lang(errs)) = cp.submit(&line, &mut tx) else {
+                    panic!("'{line}' should have failed");
+                };
+                assert_eq!(errs.len(), 1, "{line}: {errs:?}");
+                assert_eq!(errs[0].message, want.message, "{line}");
+                assert_eq!(errs[0].code, want.code, "{line}");
+                assert_eq!(errs[0].span.col as usize, moved, "{line}: {}", errs[0]);
+                // nothing was applied, not even for the good names
+                assert!(rx.try_pop().is_none(), "{line}");
+                assert_eq!(local(&mut cp, "state"), state, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_or_pipe_belongs_to_one_name() {
+        for line in [
+            "a b gain=1 { seq s 1 }",
+            "a b gain=1 on slow { filter hi cutoff=500 }",
+            "a.pat b.pat rot=1 | trig",
+        ] {
+            let mut cp = session();
+            let state = local(&mut cp, "state");
+            let errs = lerr(&mut cp, line);
+            assert_eq!(errs[0].code.as_str(), "E201", "{line}: {}", errs[0]);
+            assert!(
+                errs[0].message.contains("a block belongs to one name"),
+                "{line}: {}",
+                errs[0]
+            );
+            assert_eq!(local(&mut cp, "state"), state, "{line}");
+        }
+    }
+
+    // ordinary lines near the new form say what they always said
+    #[test]
+    fn errors_of_one_name_keep_their_text() {
+        for (line, text) in [
+            ("nope gain=1", "1:1: E301 unknown name 'nope'"),
+            (
+                "a gian=1",
+                "1:3: E401 voice has no setting 'gian' (did you mean 'gain'?)",
+            ),
+            (
+                "a gain=1 b",
+                "1:10: E201 expected the end of the line, found 'b'",
+            ),
+            (
+                "a gain=1 over 4b b pan=1",
+                "1:18: E402 'b' is not a curve (the curves are lin, exp, log, in, out, inout, sine, smooth, smoother, s)",
+            ),
+            (
+                "a on slow b",
+                "1:11: E201 expected the end of the line, found 'b'",
+            ),
+            (
+                "a in 4 b gain=1",
+                "1:8: E201 expected the end of the line, found 'b'",
+            ),
+            (
+                "a rate=40",
+                "1:8: E403 rate must be between -16 and 16, not 40",
+            ),
+            (
+                "a gain=",
+                "1:7: E205 '=' needs a value (write a value after the '=')",
+            ),
+            ("a.nope cutoff=1", "1:3: E301 'a' has no process 'nope'"),
+            ("a )", "1:3: E201 expected the end of the line, found ')'"),
+            (
+                "a over 4b",
+                "1:3: E201 expected the end of the line, found 'over' ('over' follows a setting)",
+            ),
+        ] {
+            let errs = lerr(&mut session(), line);
+            let said: Vec<String> = errs.iter().map(ToString::to_string).collect();
+            assert_eq!(said.join("\n"), text, "{line}");
+        }
     }
 }

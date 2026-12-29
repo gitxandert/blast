@@ -3,6 +3,7 @@
 
 use crate::audio_processing::commands::*;
 use crate::audio_processing::engine::glide::Curve;
+use crate::audio_processing::engine::group::voices_in;
 use crate::audio_processing::engine::{
     Conductor, Garbage, Table, Tuning, VoiceParam, effective_tuning,
 };
@@ -65,7 +66,7 @@ impl Conductor {
                 };
                 g.state.tuning = tuning;
                 // members that follow it keep their pitch until their next note
-                for m in &g.members {
+                for m in voices_in(&self.groups, group) {
                     if let Some(v) = self.voices.get_mut(m.index())
                         && v.state.tuning.is_none()
                     {

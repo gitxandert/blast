@@ -1,6 +1,7 @@
 //! Groups of Voices.
 
 use super::errors::{CmdErr, CmdResult};
+use super::follow::{ClockOf, Follow, own_from};
 use super::reprs::{
     EngineState, GroupId, ProcId, ProcOwner, TempoId, TempoLink, TempoOwner, VoiceId, alloc,
 };
@@ -22,17 +23,27 @@ pub struct GroupRepr {
     pub(crate) tempo: TempoId,
     #[allow(dead_code)] // for TMP's tempo listing (wave 3)
     pub(crate) link: TempoLink,
+    /// Its own clock (`on`), and what it listens to (`follow=`).
+    pub(crate) own: Option<ClockOf>,
+    pub(crate) follow: Follow,
     /// Its period in ticks of its clock (`in N`, G5).
     pub(crate) period: u32,
     /// What its members are scaled by (`gain=`).
     pub(crate) gain: f32,
-    /// In the order the block lists them.
+    /// The group it is in (GROUPSb).
+    pub(crate) parent: Option<GroupId>,
+    /// Its voices, in the order the block lists them.
     pub(crate) members: Vec<VoiceId>,
     pub(crate) member_names: HashMap<String, VoiceId>,
     /// Its seqs by name (`group.name`).
     pub(crate) procs: BTreeMap<String, ProcId>,
     /// The engine's `GroupState.active`; kept for CLKG's clock run states.
     pub(crate) active: bool,
+    /// `mute`d: silent, but it goes on.
+    pub(crate) muted: bool,
+    /// Stopped or paused by name, and not started since: a send to it doesn't
+    /// start it.
+    pub(crate) off: bool,
     /// Effects on its mix, in chain order (FXb).
     pub(crate) fx: Vec<super::FxRepr>,
     /// Room the engine's chain has (see `VoiceRepr::fx_cap`).
@@ -63,6 +74,13 @@ pub enum GroupOp {
     /// whichever that is when the line runs (`GroupEditArgs::group` is where
     /// it goes; REQ-160).
     Move(VoiceId),
+    /// Another group goes in it, from wherever that is (not if it would then
+    /// be in itself).
+    Nest(GroupId),
+    /// A group in it goes to the next group out, or to the top level.
+    Unnest(GroupId),
+    /// It starts, if it isn't running (a send goes to it).
+    Run,
     /// The group itself goes. What is still in it is removed with it
     /// (`members`), or leaves it as `Leave` does. In a line that waited
     /// (`waits`) its clocks go too, if nothing reads them by then.
@@ -105,7 +123,20 @@ pub(crate) fn remove_group_in(es: &mut EngineState, group: GroupId) -> Command {
         .map(|g| g.members.clone())
         .unwrap_or_default();
     let mut cmds: Vec<Command> = Vec::new();
+    // (in a line that waits each has a removal of its own)
+    for inner in es.inner_groups(group) {
+        let cmd = remove_group_in(es, inner);
+        if !es.staging {
+            cmds.push(cmd);
+        }
+    }
     for m in members {
+        // one a waiting line will put in it isn't there; that line is dropped.
+        // If it has just run, the group in the engine goes with it
+        if !es.staging && es.is_pending(AnyId::Voice(m)) {
+            leave_group_in(es, m, false);
+            continue;
+        }
         match es.unload_voice(m) {
             // a line that waits takes who is in the group when it runs, so it
             // names no member (`GroupOp::Remove`)
@@ -141,11 +172,12 @@ fn drop_group_in(es: &mut EngineState, group: GroupId, members: bool) -> Command
     es.key_gone
         .retain(|(o, _, _)| *o != super::FxOwner::Group(group));
     es.drop_key_refs(super::KeyTarget::Group(group), &repr.name);
-    if es.group_names.get(&repr.name) == Some(&group) {
-        es.group_names.remove(&repr.name);
-    }
+    es.drop_group_name(&repr.name, group);
     es.limbo.retain(|l| l.id != AnyId::Group(group));
     es.ids.groups.free(group);
+    for g in es.groups.values_mut().filter(|g| g.parent == Some(group)) {
+        g.parent = repr.parent;
+    }
 
     // its seqs go with it (the engine retires them in GroupOp::Remove)
     for p in repr.procs.values() {
@@ -162,6 +194,7 @@ fn drop_group_in(es: &mut EngineState, group: GroupId, members: bool) -> Command
     cmds.extend(es.orphan_buffers(BufSource::Group(group), &repr.name));
 
     // the tempos the group owned: its clock, and any of its seqs'
+    let mut stays = None;
     let owned: Vec<TempoId> = es
         .tempos
         .values()
@@ -173,7 +206,12 @@ fn drop_group_in(es: &mut EngineState, group: GroupId, members: bool) -> Command
             if let Some(r) = es.tempos.get_mut(&t) {
                 r.owner = TempoOwner::Context;
             }
-            es.context_names.insert(repr.name.clone(), t);
+            // (another group may have the name)
+            let name = es.free_name(&repr.name, None);
+            es.context_names.insert(name, t);
+            // (for those that say `on` this group; the others go on to theirs)
+            es.left_clocks.push(t);
+            stays = Some(t);
         } else {
             es.tempos.remove(&t);
             es.ids.tempos.free(t);
@@ -188,6 +226,7 @@ fn drop_group_in(es: &mut EngineState, group: GroupId, members: bool) -> Command
         }
     }
 
+    es.forget_clock_of(ClockOf::Group(group), stays.or(Some(repr.tempo)));
     let linked = TempoLink::Group(group);
     for v in es.voices.values_mut().filter(|v| v.link == linked) {
         v.link = TempoLink::Context;
@@ -203,17 +242,28 @@ fn drop_group_in(es: &mut EngineState, group: GroupId, members: bool) -> Command
 
 /// Dissolves `group` in the mirror: every member leaves, then the group goes.
 pub(crate) fn dissolve_group_in(es: &mut EngineState, group: GroupId) -> Command {
-    let members = es
-        .groups
-        .get(&group)
-        .map(|g| g.members.clone())
-        .unwrap_or_default();
-    let mut cmds: Vec<Command> = members
-        .into_iter()
-        .map(|m| leave_group_in(es, m, false))
-        .collect();
+    let mut cmds = empty_group_in(es, group);
     cmds.push(drop_group_in(es, group, false));
     Command::Batch(BatchArgs { cmds })
+}
+
+// Takes all that is in `group` out of it. For a line that waits, what an earlier
+// one removes is gone by then.
+fn empty_group_in(es: &mut EngineState, group: GroupId) -> Vec<Command> {
+    let gone = |es: &EngineState, id| es.staging && es.in_limbo(id);
+    let members = es.groups.get(&group).map(|g| g.members.clone());
+    let mut cmds: Vec<Command> = Vec::new();
+    for m in members.unwrap_or_default() {
+        if !gone(es, AnyId::Voice(m)) {
+            cmds.push(leave_group_in(es, m, false));
+        }
+    }
+    for inner in es.inner_groups(group) {
+        if !gone(es, AnyId::Group(inner)) {
+            cmds.push(unnest_in(es, inner));
+        }
+    }
+    cmds
 }
 
 /// The link of a voice that had `link` once it is out of `group`, which has
@@ -239,6 +289,23 @@ pub(crate) fn left_link(
     }
 }
 
+/// Takes `inner` out of the group it is in, into the next one out.
+pub(crate) fn unnest_in(es: &mut EngineState, inner: GroupId) -> Command {
+    let around = es.groups.get(&inner).and_then(|g| g.parent);
+    let Some((outer, from)) = around.and_then(|o| Some((o, es.groups.get(&o)?))) else {
+        return no_cmds();
+    };
+    let (link, active, to) = (from.link, from.active, from.parent);
+    if let Some(g) = es.groups.get_mut(&inner) {
+        g.link = left_link(g.link, outer, link, false);
+        // as for a voice: in a paused group it was silent
+        g.active &= active;
+        g.parent = to;
+    }
+    edit(outer, GroupOp::Unnest(inner))
+}
+
+// (a voice that isn't on its way elsewhere goes to the next group out)
 fn leave_group_in(es: &mut EngineState, voice: VoiceId, moving: bool) -> Command {
     let Some(group) = es.voices.get(&voice).and_then(|v| v.group) else {
         return no_cmds();
@@ -259,7 +326,13 @@ fn leave_group_in(es: &mut EngineState, voice: VoiceId, moving: bool) -> Command
         g.members.retain(|m| *m != voice);
         g.member_names.remove(&name);
     }
-    es.voice_names.insert(name, voice);
+    let next = es.groups.get(&group).and_then(|g| g.parent);
+    match next.filter(|g| !moving && es.has_room(*g)) {
+        Some(g) => es.put_member(voice, name, g),
+        None => {
+            es.voice_names.insert(name, voice);
+        }
+    }
 
     let follows = link.follows_parent();
     edit(
@@ -271,7 +344,102 @@ fn leave_group_in(es: &mut EngineState, voice: VoiceId, moving: bool) -> Command
     )
 }
 
+impl EngineState {
+    /// `g`, the group it is in, the one that is in, and so on.
+    pub(crate) fn outward(&self, g: Option<GroupId>) -> impl Iterator<Item = &GroupRepr> {
+        let at = |g: Option<GroupId>| self.groups.get(&g?);
+        std::iter::successors(at(g), move |r| at(r.parent)).take(self.groups.len())
+    }
+
+    /// Whether `inner` is `outer`, or in it at any depth.
+    pub(crate) fn is_within(&self, inner: GroupId, outer: GroupId) -> bool {
+        self.outward(Some(inner)).any(|r| r.id == outer)
+    }
+
+    /// The groups that are in `g` itself.
+    pub(crate) fn inner_groups(&self, g: GroupId) -> Vec<GroupId> {
+        let inside = self.groups.values().filter(|r| r.parent == Some(g));
+        inside.map(|r| r.id).collect()
+    }
+
+    /// `g` and every group in it, at any depth, each before those in it.
+    pub(crate) fn groups_in(&self, g: GroupId) -> Vec<GroupId> {
+        let mut out = vec![g];
+        for inner in self.inner_groups(g) {
+            out.extend(self.groups_in(inner));
+        }
+        out
+    }
+
+    /// Every voice in `g`, at any depth.
+    pub(crate) fn voices_in(&self, g: GroupId) -> Vec<VoiceId> {
+        let groups = self.groups_in(g).into_iter();
+        let members = groups.filter_map(|g| Some(self.groups.get(&g)?.members.clone()));
+        members.flatten().collect()
+    }
+
+    /// Whether a voice or a group called `name` is in `g` itself.
+    pub(crate) fn has_member(&self, g: GroupId, name: &str) -> bool {
+        (self.groups.get(&g)).is_some_and(|r| r.member_names.contains_key(name))
+            || (self.groups.values()).any(|r| r.parent == Some(g) && r.name == name)
+    }
+
+    /// Whether a voice called `name` is in `g` itself.
+    pub(crate) fn has_voice(&self, g: GroupId, name: &str) -> bool {
+        let voices = (self.groups.get(&g)).map(|r| r.member_names.keys());
+        voices.is_some_and(|mut v| v.any(|n| n == name))
+    }
+
+    fn has_room(&self, g: GroupId) -> bool {
+        let limit = self.limits.group_members as usize;
+        self.groups.get(&g).is_some_and(|r| r.members.len() < limit)
+    }
+
+    fn put_member(&mut self, voice: VoiceId, name: String, group: GroupId) {
+        if let Some(g) = self.groups.get_mut(&group) {
+            g.members.push(voice);
+            g.member_names.entry(name).or_insert(voice);
+        }
+        if let Some(v) = self.voices.get_mut(&voice) {
+            v.group = Some(group);
+        }
+    }
+}
+
 impl CmdProcessor {
+    /// Puts `inner` in `outer`, and in no other group. If it follows its
+    /// parent it goes on that group's clock, with what follows it.
+    pub(crate) fn nest_group(&mut self, inner: GroupId, outer: GroupId) -> CmdResult<Command> {
+        let es = &self.engine_state;
+        let (Some(i), Some(o)) = (es.groups.get(&inner), es.groups.get(&outer)) else {
+            return Ok(no_cmds());
+        };
+        let (follows, tempo) = (i.link.follows_parent(), o.tempo);
+        let mut cmds = Vec::new();
+        if follows {
+            cmds.push(self.move_to_clock(
+                TempoTarget::Group(inner),
+                TempoChoice::Shared(tempo),
+                TempoLink::Group(outer),
+            )?);
+        }
+        if let Some(g) = self.engine_state.groups.get_mut(&inner) {
+            g.parent = Some(outer);
+        }
+        self.silent_nested(inner, Some(outer));
+        cmds.push(edit(outer, GroupOp::Nest(inner)));
+        Ok(Command::Batch(BatchArgs { cmds }))
+    }
+
+    /// Takes `inner` out of the group it is in, into the next one out, on the
+    /// clock it hears now.
+    pub(crate) fn unnest_group(&mut self, inner: GroupId) -> Command {
+        let cmd = unnest_in(&mut self.engine_state, inner);
+        let to = self.engine_state.groups.get(&inner).and_then(|g| g.parent);
+        self.silent_nested(inner, to);
+        cmd
+    }
+
     /// Sets a group's gain in the mirror (the glide's target, for
     /// `frames > 0`) and returns the command. A random gain ends (RNDc).
     pub(crate) fn set_group_gain(
@@ -393,6 +561,7 @@ impl CmdProcessor {
         if let Some(v) = es.voices.get_mut(&voice) {
             v.group = Some(group);
         }
+        self.silent_member(voice, Some(group));
         cmds.push(edit(
             group,
             GroupOp::Join {
@@ -403,8 +572,8 @@ impl CmdProcessor {
         Ok(Command::Batch(BatchArgs { cmds }))
     }
 
-    /// Takes `voice` out of its group, back to the top level, on the clock it
-    /// hears now. A member that followed the group follows what the group
+    /// Takes `voice` out of its group, into the group that one is in or back to
+    /// the top level, on the clock it hears now. A member that followed the group follows what the group
     /// follows: `main` again if the group did, else the clock the group is
     /// on. If the group has a clock of its own, the voice stays on it
     /// (linked to the group; `drop_group` promotes it when the group goes).
@@ -412,7 +581,10 @@ impl CmdProcessor {
     /// its group follows its parent again whatever the group was on, so the
     /// next join or `group` takes it to the new group's clock.
     pub(crate) fn leave_group(&mut self, voice: VoiceId, moving: bool) -> Command {
-        leave_group_in(&mut self.engine_state, voice, moving)
+        let cmd = leave_group_in(&mut self.engine_state, voice, moving);
+        let to = self.engine_state.voices.get(&voice).and_then(|v| v.group);
+        self.silent_member(voice, to);
+        cmd
     }
 
     /// The command that takes `voice` out of whatever group it is in when the
@@ -426,13 +598,22 @@ impl CmdProcessor {
     /// Dissolves `group`: every member leaves (`leave_group`), then the
     /// group goes.
     pub(crate) fn dissolve_group(&mut self, group: GroupId) -> Command {
+        self.silent_members_leave(group);
         let es = &mut self.engine_state;
-        // a line that waits only marks the group (PKb3)
+        // a line that waits only marks the group (PKb3); for those after it
+        // nothing is in it any more
         if es.staging {
-            es.staged_removal(AnyId::Group(group), true, |es| {
-                Ok(dissolve_group_in(es, group))
-            })
-            .unwrap_or_else(|_| no_cmds())
+            let gone = es
+                .staged_removal(AnyId::Group(group), true, |es| {
+                    empty_group_in(es, group);
+                    Ok(drop_group_in(es, group, false))
+                })
+                .unwrap_or_else(|_| no_cmds());
+            let mut cmds = empty_group_in(es, group);
+            // (they are off its clock before it goes, which may end the clock)
+            cmds.extend(self.settle_follow());
+            cmds.push(gone);
+            Command::Batch(BatchArgs { cmds })
         } else {
             dissolve_group_in(es, group)
         }
@@ -442,12 +623,7 @@ impl CmdProcessor {
     /// something outside the group follows (`on member`) stops it: the
     /// followers are returned for the error.
     pub(crate) fn remove_group(&mut self, group: GroupId) -> Result<Command, Vec<TempoUser>> {
-        let members = self
-            .engine_state
-            .groups
-            .get(&group)
-            .map(|g| g.members.clone())
-            .unwrap_or_default();
+        let members = self.engine_state.voices_in(group);
         let es = &self.engine_state;
         let inside = |u: &TempoUser| match *u {
             TempoUser::Voice(v) => members.contains(&v),
@@ -455,7 +631,8 @@ impl CmdProcessor {
                 .procs
                 .get(&p)
                 .is_some_and(|r| matches!(r.owner, ProcOwner::Voice(v) if members.contains(&v))),
-            TempoUser::Group(_) | TempoUser::Vis(_) => false,
+            TempoUser::Group(g) => es.is_within(g, group),
+            TempoUser::Vis(_) => false,
         };
         let followers: Vec<TempoUser> = members
             .iter()
@@ -465,12 +642,30 @@ impl CmdProcessor {
         if !followers.is_empty() {
             return Err(followers);
         }
+        self.silent_members_leave(group);
         Ok(self.remove_group_unchecked(group))
     }
 
     /// `remove_group` for a caller that removes whatever follows the members
     /// too (`remove all`).
     pub(crate) fn remove_group_unchecked(&mut self, group: GroupId) -> Command {
+        // (each group in it is marked too)
+        if self.engine_state.staging {
+            let mut cmds: Vec<Command> = Vec::new();
+            for inner in self.engine_state.inner_groups(group) {
+                if !self.engine_state.in_limbo(AnyId::Group(inner)) {
+                    cmds.push(self.remove_group_unchecked(inner));
+                }
+            }
+            if !cmds.is_empty() {
+                cmds.push(self.remove_group_marked(group));
+                return Command::Batch(BatchArgs { cmds });
+            }
+        }
+        self.remove_group_marked(group)
+    }
+
+    fn remove_group_marked(&mut self, group: GroupId) -> Command {
         let es = &mut self.engine_state;
         // a line that waits only marks the group: it and its members stay
         // until the line runs (PKb3)
@@ -594,18 +789,23 @@ impl CmdProcessor {
                 name: name.to_string(),
                 tempo: group_tempo,
                 link,
+                own: own_from(group_tempo, link),
+                follow: Follow::Own,
                 period,
                 gain: 1.0,
+                parent: None,
                 members: members.clone(),
                 member_names,
                 procs: BTreeMap::new(),
+                muted: false,
+                off: false,
                 active: false,
                 fx: Vec::new(),
                 fx_cap: 0,
                 tuning: None,
             },
         );
-        es.group_names.insert(name.to_string(), group);
+        es.group_names.entry(name.to_string()).or_insert(group);
 
         Ok(Command::Group(GroupArgs {
             group,
@@ -911,15 +1111,16 @@ mod tests {
             "group drums { c }",
             "drums { a }",
             "kit { c }",
-            "ungroup kit.b",
+            "ungroup kit.b kit.a drums.c",
         ] {
             ok(&mut cp, l);
         }
         let text = round_trips(&cp, &names);
         // b is back on the top level, with its own clock
         assert!(text.contains("voice b from \"b\" on 93b"), "{text}");
-        assert_eq!(members(&cp, "kit"), vec![VoiceId(2)]);
-        assert_eq!(members(&cp, "drums"), vec![VoiceId(0)]);
+        // a and c were copied, and the ones they were copied from went
+        assert_eq!(members(&cp, "kit"), vec![vid(&cp, "kit.c")]);
+        assert_eq!(members(&cp, "drums"), vec![vid(&cp, "drums.a")]);
     }
 
     #[test]

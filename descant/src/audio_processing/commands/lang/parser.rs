@@ -1,7 +1,7 @@
 //! Recursive-descent parser for the grammar of REQ-056 §2.
 
 use super::ast::*;
-use super::errors::{Code, LangErr, Source, Span, not_here};
+use super::errors::{Code, LangErr, Source, Span, no_roll_here, not_here};
 use super::lexer::{KEYWORDS, Kw, Tok, Token, dur_unit, lex, pitch_unit};
 use crate::audio_processing::engine::fx::{FxType, spec};
 use crate::audio_processing::engine::glide::{CURVE_WORDS, Curve, CurveError};
@@ -34,6 +34,8 @@ pub fn parse(src: Source) -> Result<Parse, Vec<LangErr>> {
         last_end: (0, 0),
         depth: 0,
         lines: src.text.split('\n').map(|l| l.chars().collect()).collect(),
+        signed_time: false,
+        lists: Vec::new(),
     };
     let script = p.script();
     if !p.errs.is_empty() {
@@ -55,6 +57,33 @@ type PResult<T> = Result<T, Fail>;
 /// (keeps recursion bounded on hostile input).
 const MAX_DEPTH: u32 = 64;
 
+/// The most names that `v1..v8` can stand for, over a whole path.
+const MAX_NAMES: usize = 64;
+
+/// The names `first..last` stands for: one word with a number at both ends,
+/// up or down. Zeros in front stay (`v01..v12`). `None` if it is no range.
+fn names_between(first: &str, last: &str) -> Option<(usize, impl Iterator<Item = String>)> {
+    let split = |n: &str| {
+        let word = n.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        // (room for more digits than anyone counts to)
+        let no = n[word..].parse::<u128>().ok()?;
+        Some((n[..word].to_string(), n[word..].to_string(), no))
+    };
+    let ((word, digits, from), (other, last_digits, to)) = (split(first)?, split(last)?);
+    if word != other {
+        return None;
+    }
+    let padded = digits.starts_with('0') || last_digits.starts_with('0');
+    let width = if padded { digits.len() } else { 0 };
+    let name = move |no: u128| format!("{word}{no:0width$}");
+    if name(from) != first || name(to) != last {
+        return None;
+    }
+    let n = usize::try_from(from.abs_diff(to)).map_or(usize::MAX, |n| n.saturating_add(1));
+    let step = move |i: u128| if from <= to { from + i } else { from - i };
+    Some((n, (0..n as u128).map(move |i| name(step(i)))))
+}
+
 struct Parser {
     toks: Vec<Token>,
     pos: usize,
@@ -65,6 +94,12 @@ struct Parser {
     depth: u32,
     /// The source, by line, to rebuild a bare file name from its tokens.
     lines: Vec<Vec<char>>,
+    /// The value being read is a `depth=`, which may be a negative time
+    /// (`-4ms`); nothing else may.
+    signed_time: bool,
+    /// The names of each `on c1..c8` and `tuning=t1..t8` read so far, by where
+    /// it is. Its item holds the first of them until `spread` deals them out.
+    lists: Vec<(Span, Vec<Vec<Ident>>)>,
 }
 
 impl Parser {
@@ -314,13 +349,130 @@ impl Parser {
             }
             return self.wait().map(Part::Wait);
         }
-        let mut stmts = vec![self.stmt()?];
+        let mut stmts = Vec::new();
+        self.stmts(&mut stmts)?;
         while *self.peek() == Tok::Kw(Kw::And) {
             self.bump();
             self.continue_line()?;
-            stmts.push(self.stmt()?);
+            self.stmts(&mut stmts)?;
         }
         Ok(Part::And(stmts))
+    }
+
+    // a statement; `a b gain=0` and `v1..v8 gain=0` are one for each name
+    fn stmts(&mut self, out: &mut Vec<Stmt>) -> PResult<()> {
+        let more = self.more_names();
+        if more == 0 {
+            if matches!(self.peek(), Tok::Kind(_) | Tok::Name(_) | Tok::Str(_)) {
+                return self.object(out);
+            }
+            out.push(self.stmt()?);
+            return Ok(());
+        }
+        let start = self.span();
+        let mut targets = Vec::with_capacity(more + 1);
+        for _ in 0..=more {
+            targets.extend(self.targets()?);
+        }
+        let mut items = Vec::new();
+        let mut end = self.span();
+        while let Some(item) = self.item(None)? {
+            items.push(item);
+            self.made(&mut items)?;
+            end = items.last().map_or(end, item_span);
+        }
+        if matches!(self.peek(), Tok::LBrace | Tok::Pipe) {
+            return Err(self.fail_here(Code::Unexpected, "a block belongs to one name".into()));
+        }
+        let whole = Object {
+            kind: None,
+            target: Target::Path(Vec::new()),
+            items,
+            block: None,
+            pipe: None,
+            span: start.to(end),
+        };
+        self.spread(whole, targets, out)
+    }
+
+    // `whole` for each of `targets`, with its own clock and tuning of a list
+    fn spread(&mut self, whole: Object, targets: Vec<Target>, out: &mut Vec<Stmt>) -> PResult<()> {
+        let n = targets.len();
+        let mut lists = Vec::new();
+        for (i, item) in whole.items.iter().enumerate() {
+            let at = match item {
+                Item::On(ClockRef::Path(path)) => path.first().map(|i| i.span),
+                Item::Setting(_, Value::Word(w), _) => Some(w.span),
+                _ => None,
+            };
+            let Some(list) = self.lists.iter().position(|l| Some(l.0) == at) else {
+                continue;
+            };
+            let (span, list) = self.lists.swap_remove(list);
+            if list.len() != n {
+                let what = if matches!(item, Item::On(_)) {
+                    "clocks"
+                } else {
+                    "tunings"
+                };
+                let names = if n == 1 { "name" } else { "names" };
+                return Err(self.push(
+                    LangErr::new(
+                        Code::WrongType,
+                        span,
+                        format!("{} {what} for {n} {names}", list.len()),
+                    )
+                    .with_hint("one for all of them, or as many as there are names"),
+                ));
+            }
+            lists.push((i, list));
+        }
+        for (nth, target) in targets.into_iter().enumerate() {
+            let mut o = Object {
+                span: match n {
+                    1 => whole.span,
+                    _ => target_span(&target).to(whole.span),
+                },
+                target,
+                ..whole.clone()
+            };
+            for (i, list) in &lists {
+                match &mut o.items[*i] {
+                    Item::On(ClockRef::Path(path)) => *path = list[nth].clone(),
+                    Item::Setting(_, Value::Word(w), _) => {
+                        if let Some(name) = list[nth].first() {
+                            *w = name.clone();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(Stmt::Object(o));
+        }
+        Ok(())
+    }
+
+    // how many names follow the first in `a b.lo c gain=0`: 0 unless a
+    // setting, `on` or `in` comes after them
+    fn more_names(&self) -> usize {
+        let is_name = |i: usize| matches!(self.peek_at(i).kind, Tok::Name(_));
+        let mut at = 0;
+        let mut names = 0;
+        while is_name(at) && self.peek_at(at + 1).kind != Tok::Eq {
+            at += 1;
+            while matches!(self.peek_at(at).kind, Tok::Dot | Tok::DotDot) && is_name(at + 1) {
+                at += 2;
+            }
+            names += 1;
+        }
+        let t = &self.peek_at(at).kind;
+        let setting = (matches!(t, Tok::Name(_)) || t.keyword_text().is_some())
+            && self.peek_at(at + 1).kind == Tok::Eq;
+        if setting || matches!(t, Tok::Kw(Kw::On | Kw::In)) {
+            usize::saturating_sub(names, 1)
+        } else {
+            0
+        }
     }
 
     // `end`, `end NAME`, `end after D [by CLOCK]`
@@ -354,7 +506,7 @@ impl Parser {
     // `wait D [by CLOCK]`; also the `after D [by CLOCK]` of `end after`
     fn wait(&mut self) -> PResult<Wait> {
         let at = self.bump().span;
-        if self.random_ahead() {
+        if self.random_ahead() || self.timed_random_ahead() {
             return Err(self.random_refused());
         }
         if !matches!(
@@ -401,6 +553,9 @@ impl Parser {
         } else {
             WhenWord::After
         };
+        if self.random_ahead() || self.timed_random_ahead() {
+            return Err(self.random_refused());
+        }
         let n = self.number()?;
         let mut end = n.span();
         let mut by = None;
@@ -423,6 +578,7 @@ impl Parser {
         match self.peek().clone() {
             Tok::Act(_) => self.action().map(Stmt::Action),
             Tok::Kw(Kw::Let) => self.let_stmt().map(Stmt::Let),
+            Tok::Kw(Kw::Reroll) => self.reroll().map(Stmt::Reroll),
             Tok::Kw(Kw::Source) => {
                 let t = self.bump();
                 let path = self.source_path("source")?;
@@ -451,7 +607,6 @@ impl Parser {
             Tok::Kw(Kw::State | Kw::Check | Kw::Help | Kw::Quit | Kw::Clear) => {
                 self.query().map(Stmt::Query)
             }
-            Tok::Kind(_) | Tok::Name(_) | Tok::Str(_) => self.object().map(Stmt::Object),
             _ => Err(self.unexpected("a statement")),
         }
     }
@@ -603,10 +758,22 @@ impl Parser {
                     };
                     Target::Path(vec![Ident { name, span: vis }, part])
                 }
-                _ => self.target()?,
+                _ => {
+                    targets.extend(self.targets()?);
+                    end = end.to_last(self);
+                    continue;
+                }
             };
             end = target_span(&tg);
             targets.push(tg);
+        }
+        // `cut` alone is `cut all`
+        if targets.is_empty() && word == ActionWord::Cut {
+            return Ok(Action {
+                word: (word, t.span),
+                targets: ActionTargets::All(t.span),
+                span: t.span,
+            });
         }
         if targets.is_empty() {
             return Err(self.unexpected("a name or 'all'"));
@@ -625,33 +792,100 @@ impl Parser {
         if !self.eat(&Tok::Eq) {
             return Err(self.unexpected("'=' after the name"));
         }
-        if self.random_ahead() {
-            return Err(self.random_refused());
-        }
+        let start = self.span();
         let value = self.value(eq)?;
-        if matches!(value, Value::Word(_) | Value::Words(_) | Value::Str(_)) {
+        if matches!(value, Value::Words(_)) {
             return Err(self.push(LangErr::new(
                 Code::WrongType,
                 name.span,
-                "a 'let' value is a number, a clock or a duration",
+                "a variable holds one word",
             )));
         }
-        let end = value_span(&value).unwrap_or(eq);
+        self.every_outside(&value)?;
+        if let Some(span) = drawn_by_note(&value) {
+            return Err(self.push(not_here(span)));
+        }
+        let mut end = start.to_last(self);
+        let mut made = None;
+        if *self.peek() == Tok::Eq {
+            let eq = self.bump().span;
+            let recipe = self.value(eq)?;
+            if !value_drawn(&recipe) {
+                return Err(self.no_recipe(eq));
+            }
+            if let Some(span) = drawn_by_note(&recipe) {
+                return Err(self.push(not_here(span)));
+            }
+            end = start.to_last(self);
+            made = Some(recipe);
+        }
         Ok(Let {
             name,
             value,
+            made,
             span: t.span.to(end),
         })
     }
 
-    fn object(&mut self) -> PResult<Object> {
+    // `reroll [names] [every D [by CLOCK]] [over D [CURVE]]`, the last two in
+    // either order; `reroll stop [names]`
+    fn reroll(&mut self) -> PResult<Reroll> {
+        let start = self.bump().span;
+        let stop = self.eat(&Tok::Act(ActionWord::Stop));
+        let mut r = Reroll {
+            names: Vec::new(),
+            every: None,
+            by: None,
+            over: None,
+            stop,
+            span: start,
+        };
+        loop {
+            match self.peek().clone() {
+                Tok::Name(n) if n == "every" && !stop && r.every.is_none() => {
+                    let at = self.bump().span;
+                    r.every = Some(self.timing_duration(at, "every")?);
+                    if self.eat(&Tok::Kw(Kw::By)) {
+                        r.by = Some(self.clockref()?);
+                    }
+                }
+                Tok::Kw(Kw::Over) if !stop && r.over.is_none() => {
+                    let at = self.bump().span;
+                    let value = self.timing_duration(at, "over")?;
+                    let span = at.to_last(self);
+                    let curve = self.curve()?;
+                    r.over = Some(Over { value, span, curve });
+                }
+                // the names come first
+                Tok::Name(_) if r.every.is_none() && r.over.is_none() => {
+                    r.names
+                        .extend(self.paths()?.into_iter().map(RerollName::Path));
+                }
+                Tok::Var(name) if r.every.is_none() && r.over.is_none() => {
+                    let span = self.bump().span;
+                    r.names.push(RerollName::Var(Ident { name, span }));
+                }
+                Tok::Kw(Kw::By) => {
+                    return Err(self.fail_here(
+                        Code::WrongType,
+                        "'by' needs 'every' before it: every 4b by main".into(),
+                    ));
+                }
+                _ => break,
+            }
+        }
+        r.span = start.to_last(self);
+        Ok(r)
+    }
+
+    fn object(&mut self, out: &mut Vec<Stmt>) -> PResult<()> {
         let start = self.span();
         let mut kind = None;
         if let Tok::Kind(k) = *self.peek() {
             kind = Some((k, self.bump().span));
         }
-        let target = self.target()?;
-        let mut end = target_span(&target);
+        let targets = self.targets()?;
+        let mut end = start.to_last(self);
         let mut items = Vec::new();
         let kind_word = kind.map(|k| k.0);
         loop {
@@ -664,8 +898,9 @@ impl Parser {
             if kind_word == Some(Kind::Morph) {
                 self.no_morph_glide(&item)?;
             }
-            end = item_span(&item);
             items.push(item);
+            self.made(&mut items)?;
+            end = items.last().map_or(end, item_span);
         }
         let mut block = None;
         if *self.peek() == Tok::LBrace {
@@ -681,17 +916,18 @@ impl Parser {
             }
             pipe = Some(rs);
         }
-        Ok(Object {
+        let whole = Object {
             kind,
-            target,
+            target: Target::Path(Vec::new()),
             items,
             block,
             pipe,
             span: start.to(end),
-        })
+        };
+        self.spread(whole, targets, out)
     }
 
-    /// `every 2b` and `over 1b`, as in `(rand(1, 4) every 2b over 1b)`: a morph
+    /// `every 2b` and `over 1b`, as in `(roll(1, 4) every 2b over 1b)`: a morph
     /// has them as settings.
     fn no_morph_word(&mut self) -> PResult<()> {
         let word = match self.peek() {
@@ -768,16 +1004,18 @@ impl Parser {
     fn pipe(&mut self) -> PResult<Vec<Receiver>> {
         let bar = self.bump();
         self.continue_line()?;
-        let mut rs = vec![self.receiver(bar.span)?];
+        let mut rs = Vec::new();
+        self.receiver(bar.span, &mut rs)?;
         while *self.peek() == Tok::Comma {
             self.bump();
             self.continue_line()?;
-            rs.push(self.receiver(bar.span)?);
+            self.receiver(bar.span, &mut rs)?;
         }
         Ok(rs)
     }
 
-    fn receiver(&mut self, bar: Span) -> PResult<Receiver> {
+    // (`trig v1..v4` is four)
+    fn receiver(&mut self, bar: Span, out: &mut Vec<Receiver>) -> PResult<()> {
         let Tok::Recv(kind) = *self.peek() else {
             if *self.peek() == Tok::Bad {
                 return Err(Fail);
@@ -794,13 +1032,17 @@ impl Parser {
             return Err(self.push(e));
         };
         let kind = (kind, self.bump().span);
-        let mut target = None;
-        if matches!(self.peek(), Tok::Name(_)) && *self.peek_at(1).kind_ref() != Tok::Eq {
-            target = Some(self.path()?);
+        let mut targets = vec![None];
+        if matches!(self.peek(), Tok::Name(_))
+            && *self.peek_at(1).kind_ref() != Tok::Eq
+            && !self.random_ahead()
+        {
+            targets = self.paths()?.into_iter().map(Some).collect();
         }
         let mut items = Vec::new();
         loop {
             match self.peek() {
+                Tok::Eq if !items.is_empty() => self.made(&mut items)?,
                 Tok::Dur(..) => items.push(Item::Clock(self.clock_lit()?)),
                 Tok::LParen if self.paren_unit_ahead() => {
                     items.push(Item::Clock(self.clock_lit()?))
@@ -811,7 +1053,7 @@ impl Parser {
                     }
                     items.push(Item::Step(self.step()?));
                 }
-                Tok::Name(_) if self.random_ahead() => return Err(self.random_refused()),
+                Tok::Name(_) if self.random_ahead() => items.push(Item::Step(self.step()?)),
                 // `melo` settings: `order=urn rand=0.2`
                 Tok::Name(_) if *self.peek_at(1).kind_ref() == Tok::Eq => {
                     let Some(item) = self.item(None)? else { break };
@@ -820,14 +1062,63 @@ impl Parser {
                 _ => break,
             }
         }
-        Ok(Receiver {
+        out.extend(targets.into_iter().map(|target| Receiver {
             kind,
             target,
-            items,
-        })
+            items: items.clone(),
+        }));
+        Ok(())
     }
 
     // ---- items ----
+
+    /// `= RECIPE` after the last of `items`, as `state` prints it.
+    fn made(&mut self, items: &mut Vec<Item>) -> PResult<()> {
+        if *self.peek() != Tok::Eq {
+            return Ok(());
+        }
+        let eq = self.span();
+        let last = match items.last() {
+            Some(i @ (Item::Setting(..) | Item::In(_) | Item::Step(_) | Item::Clock(_))) => {
+                i.clone()
+            }
+            Some(i @ Item::On(ClockRef::Lit(_))) => i.clone(),
+            _ => return Err(self.unexpected("a setting before '='")),
+        };
+        self.bump();
+        let recipe = match last {
+            Item::Setting(id, ..) => vec![Item::Setting(id, self.value(eq)?, None)],
+            Item::In(_) => vec![Item::In(self.number()?)],
+            Item::On(_) => vec![Item::On(ClockRef::Lit(self.clock_lit()?))],
+            Item::Clock(_) => vec![Item::Clock(self.clock_lit()?)],
+            _ => {
+                let mut steps = vec![Item::Step(self.step()?)];
+                while matches!(self.peek(), Tok::Num(_) | Tok::Var(_) | Tok::LParen)
+                    || self.random_ahead()
+                    || (*self.peek() == Tok::Minus && self.minus_literal())
+                {
+                    steps.push(Item::Step(self.step()?));
+                }
+                steps
+            }
+        };
+        if !recipe.iter().any(item_drawn) {
+            return Err(self.no_recipe(eq));
+        }
+        items.push(Item::Made(recipe));
+        Ok(())
+    }
+
+    fn no_recipe(&mut self, eq: Span) -> Fail {
+        self.push(
+            LangErr::new(
+                Code::Unexpected,
+                eq,
+                "a second '=' says how the value was made, with roll(…), pick(…) or a $variable",
+            )
+            .with_hint("gain=0.24 = roll(0.1, 0.3)"),
+        )
+    }
 
     /// The next item of an object statement, or `None` at its end.
     fn item(&mut self, kind: Option<Kind>) -> PResult<Option<Item>> {
@@ -855,7 +1146,40 @@ impl Parser {
                     None,
                 )));
             }
-            let mut value = self.value(eq)?;
+            // `follow=group`, `follow=own`
+            if matches!(id.name.as_str(), "follow" | "f")
+                && matches!(kind, None | Some(Kind::Voice | Kind::Group))
+                && let Some(word) = match self.peek() {
+                    Tok::Kind(Kind::Group) => Some("group"),
+                    Tok::Kw(Kw::Own) => Some("own"),
+                    _ => None,
+                }
+            {
+                let (name, span) = (word.to_string(), self.bump().span);
+                return Ok(Some(Item::Setting(
+                    id,
+                    Value::Word(Ident { name, span }),
+                    None,
+                )));
+            }
+            // `depth=`, or its letter on an lfo (`d`) or an env (`p`)
+            self.signed_time = matches!(
+                (id.name.as_str(), kind),
+                ("depth", _) | ("d", None | Some(Kind::Lfo)) | ("p", None | Some(Kind::Env))
+            );
+            let value = self.value(eq);
+            self.signed_time = false;
+            let mut value = value?;
+            self.every_outside(&value)?;
+            if let ("tuning" | "y", Value::Word(first)) = (id.name.as_str(), &value)
+                && *self.peek() == Tok::DotDot
+            {
+                let names = self.names_from(first.clone())?;
+                if names.len() > 1 {
+                    let each = names.into_iter().map(|n| vec![n]).collect();
+                    self.lists.push((first.span, each));
+                }
+            }
             // `ratio=3/2` is kept as typed (state prints it back)
             if id.name == "ratio"
                 && let Value::Num(n @ (Num::Lit(..) | Num::Expr(..))) = &value
@@ -873,11 +1197,16 @@ impl Parser {
             let next = kind == Some(Kind::Morph) && self.peek_at(1).kind == Tok::Eq;
             let over = if next { None } else { self.over()? };
             if let (Value::Random(r), Some(o)) = (&value, &over)
+                && !r.once
                 && matches!(r.kind, RandomKind::Pick(_))
             {
                 return Err(self.push(
-                    LangErr::new(Code::WrongType, o.span, "'over' can't follow pick(…)")
-                        .with_hint("only rand ranges glide"),
+                    LangErr::new(
+                        Code::WrongType,
+                        o.span,
+                        "'over' can't follow (pick(…) every …)",
+                    )
+                    .with_hint("only the range of a roll glides"),
                 ));
             }
             return Ok(Some(Item::Setting(id, value, over)));
@@ -900,13 +1229,31 @@ impl Parser {
             }
             Tok::Kw(Kw::On) => {
                 self.bump();
-                Ok(Some(Item::On(self.clockref()?)))
+                if !matches!(self.peek(), Tok::Name(_)) || self.random_ahead() {
+                    return Ok(Some(Item::On(self.clockref()?)));
+                }
+                let paths = self.paths()?;
+                let first = paths.first().cloned().unwrap_or_default();
+                if paths.len() > 1
+                    && let Some(at) = first.first()
+                {
+                    self.lists.push((at.span, paths));
+                }
+                Ok(Some(Item::On(ClockRef::Path(first))))
             }
             Tok::Kw(Kw::In) => {
                 self.bump();
                 Ok(Some(Item::In(self.number()?)))
             }
             Tok::Dur(..) => Ok(Some(Item::Clock(self.clock_stmt_lit(kind)?))),
+            // `c roll(80b, 130b)`: a clock by its values
+            Tok::Name(_)
+                if self.random_ahead()
+                    && (kind == Some(Kind::Clock)
+                        || matches!(self.peek_at(2).kind, Tok::Dur(..))) =>
+            {
+                Ok(Some(Item::Clock(self.clock_stmt_lit(Some(Kind::Clock))?)))
+            }
             // a `clock` statement's rate may be a variable or `(expr)UNIT`
             Tok::Var(_) | Tok::LParen if kind == Some(Kind::Clock) => {
                 Ok(Some(Item::Clock(self.clock_stmt_lit(kind)?)))
@@ -914,7 +1261,7 @@ impl Parser {
             Tok::LParen if self.paren_unit_ahead() => {
                 Ok(Some(Item::Clock(self.clock_stmt_lit(kind)?)))
             }
-            Tok::Name(_) if self.random_ahead() => Err(self.random_refused()),
+            Tok::Name(_) if self.random_ahead() => Ok(Some(Item::Step(self.step()?))),
             Tok::Num(_) | Tok::Var(_) | Tok::LParen => Ok(Some(Item::Step(self.step()?))),
             Tok::Minus if self.minus_literal() => Ok(Some(Item::Step(self.step()?))),
             _ => Ok(None),
@@ -927,18 +1274,22 @@ impl Parser {
             return Ok(None);
         }
         let at = self.bump().span;
-        if self.random_ahead() {
-            return Err(self.random_refused());
-        }
-        if !matches!(
-            self.peek(),
-            Tok::Num(_) | Tok::Var(_) | Tok::LParen | Tok::Dur(..)
-        ) {
+        if !self.random_ahead()
+            && !matches!(
+                self.peek(),
+                Tok::Num(_) | Tok::Var(_) | Tok::LParen | Tok::Dur(..)
+            )
+        {
             return Err(self.unexpected("a duration after 'over' (1, 2b, 250ms)"));
         }
         let value = self.value(at)?;
         let end = match &value {
             Value::Num(n) | Value::Duration(n, _) => n.span(),
+            Value::Random(r) if r.once => r.span,
+            Value::Random(r) => {
+                let span = r.span;
+                return Err(self.push(not_here(span)));
+            }
             _ => at,
         };
         let curve = self.curve()?;
@@ -1125,6 +1476,14 @@ impl Parser {
             }
             Tok::LParen => {
                 let n = self.number()?;
+                if matches!(n, Num::Roll(_)) {
+                    return Ok(ClockLit {
+                        unit: None,
+                        span: n.span(),
+                        n,
+                        over: None,
+                    });
+                }
                 let Some(unit) = self.unit_word() else {
                     return Err(self.unexpected("a unit (b, ms, s, f) right after ')'"));
                 };
@@ -1133,6 +1492,15 @@ impl Parser {
                     unit: Some(unit.0),
                     n,
                     span,
+                    over: None,
+                })
+            }
+            Tok::Name(_) if self.random_ahead() => {
+                let n = self.number()?;
+                Ok(ClockLit {
+                    unit: None,
+                    span: n.span(),
+                    n,
                     over: None,
                 })
             }
@@ -1174,7 +1542,7 @@ impl Parser {
     }
 
     fn clockref(&mut self) -> PResult<ClockRef> {
-        if matches!(self.peek(), Tok::Dur(..) | Tok::Var(_) | Tok::LParen) {
+        if matches!(self.peek(), Tok::Dur(..) | Tok::Var(_) | Tok::LParen) || self.random_ahead() {
             return self.clock_lit().map(ClockRef::Lit);
         }
         self.path().map(ClockRef::Path)
@@ -1217,6 +1585,18 @@ impl Parser {
                 Ok(Value::Pitch(Num::Lit(-n, m.to(sp)), unit))
             }
             Tok::Minus if self.minus_literal() => self.number().map(Value::Num),
+            Tok::Minus
+                if self.signed_time
+                    && matches!(self.peek_at(1).kind, Tok::Dur(_, DurUnit::Ms | DurUnit::S))
+                    && self.touching(1) =>
+            {
+                let m = self.bump().span;
+                let Tok::Dur(n, unit) = self.peek().clone() else {
+                    return Err(Fail);
+                };
+                let sp = self.bump().span;
+                Ok(Value::Duration(Num::Lit(-n, m.to(sp)), unit))
+            }
             Tok::Minus => self.expr_number().map(Value::Num),
             Tok::Dur(n, unit) => {
                 let sp = self.bump().span;
@@ -1230,7 +1610,11 @@ impl Parser {
                 let sp = self.bump().span;
                 Ok(Value::Pitch(Num::Lit(n, sp), unit))
             }
-            Tok::Name(n) if self.random_ahead() => self.random(&n),
+            Tok::Name(n) if self.random_ahead() => {
+                let v = self.random(&n)?;
+                self.no_sums(&v)?;
+                Ok(v)
+            }
             Tok::Name(n) => {
                 let mut span = self.bump().span;
                 let mut name = n;
@@ -1309,22 +1693,54 @@ impl Parser {
         }
     }
 
-    /// Is `rand(` or `pick(` next (the `(` touching the word)?
+    /// Is `roll(` or `pick(` next (the `(` touching the word)? `rand(`
+    /// counts: `random` refuses it.
     fn random_ahead(&self) -> bool {
-        matches!(self.peek(), Tok::Name(n) if n == "rand" || n == "pick")
-            && *self.peek_at(1).kind_ref() == Tok::LParen
-            && self.touching(1)
+        self.random_at(0)
     }
 
-    /// Is `( rand(` or `( pick(` next: the timed form of RNDc?
+    fn random_at(&self, off: usize) -> bool {
+        matches!(&self.peek_at(off).kind, Tok::Name(n) if matches!(n.as_str(), "roll" | "pick" | "rand"))
+            && self.peek_at(off + 1).kind == Tok::LParen
+            && self.touching(off + 1)
+    }
+
+    /// Is `( roll(` or `( pick(` next: the form with `every`?
     fn timed_random_ahead(&self) -> bool {
-        *self.peek() == Tok::LParen
-            && matches!(&self.peek_at(1).kind, Tok::Name(n) if n == "rand" || n == "pick")
-            && *self.peek_at(2).kind_ref() == Tok::LParen
-            && self.touching(2)
+        *self.peek() == Tok::LParen && self.random_at(1)
     }
 
-    /// `( RANDOM [every DUR [by CLOCK]] [over DUR] )`: the `(` is next.
+    /// E201 for `roll(1, 4) every note`: `every` goes in parentheses.
+    fn every_outside(&mut self, v: &Value) -> PResult<()> {
+        let every =
+            matches!(self.peek(), Tok::Name(n) if n == "every") && self.peek_at(1).kind != Tok::Eq;
+        if !(every && matches!(v, Value::Random(_))) {
+            return Ok(());
+        }
+        let e = LangErr::new(
+            Code::Unexpected,
+            self.span(),
+            "'every' goes in parentheses with the value",
+        )
+        .with_hint("(roll(1, 4) every note)");
+        Err(self.push(e))
+    }
+
+    /// E208 if sums follow a random value: `roll(1, 4) * 2`.
+    fn no_sums(&mut self, v: &Value) -> PResult<()> {
+        let sum = match self.peek() {
+            Tok::Star | Tok::Slash | Tok::Plus => true,
+            Tok::Minus => !self.minus_literal(),
+            _ => false,
+        };
+        match value_span(v) {
+            Some(span) if sum => Err(self.push(no_roll_here(span))),
+            _ => Ok(()),
+        }
+    }
+
+    /// `( RANDOM [every note | every DUR [by CLOCK]] [over DUR] )`: the `(` is
+    /// next. `( RANDOM )` is the plain one.
     fn random_timed(&mut self) -> PResult<Value> {
         let open = self.bump().span;
         let Tok::Name(word) = self.peek().clone() else {
@@ -1333,6 +1749,7 @@ impl Parser {
         let Value::Random(mut r) = self.random(&word)? else {
             return Err(Fail);
         };
+        self.no_sums(&Value::Random(r.clone()))?;
         let mut timing = RandomTiming {
             every: None,
             by: None,
@@ -1341,15 +1758,35 @@ impl Parser {
         };
         if matches!(self.peek(), Tok::Name(n) if n == "every") {
             let at = self.bump().span;
-            timing.every = Some(self.timing_duration(at, "every")?);
-            if self.eat(&Tok::Kw(Kw::By)) {
-                timing.by = Some(self.clockref()?);
+            r.once = false;
+            if matches!(self.peek(), Tok::Name(n) if n == "note") {
+                self.bump();
+                if *self.peek() == Tok::Kw(Kw::By) {
+                    return Err(self.fail_here(
+                        Code::WrongType,
+                        "'by' needs a time before it: every 4b by main".into(),
+                    ));
+                }
+            } else {
+                timing.every = Some(self.timing_duration(at, "every")?);
+                if self.eat(&Tok::Kw(Kw::By)) {
+                    timing.by = Some(self.clockref()?);
+                }
             }
         }
         if *self.peek() == Tok::Kw(Kw::By) {
             return Err(self.fail_here(Code::WrongType, "'by' needs 'every' before it".into()));
         }
         if *self.peek() == Tok::Kw(Kw::Over) {
+            if r.once {
+                let e = LangErr::new(
+                    Code::WrongType,
+                    self.span(),
+                    "'over' in the parentheses slides to each new value, so it needs 'every'",
+                )
+                .with_hint("(roll(1, 4) every note over 1b)");
+                return Err(self.push(e));
+            }
             let at = self.bump().span;
             timing.over = Some(self.timing_duration(at, "over")?);
             timing.over_curve = self.curve()?;
@@ -1367,6 +1804,9 @@ impl Parser {
 
     // the duration after `every` or `over` inside a timed random value
     fn timing_duration(&mut self, at: Span, word: &str) -> PResult<Value> {
+        if self.random_ahead() || self.timed_random_ahead() {
+            return Err(self.random_refused());
+        }
         if !matches!(
             self.peek(),
             Tok::Num(_) | Tok::Var(_) | Tok::LParen | Tok::Dur(..)
@@ -1380,19 +1820,18 @@ impl Parser {
     /// parsing it (so that the error spans all of it).
     fn random_refused(&mut self) -> Fail {
         let at = self.span();
-        let n = match self.peek().clone() {
-            Tok::Name(n) => n,
-            _ => String::new(),
+        let value = match self.peek().clone() {
+            Tok::Name(n) => self.random(&n),
+            _ => self.random_timed(),
         };
-        match self.random(&n) {
-            Ok(Value::Random(r)) => self.push(not_here(r.span)),
-            Ok(_) => self.push(not_here(at)),
+        match value {
+            Ok(v) => self.push(no_roll_here(value_span(&v).unwrap_or(at))),
             Err(f) => f,
         }
     }
 
-    /// `rand(lo, hi[, step])` or `pick(a, b, …)`: the word is next. Each
-    /// argument is a value. How many there are is checked in lowering.
+    /// `roll(lo, hi[, step])` or `pick(a, b, …)`: the word is next. Each
+    /// argument is a value.
     fn random(&mut self, word: &str) -> PResult<Value> {
         let start = self.bump().span;
         self.bump();
@@ -1404,6 +1843,18 @@ impl Parser {
         self.depth -= 1;
         let (args, close) = args?;
         let span = start.to(close);
+        if word == "rand" {
+            return Err(self.push(
+                LangErr::new(Code::Unexpected, span, "rand(…) is written roll(…) now")
+                    .with_hint("roll(1, 4) draws once, (roll(1, 4) every note) on every note"),
+            ));
+        }
+        if let Some(inner) = args.iter().find_map(|a| match a {
+            Value::Random(r) => Some(r.span),
+            _ => None,
+        }) {
+            return Err(self.push(no_roll_here(inner)));
+        }
         let kind = if word == "pick" {
             if !(2..=16).contains(&args.len()) {
                 return Err(self.push(wrong_count(span, "pick takes 2 to 16 values")));
@@ -1413,14 +1864,14 @@ impl Parser {
             if !(2..=3).contains(&args.len()) {
                 return Err(self.push(wrong_count(
                     span,
-                    "rand takes 2 or 3 values: lo, hi[, step]",
+                    "roll takes 2 or 3 values: lo, hi[, step]",
                 )));
             }
             let mut it = args.into_iter();
             let (Some(lo), Some(hi)) = (it.next(), it.next()) else {
                 return Err(Fail);
             };
-            RandomKind::Rand {
+            RandomKind::Roll {
                 lo,
                 hi,
                 step: it.next(),
@@ -1429,6 +1880,7 @@ impl Parser {
         Ok(Value::Random(Box::new(RandomValue {
             kind,
             span,
+            once: true,
             timing: None,
         })))
     }
@@ -1441,7 +1893,7 @@ impl Parser {
                 self.peek(),
                 Tok::RParen | Tok::Comma | Tok::Newline | Tok::Semi | Tok::Eof
             ) {
-                return Err(self.unexpected("a value in rand(…) or pick(…)"));
+                return Err(self.unexpected("a value in roll(…) or pick(…)"));
             }
             args.push(self.value(start)?);
             match self.peek() {
@@ -1485,6 +1937,76 @@ impl Parser {
         Ok(p)
     }
 
+    // the names that `first`, just read, and a `..NAME` after it stand for
+    fn names_from(&mut self, first: Ident) -> PResult<Vec<Ident>> {
+        if !self.eat(&Tok::DotDot) {
+            return Ok(vec![first]);
+        }
+        let last = match self.peek().clone() {
+            Tok::Name(last) => last,
+            Tok::Eof => return Err(self.unexpected("the last name after '..'")),
+            _ => String::new(),
+        };
+        let span = first.span.to(self.span());
+        let Some((n, names)) = names_between(&first.name, &last) else {
+            return Err(self.push(
+                LangErr::new(
+                    Code::Unexpected,
+                    span,
+                    "a range of names is one word with a number at both ends",
+                )
+                .with_hint("v1..v8"),
+            ));
+        };
+        if n > MAX_NAMES {
+            return Err(self.too_many_names(n, span));
+        }
+        self.bump();
+        Ok(names.map(|name| Ident { name, span }).collect())
+    }
+
+    fn too_many_names(&mut self, n: usize, span: Span) -> Fail {
+        self.push(LangErr::new(
+            Code::LimitReached,
+            span,
+            format!("{n} names at once; the most is {MAX_NAMES}"),
+        ))
+    }
+
+    /// A path, or the paths that `v1..v8.lo` stands for.
+    fn paths(&mut self) -> PResult<Vec<Vec<Ident>>> {
+        let start = self.span();
+        let mut paths = vec![Vec::new()];
+        loop {
+            let first = self.name()?;
+            let names = self.names_from(first)?;
+            let n = paths.len() * names.len();
+            if n > MAX_NAMES {
+                return Err(self.too_many_names(n, start.to_last(self)));
+            }
+            paths = (paths.iter())
+                .flat_map(|p: &Vec<Ident>| {
+                    names.iter().map(|n| {
+                        let mut p = p.clone();
+                        p.push(n.clone());
+                        p
+                    })
+                })
+                .collect();
+            if !self.eat(&Tok::Dot) {
+                return Ok(paths);
+            }
+        }
+    }
+
+    /// A target, or those that a range of names stands for.
+    fn targets(&mut self) -> PResult<Vec<Target>> {
+        match self.peek() {
+            Tok::Name(_) => Ok(self.paths()?.into_iter().map(Target::Path).collect()),
+            _ => Ok(vec![self.target()?]),
+        }
+    }
+
     fn target(&mut self) -> PResult<Target> {
         if let Tok::Str(s) = self.peek().clone() {
             let span = self.bump().span;
@@ -1514,6 +2036,14 @@ impl Parser {
                 let sp = self.bump().span;
                 Ok(Num::Lit(-n, m.to(sp)))
             }
+            Tok::Name(n) if self.random_ahead() => {
+                let v = self.random(&n)?;
+                self.roll_num(v)
+            }
+            Tok::LParen if self.timed_random_ahead() => {
+                let v = self.random_timed()?;
+                self.roll_num(v)
+            }
             Tok::LParen => {
                 let open = self.bump().span;
                 let e = self.expr()?;
@@ -1524,6 +2054,18 @@ impl Parser {
                 Ok(Num::Expr(Box::new(e), open.to(close)))
             }
             _ => Err(self.unexpected("a number")),
+        }
+    }
+
+    // a random value where only a number goes, which is drawn once
+    fn roll_num(&mut self, v: Value) -> PResult<Num> {
+        match v {
+            Value::Random(r) if r.once => Ok(Num::Roll(r)),
+            Value::Random(r) => {
+                let span = r.span;
+                Err(self.push(not_here(span)))
+            }
+            _ => Err(Fail),
         }
     }
 
@@ -1618,6 +2160,7 @@ impl Parser {
                 }
                 Ok(e)
             }
+            Tok::Name(_) if self.random_ahead() => Err(self.random_refused()),
             _ => Err(self.unexpected("a number")),
         }
     }
@@ -1703,6 +2246,66 @@ fn item_span(i: &Item) -> Span {
         },
         Item::Step(s) => s.span,
         Item::Clock(c) => c.span,
+        Item::Made(items) => items.last().map_or(Span::default(), item_span),
+    }
+}
+
+// whether an item is made of a roll, a pick or a variable
+fn item_drawn(i: &Item) -> bool {
+    let num = |n: &Num| !matches!(n, Num::Lit(..)) && num_drawn(n);
+    match i {
+        Item::Setting(_, v, _) => value_drawn(v),
+        Item::In(n) => num(n),
+        Item::On(ClockRef::Lit(c)) | Item::Clock(c) => num(&c.n),
+        Item::Step(s) => [
+            Some(&s.at),
+            s.to.as_ref(),
+            s.chance.as_ref(),
+            s.jitter.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(num),
+        _ => false,
+    }
+}
+
+fn num_drawn(n: &Num) -> bool {
+    match n {
+        Num::Lit(..) => false,
+        Num::Var(_) | Num::Roll(_) => true,
+        Num::Expr(e, _) => expr_has_var(e),
+    }
+}
+
+fn expr_has_var(e: &Expr) -> bool {
+    match e {
+        Expr::Num(_) => false,
+        Expr::Var(_) => true,
+        Expr::Neg(e) => expr_has_var(e),
+        Expr::Bin(a, _, b) => expr_has_var(a) || expr_has_var(b),
+    }
+}
+
+// where a variable's value is one of `every note`: no note plays a variable
+fn drawn_by_note(v: &Value) -> Option<Span> {
+    match v {
+        Value::Random(r) if !r.once && r.timing.as_ref().is_none_or(|t| t.every.is_none()) => {
+            Some(r.span)
+        }
+        _ => None,
+    }
+}
+
+fn value_drawn(v: &Value) -> bool {
+    match v {
+        Value::Random(_) => true,
+        Value::Num(n)
+        | Value::Typed(n, _)
+        | Value::Duration(n, _)
+        | Value::Db(n)
+        | Value::Pitch(n, _) => num_drawn(n),
+        Value::Word(_) | Value::Words(_) | Value::Str(_) => false,
     }
 }
 
@@ -1743,6 +2346,7 @@ fn stmt_span(s: &Stmt) -> Span {
         Stmt::Object(o) => o.span,
         Stmt::Action(a) => a.span,
         Stmt::Let(l) => l.span,
+        Stmt::Reroll(r) => r.span,
         Stmt::Source(s) => s.span,
         Stmt::Folder(f) => f.span,
         Stmt::Query(_) => Span::default(),
@@ -1863,7 +2467,7 @@ hat { seq off 1.5 2.5 3.5 4.5%40 in 4 | trig }
 
     #[test]
     fn random_values_parse() {
-        let o = object("lead.amp hold=rand(0.25b, 2b, 0.25b) decay=pick(50ms, $x, (1 + 2))");
+        let o = object("lead.amp hold=roll(0.25b, 2b, 0.25b) decay=pick(50ms, $x, (1 + 2))");
         let [
             Item::Setting(_, Value::Random(r), _),
             Item::Setting(_, Value::Random(p), _),
@@ -1871,20 +2475,20 @@ hat { seq off 1.5 2.5 3.5 4.5%40 in 4 | trig }
         else {
             panic!("{:?}", o.items);
         };
-        assert!(matches!(&r.kind, RandomKind::Rand { step: Some(_), .. }));
+        assert!(matches!(&r.kind, RandomKind::Roll { step: Some(_), .. }));
         assert!(matches!(&p.kind, RandomKind::Pick(v) if v.len() == 3));
         assert!(r.timing.is_none());
         // `rand` as a plain word (a melo setting's name, a value) is unchanged
         let o = object("lead.amp order=rand");
         assert!(matches!(&o.items[0], Item::Setting(_, Value::Word(_), _)));
         // too few or too many values, a missing value, an unclosed paren
-        assert_eq!(errs("lead.amp hold=rand(1)")[0].0, Code::WrongType);
+        assert_eq!(errs("lead.amp hold=roll(1)")[0].0, Code::WrongType);
         assert_eq!(errs("lead.amp hold=pick(1, )")[0].0, Code::Unexpected);
-        assert_eq!(errs("lead.amp hold=rand(1, 2")[0].0, Code::Unexpected);
+        assert_eq!(errs("lead.amp hold=roll(1, 2")[0].0, Code::Unexpected);
         // hostile nesting is refused, not recursed into
         let deep = format!(
             "lead.amp hold={}1{}",
-            "rand(1, ".repeat(200),
+            "roll(1, ".repeat(200),
             ")".repeat(200)
         );
         assert!(!errs(&deep).is_empty());
@@ -2303,5 +2907,31 @@ hat { seq off 1.5 2.5 3.5 4.5%40 in 4 | trig }
     fn blocks_cannot_wait() {
         assert_eq!(errs("kick { a then b }")[0].0, Code::WhenInBlock);
         assert_eq!(errs("kick { wait 1 }")[0].0, Code::WhenInBlock);
+    }
+
+    // NAMES: only settings, `on` or `in` may follow several names; the rest
+    // is E201 at the second name, as it always was
+    #[test]
+    fn several_names_without_a_setting_are_e201_at_the_second() {
+        for (text, col) in [
+            ("a b", 3),
+            ("a b c", 3),
+            ("a.lo b.lo", 6),
+            ("voice a b gain=1", 9),
+            ("group g h gain=0.5", 9),
+            ("seq a.pat b.pat rot=2", 11),
+            ("a b { seq s 1 }", 3),
+            ("a b {\n seq s 1\n}", 3),
+            ("a b 1 3", 3),
+            ("a b | trig", 3),
+            ("a b and c gain=1", 3),
+            ("a b then c gain=1", 3),
+            ("a b at 4", 3),
+        ] {
+            assert_eq!(errs(text), [(Code::Unexpected, 1, col)], "{text}");
+        }
+        // and the names an action takes are still its own
+        assert!(matches!(only_stmt("start a b c"), Stmt::Action(a)
+            if matches!(&a.targets, ActionTargets::List(t) if t.len() == 3)));
     }
 }

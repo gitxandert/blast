@@ -155,6 +155,26 @@ pub mod dsc_time {
             (self.steps() % period as f64) as f32
         }
 
+        /// The position in 0..period, and what it was one frame earlier
+        /// (negative within a frame of the wrap). Both are rounded down, so a
+        /// step counts as reached on the frame `steps` reaches it, which is
+        /// when a line due on it is applied, and never the frame before.
+        pub fn reached_in(&self, period: f32) -> (f32, f32) {
+            let floor = |x: f64| {
+                let y = x as f32;
+                if f64::from(y) > x { y.next_down() } else { y }
+            };
+            let period = f64::from(period);
+            let now = self.steps();
+            // counted from the same anchor as `steps`, not `now` less a
+            // frame: that can come out a hair under what `steps` gave then,
+            // and a step just played would play again
+            let samples = self.current as f64 - self.anchor_samples as f64 - 1.0;
+            let before = self.anchor_steps + samples / f64::from(self.interval);
+            let start = now - now % period;
+            (floor(now % period), floor(before - start))
+        }
+
         /// Changes the rate without moving the position: from here on the
         /// position advances by the new interval. It isn't a restart (the
         /// epoch stays) and works while paused.
@@ -573,5 +593,60 @@ mod tests {
             ts.update(1.0);
         }
         assert_eq!(ts.current_in(4.0), 0.5);
+    }
+
+    // ONBEAT (REQ-166)
+    #[test]
+    fn reached_in_gives_the_position_now_and_a_frame_ago() {
+        // the largest f32 that isn't above `x`
+        let down = |got: f32, x: f64| {
+            assert!(
+                f64::from(got) <= x && x < f64::from(got.next_up()),
+                "{got} {x}"
+            );
+        };
+        let (now, before) = running(250).reached_in(4.0);
+        assert_eq!(now, 2.5);
+        down(before, 2.49);
+        // 2.7 isn't an f32, and the nearest one is above it
+        let (now, before) = running(270).reached_in(4.0);
+        down(now, 2.7);
+        down(before, 2.69);
+        // the frame of the wrap, and the first frame of all: before is negative
+        for frames in [0, 400, 800] {
+            let (now, before) = running(frames).reached_in(4.0);
+            assert_eq!(now, 0.0);
+            down(before, -0.01);
+        }
+        // the frame before the wrap is still in the old cycle
+        down(running(399).reached_in(4.0).0, 3.99);
+    }
+
+    #[test]
+    fn reached_in_reaches_a_step_on_the_frame_steps_does() {
+        for bpm in [101.0, 103.55, 140.0, 73.17, 89.0, 120.0, 133.33] {
+            for period in [3, 4, 7, 32] {
+                let mut ts = tempo(TempoUnit::Bpm, bpm);
+                ts.start();
+                for k in 1..100 {
+                    // the first frame on which `steps` is at k
+                    ts.current = (f64::from(k) * f64::from(ts.interval)) as u64 - 2;
+                    while ts.steps() < f64::from(k) {
+                        ts.update(1.0);
+                    }
+                    let on = ts.current;
+                    let step = (k % period) as f32;
+                    let mut reached = |frame: u64| {
+                        ts.current = frame;
+                        let (now, before) = ts.reached_in(period as f32);
+                        // rounding up would make it the end of the cycle
+                        assert!(now < period as f32, "{bpm} {period} {k}");
+                        before < step && step <= now
+                    };
+                    let got = [reached(on - 1), reached(on), reached(on + 1)];
+                    assert_eq!(got, [false, true, false], "{bpm} in {period}, {k}");
+                }
+            }
+        }
     }
 }

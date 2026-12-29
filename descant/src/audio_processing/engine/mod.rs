@@ -14,12 +14,14 @@ pub mod arena;
 pub(crate) mod blep;
 pub mod buffer;
 pub mod events;
+mod fade;
 pub mod feed;
 pub mod fx;
 pub mod glide;
 mod grains;
-mod group;
+pub(crate) mod group;
 mod handlers;
+mod mute;
 pub(crate) mod param;
 mod process;
 mod render;
@@ -32,6 +34,7 @@ mod voice;
 pub mod wave;
 
 use arena::{Arena, Limits};
+use group::outward;
 pub use track::Track;
 
 pub use events::{EngineRx, Event, Garbage};
@@ -85,6 +88,19 @@ pub struct Conductor {
     // while a timed entry applies: the clock it counted on and the position
     // it was due at (read by `SetMark`)
     pub(crate) firing: Option<(TempoId, f64)>,
+    // the 5 ms ramps to silence after `cut` and `remove`: one for each
+    // group's bus, then the output's; never grown
+    fades: Vec<fade::Fade>,
+    // the frame (+ 1) each group's bus was last cleared on
+    bus_at: Vec<u64>,
+    // the groups that are there, each after the ones in it: the order their
+    // mixes are made in. Room for all of them
+    bus_order: Vec<u32>,
+    // export: whether the script has all been sent, and then the frame
+    // everything was halted on and the one nothing rang from
+    ending: bool,
+    halted_at: Option<u64>,
+    quiet_at: Option<u64>,
     out_channels: usize,
     #[allow(dead_code)] // kept for INS, which reports the limits
     limits: Limits,
@@ -208,6 +224,12 @@ impl Conductor {
             glide_end: 0,
             last_retired: 0,
             firing: None,
+            fades: vec![fade::Fade::default(); limits.groups as usize + 1],
+            bus_at: vec![0; limits.groups as usize],
+            bus_order: Vec::with_capacity(limits.groups as usize),
+            ending: false,
+            halted_at: None,
+            quiet_at: None,
             out_channels,
             limits,
             events,
@@ -296,6 +318,68 @@ impl Conductor {
         self.last_retired
     }
 
+    /// Export: every segment of the script has been sent. Once nothing
+    /// waits and no glide is left, and if anything holds a delay, everything
+    /// stops playing, so that only the echoes are left.
+    pub(crate) fn end_script(&mut self) {
+        self.ending = true;
+    }
+
+    /// The frame `end_script` stopped everything on, if it has.
+    pub(crate) fn halted_at(&self) -> Option<u64> {
+        self.halted_at
+    }
+
+    /// The frame from which nothing rang after the halt.
+    pub(crate) fn quiet_at(&self) -> Option<u64> {
+        self.quiet_at
+    }
+
+    /// Whether any voice or group holds a delay.
+    pub(crate) fn holds_delay(&self) -> bool {
+        self.voices.iter().any(|(_, v)| v.fx.has_line())
+            || self.groups.iter().any(|(_, g)| g.fx.has_line())
+    }
+
+    /// Whether any echo hasn't gone quiet.
+    pub(crate) fn rings(&self) -> bool {
+        self.voices.iter().any(|(_, v)| v.fx.rings())
+            || self.groups.iter().any(|(_, g)| g.fx.rings())
+    }
+
+    // the halt of `end_script`, on the frame it is due, before anything
+    // sounds on it
+    fn halt_if_ended(&mut self) {
+        if !self.ending
+            || self.halted_at.is_some()
+            || self.schedule.live() > 0
+            || self.frame < self.glide_end
+        {
+            return;
+        }
+        if !self.holds_delay() {
+            return;
+        }
+        for (_, voice) in self.voices.iter_mut() {
+            voice.state.active = false;
+        }
+        // a group with no members plays nothing itself, and what still rings
+        // may be sent to it, or to one in it
+        for (_, group) in self.groups.iter_mut() {
+            group.state.active &= group.members.is_empty() || group.inner > 0;
+        }
+        self.halted_at = Some(self.frame);
+        if !self.rings() {
+            self.quiet_at = Some(self.frame);
+        }
+    }
+
+    // the fade buffer of where a voice mixes: its group's bus, or (`None`)
+    // the output
+    fn fade_of(&self, group: Option<GroupId>) -> usize {
+        group.map_or(self.fades.len() - 1, GroupId::index)
+    }
+
     /// Frames rendered so far.
     pub fn frames_rendered(&self) -> u64 {
         self.frame
@@ -354,6 +438,8 @@ impl Conductor {
             Command::Pause(args) => self.pause(args),
             Command::Resume(args) => self.resume(args),
             Command::Stop(args) => self.stop(args),
+            Command::Cut(args) => self.cut(args),
+            Command::Mute(args) => self.mute(args),
             Command::Unload(args) => self.unload(args),
             Command::SetParam(args) => self.set_param(args),
             Command::SetMode(args) => self.set_mode(args),
@@ -378,6 +464,7 @@ impl Conductor {
             Command::EnvEdit(args) => self.env_edit(args),
             Command::Rnd(args) => self.rnd(args),
             Command::RndEdit(args) => self.rnd_edit(args),
+            Command::RndDraw(args) => self.rnd_draw(args),
             Command::ProcEdit(args) => self.proc_edit(args),
             Command::Fx(args) => self.fx(args),
             Command::Wave(args) => self.wave(args),
@@ -387,6 +474,7 @@ impl Conductor {
             Command::SetSource(args) => self.set_source(args),
             Command::Schedule(args) => self.schedule_command(args),
             Command::MarkGlides(_) => self.glide_mark = 0,
+            Command::Unschedule(args) => self.unschedule(args),
             Command::SetMark(args) => self.set_mark(args),
             Command::CancelScript(args) => self.cancel_script(args),
             Command::Batch(mut args) => {
@@ -486,6 +574,14 @@ impl Conductor {
             debug_assert!(false, "unload of a missing voice {voice:?}");
             return;
         };
+        // a delay's echoes don't go with a step
+        if removed.fx.has_line() {
+            let dest = self.fade_of(removed.group);
+            self.fades[dest].add(&removed.last, fade::fade_frames());
+            if let Some(group) = removed.group.and_then(|g| self.groups.get_mut(g.index())) {
+                group.lost_line = true;
+            }
+        }
         // effects that listened to it go back to their own input
         self.clear_key_refs(false, voice.0);
 
@@ -576,9 +672,10 @@ pub(crate) fn voice_is_running(voice: &Voice, groups: &Arena<Group>) -> bool {
         }
 }
 
-/// Whether a group is playing.
+/// Whether a group is playing: active, and every group around it too.
 pub(crate) fn group_running(groups: &Arena<Group>, g: GroupId) -> bool {
-    groups.get(g.index()).is_some_and(|g| g.state.active)
+    let mut out = outward(groups, Some(g)).peekable();
+    out.peek().is_some() && out.all(|(_, g)| g.state.active)
 }
 
 #[cfg(test)]

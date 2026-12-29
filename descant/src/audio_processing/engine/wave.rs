@@ -196,6 +196,15 @@ fn naive(shape: WaveShape, phase: f64, pw: f64, tab: Option<TableRead>) -> f64 {
     }
 }
 
+// the mean of the naive waveform: a narrow square is low for longer than it is
+// high. It is taken off, or the voice would thump as it starts and stops
+fn middle(shape: WaveShape, pw: f64) -> f64 {
+    match shape {
+        WaveShape::Square => 2.0 * pw - 1.0,
+        _ => 0.0,
+    }
+}
+
 // the naive waveform's slope per sample at `phase`, for the shapes that have
 // corners (a retrigger or an onset starts from the slope it had, or from 0)
 fn slope(shape: WaveShape, phase: f64, dt: f64) -> f64 {
@@ -208,6 +217,9 @@ fn slope(shape: WaveShape, phase: f64, dt: f64) -> f64 {
         WaveShape::Sine | WaveShape::Square | WaveShape::Noise | WaveShape::Table => 0.0,
     }
 }
+
+// how fast the middle of a square follows `pw`, in seconds
+const CENTRE_S: f64 = 0.005;
 
 // a frame no real one follows: nothing has sounded yet
 const NEVER: u64 = u64::MAX - 1;
@@ -235,6 +247,8 @@ pub struct Osc {
     // and the difference is an event, so a change of frequency or of ratio
     // is band-limited and `slope_term` never jumps
     slope_acc: [f64; MAX_CHOIR],
+    // what is taken off so that the wave swings around 0
+    centre: [f64; MAX_CHOIR],
     idle: [u32; MAX_CHOIR],
     last: [u64; MAX_CHOIR],
     dt: [f64; MAX_CHOIR],
@@ -269,6 +283,7 @@ impl Osc {
             phase: [0.0; MAX_CHOIR],
             blep: [QUIET; MAX_CHOIR],
             slope_acc: [0.0; MAX_CHOIR],
+            centre: [0.0; MAX_CHOIR],
             idle: [u32::MAX; MAX_CHOIR],
             last: [NEVER; MAX_CHOIR],
             dt: [0.0; MAX_CHOIR],
@@ -470,18 +485,24 @@ impl Osc {
         }
         let pw = f64::from(self.effective(WaveParam::Pw));
         let tab = self.table_read(wt, dt_eff.abs());
+        let middle = middle(self.shape, pw);
         if !continuous {
+            self.centre[inst] = middle;
             // an onset from silence: the signal steps from 0 to its value
             // and slope here, and that goes through the filter (a stop is a
             // hard cut: nothing of the old filter state outlives it)
             self.blep[inst] = QUIET;
             self.slope_acc[inst] = 0.0;
-            self.add(inst, table, naive(self.shape, phase, pw, tab), 1, 0.0);
+            let from = naive(self.shape, phase, pw, tab) - middle;
+            self.add(inst, table, from, 1, 0.0);
             self.add(inst, table, slope(self.shape, phase, dt_eff), 2, 0.0);
         }
         // a sample whose read phase moves half a cycle or more (FM past
         // Nyquist aliases by nature) adds no events and no slope change
         let events = dt_eff.abs() < 0.5;
+        // a sudden `pw` moves the middle over a few ms, without a click
+        let centre = self.centre[inst] + (middle - self.centre[inst]) / (CENTRE_S * sr);
+        self.centre[inst] = centre;
         // the slope the filter hasn't been told of yet (the frequency moved)
         let now_slope = slope(self.shape, phase, dt_eff);
         let diff = now_slope - self.slope_acc[inst];
@@ -489,7 +510,7 @@ impl Osc {
             self.add(inst, table, diff, 2, 0.0);
         }
         let ringing = f64::from(self.idle[inst]) < RING_SECONDS * sr;
-        let mut out = naive(self.shape, phase, pw, tab);
+        let mut out = naive(self.shape, phase, pw, tab) - centre;
         if ringing {
             out += table.get(&self.blep[inst]);
             table.step(&mut self.blep[inst]);

@@ -339,3 +339,161 @@ fn export_matches_live_render() {
     assert!(exported.iter().any(|x| x.abs() > 0.01));
     assert!(exported == live, "export and the live step differ");
 }
+
+// ---- the levels an export reports (SMALL27) ----
+
+// a 997 Hz sine: at 0 dBFS peak in one channel it is -3.01 LUFS (BS.1770)
+fn tone(rate: u32, frames: usize, db: f64) -> Vec<f32> {
+    let amp = 10f64.powf(db / 20.0);
+    let step = std::f64::consts::TAU * 997.0 / f64::from(rate);
+    (0..frames)
+        .map(|i| (amp * (step * i as f64).sin()) as f32)
+        .collect()
+}
+
+// `x` in the channels of `on`, silence in the others, interleaved
+fn spread(x: &[f32], channels: u16, on: &[u16]) -> Vec<f32> {
+    x.iter()
+        .flat_map(|v| (0..channels).map(move |c| if on.contains(&c) { *v } else { 0.0 }))
+        .collect()
+}
+
+// options that export `samples`: a voice plays a float WAV of them, all of it
+// and nothing more (the voice's resampler changes them by well under 0.1 dB)
+fn playing(fx: &Fixture, rate: u32, channels: u16, samples: &[f32]) -> ExportOpts {
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(fx.dir.join("assets/sig.wav"), spec).unwrap();
+    for s in samples {
+        w.write_sample(*s).unwrap();
+    }
+    w.finalize().unwrap();
+    let mut opts = fx.opts("voice s from \"sig\"\nstart s\n");
+    opts.rate = Some(rate);
+    let frames = samples.len() / usize::from(channels);
+    opts.length = Some(Length::Secs(frames as f64 / f64::from(rate)));
+    opts
+}
+
+fn loudness(name: &str, rate: u32, channels: u16, samples: &[f32]) -> Option<f64> {
+    let fx = Fixture::new(name);
+    let s = render_script(&playing(&fx, rate, channels, samples)).unwrap();
+    s.loudness
+}
+
+fn assert_lufs(got: Option<f64>, want: f64, what: &str) {
+    let got = got.unwrap_or_else(|| panic!("{what}: no loudness, not {want}"));
+    assert!((got - want).abs() < 0.1, "{what}: {got} LUFS, not {want}");
+}
+
+#[test]
+fn export_loudness_of_a_sine_sums_the_channels() {
+    let x = tone(RATE, RATE as usize, 0.0);
+    // (channels, the ones with the tone, LUFS): every channel counts 1, the
+    // fourth (an LFE in 5.1) and the fifth (a surround) too
+    for (channels, on, want) in [
+        (1, &[0][..], -3.01),
+        (2, &[0], -3.01),
+        (2, &[1], -3.01),
+        (2, &[0, 1], 0.0),
+        (6, &[3, 4], 0.0),
+    ] {
+        let got = loudness("lufs", RATE, channels, &spread(&x, channels, on));
+        assert_lufs(got, want, &format!("{channels} ch, in {on:?}"));
+    }
+}
+
+#[test]
+fn export_loudness_leaves_out_what_the_gates_do() {
+    // 2 s at 0 dB, 2 s at -14.5 dB, 4 s of silence. The silence is under the
+    // gate at -70 LUFS; what is over it averages about 3.2 LU under the loud
+    // part, so the gate 10 LU below leaves the quiet part out too (with the
+    // silence counted, it would be about 6 LU and the quiet part would stay)
+    let secs = |s: usize| s * RATE as usize;
+    let mut x = tone(RATE, secs(2), 0.0);
+    x.extend(tone(RATE, secs(2), -14.5));
+    x.resize(secs(8), 0.0);
+    let got = loudness("gates", RATE, 1, &x);
+    // the blocks left: 17 all loud, and the three across the first edge
+    // (3/4, 1/2 and 1/4 loud)
+    let quiet = 10f64.powf(-1.45);
+    let power = (17.0 + 1.5 + 1.5 * quiet) / 20.0;
+    assert_lufs(got, -3.01 + 10.0 * power.log10(), "gated");
+}
+
+#[test]
+fn export_loudness_needs_a_block_over_the_gate() {
+    let both = |frames, db| spread(&tone(RATE, frames, db), 2, &[0, 1]);
+    // 400 ms is one block; a frame less is none
+    assert_lufs(
+        loudness("ms400", RATE, 2, &both(19_200, 0.0)),
+        0.0,
+        "400 ms",
+    );
+    assert_eq!(loudness("ms399", RATE, 2, &both(19_199, 0.0)), None);
+    // never over -70 LUFS
+    assert_lufs(
+        loudness("over", RATE, 2, &both(48_000, -68.0)),
+        -68.0,
+        "-68",
+    );
+    assert_eq!(loudness("under", RATE, 2, &both(48_000, -72.0)), None);
+
+    // silence has neither
+    let fx = Fixture::new("silent");
+    let s = render_script(&playing(&fx, RATE, 1, &vec![0.0; RATE as usize])).unwrap();
+    assert_eq!((s.peak, s.loudness), (0.0, None));
+}
+
+#[test]
+fn export_peak_is_the_highest_sample_of_any_channel() {
+    // the right channel falls to -0.75 at the end of the file (the left stays
+    // within 0.5), and goes on to -3 a few frames after it, in the same block
+    let mut x = spread(&tone(RATE, 10_400, -6.1), 2, &[0]);
+    for (i, frame) in x.chunks_mut(2).enumerate() {
+        frame[1] = match i {
+            0..10_020 => -0.75 * i as f32 / 10_000.0,
+            _ => -3.0,
+        };
+    }
+    let highest = |fx: &Fixture| {
+        floats(&fx.out())
+            .iter()
+            .fold(0.0, |m: f32, v| m.max(v.abs()))
+    };
+    let fx = Fixture::new("peak");
+    let mut opts = playing(&fx, RATE, 2, &x);
+    opts.length = Some(Length::Secs(10_000.0 / f64::from(RATE)));
+    let s = render_script(&opts).unwrap();
+    assert_eq!((s.frames, s.peak), (10_000, highest(&fx)));
+    assert!((s.peak - 0.75).abs() < 0.02, "{}", s.peak);
+
+    // taken before the samples become integers: over 1 it isn't clipped, and
+    // there is no dither in it
+    opts.script = fx.script("voice s from \"sig\" gain=4\nstart s\n");
+    let s = render_script(&opts).unwrap();
+    assert_eq!(s.peak, highest(&fx));
+    assert!((s.peak - 3.0).abs() < 0.08, "{}", s.peak);
+    for bits in [24, 16] {
+        opts.bits = bits;
+        assert_eq!(render_script(&opts).unwrap().peak, s.peak, "{bits} bits");
+    }
+}
+
+// the engine's sample rate is one for the whole process, so this can't run
+// next to the other tests
+#[test]
+#[ignore = "changes the process's sample rate: run it alone"]
+fn export_loudness_is_the_same_at_other_rates() {
+    for rate in [44_100, 48_000, 96_000] {
+        for tenths in [5, 30] {
+            let x = tone(rate, rate as usize * tenths / 10, -20.0);
+            let got = loudness("rates", rate, 1, &x);
+            assert_lufs(got, -23.01, &format!("{rate} Hz, {tenths} tenths of a s"));
+        }
+    }
+}

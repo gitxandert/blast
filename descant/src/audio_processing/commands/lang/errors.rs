@@ -66,7 +66,8 @@ pub enum Code {
     NoScript,
     /// E207: `--export` of a script that ends at once.
     ExportEmpty,
-    /// E208: `rand(…)` or `pick(…)` where the setting doesn't take one.
+    /// E208: `roll(…)` or `pick(…)` where there is no place for it, or one
+    /// with `every` where only one draw makes sense.
     RandomNotHere,
     /// E301
     UnknownName,
@@ -156,16 +157,35 @@ pub enum Code {
     NotDrawn,
     /// W112: an image has the name of a collection, which is used.
     ImageHidden,
+    /// W113: a voice was started while its group isn't playing.
+    SilentStart,
+    /// W114: a `reroll` left a value as it was: a new one would be an error.
+    RerollSkipped,
+    /// W115: `on` for a voice or group that listens to another clock.
+    OwnNotHeard,
+    /// W116: a copy lacks something that can't be made again.
+    NotCopied,
 }
 
-/// E208: a `rand(…)` or `pick(…)` where only env settings, lfo `depth`, `freq` and
+/// E208: a value with `every` where only env settings, lfo `depth`, `freq` and
 /// `offset` and parameters take one.
 pub fn not_here(span: Span) -> LangErr {
     LangErr::new(
         Code::RandomNotHere,
         span,
-        "rand(…)/pick(…) can't be used here: only env settings, lfo depth/freq/offset and voice, group, effect and wave parameters take them",
+        "'every' can't be used here: only env settings, lfo depth/freq/offset and voice, group, effect and wave parameters draw again and again",
     )
+    .with_hint("leave 'every' out: roll(…) and pick(…) draw once")
+}
+
+/// E208: `roll(…)` or `pick(…)` where no value is drawn.
+pub fn no_roll_here(span: Span) -> LangErr {
+    LangErr::new(
+        Code::RandomNotHere,
+        span,
+        "roll(…) and pick(…) can't be drawn here",
+    )
+    .with_hint("give it a name first: let x = roll(1, 4), then $x or ($x * 2)")
 }
 
 impl Code {
@@ -224,6 +244,10 @@ impl Code {
             Code::KeyGone => "W110",
             Code::NotDrawn => "W111",
             Code::ImageHidden => "W112",
+            Code::SilentStart => "W113",
+            Code::RerollSkipped => "W114",
+            Code::OwnNotHeard => "W115",
+            Code::NotCopied => "W116",
         }
     }
 
@@ -241,6 +265,9 @@ impl Code {
                 | Code::WavesOnly
                 | Code::EmptySource
                 | Code::KeyGone
+                | Code::RerollSkipped
+                | Code::OwnNotHeard
+                | Code::NotCopied
         )
     }
 }

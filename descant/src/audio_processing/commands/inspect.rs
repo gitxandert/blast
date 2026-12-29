@@ -17,7 +17,7 @@ use super::lang::ast::{ActionWord, Ident, Kind, SourcePath};
 use super::lang::errors::Span;
 use super::lang::help::{OTHER_WORDS, built_settings, kinds, relations};
 use super::lang::lexer::{Kw, Tok, Token, lex};
-use super::lang::names::{Named, all_names, lookup};
+use super::lang::names::{Named, all_names, lookup, spread};
 use super::lang::schema::{ACTIONS, BlockUse, SettingType, kind_word, schema};
 use super::lang::script::bare_script_name;
 use super::reprs::{EngineState, ProcOwner};
@@ -197,6 +197,19 @@ impl CmdProcessor {
         }
 
         match first {
+            Some(Tok::Kw(Kw::Reroll)) => {
+                let mut out = words(&["every", "over"]);
+                match last {
+                    Tok::Kw(Kw::Reroll) => out.push("stop".to_string()),
+                    Tok::Dur(..) if st.iter().any(|t| t.kind == Tok::Kw(Kw::Over)) => {
+                        out.extend(CURVE_WORDS.iter().map(|c| c.word.to_string()));
+                    }
+                    Tok::Kw(Kw::Over) => return Vec::new(),
+                    _ => {}
+                }
+                out.extend(all_names(&self.engine_state).into_iter().map(String::from));
+                return out;
+            }
             Some(Tok::Act(a)) => {
                 return match last {
                     Tok::Act(_) => self.action_targets(*a, true),
@@ -302,6 +315,7 @@ impl CmdProcessor {
         let (kinds, tracks): (&[NameKind], bool) = match action {
             ActionWord::Rescan => return Vec::new(),
             ActionWord::Ungroup => (&[Group, Voice], false),
+            ActionWord::Cut | ActionWord::Mute | ActionWord::Unmute => (&[Voice, Group], false),
             ActionWord::Remove => (&[Clock, Voice, Group, Seq, Packet, Tuning, Vis], true),
             _ => (&[Clock, Voice, Group, Seq, Packet, Vis], false),
         };
@@ -397,6 +411,7 @@ impl CmdProcessor {
             Tok::Str(_) => Some(Kind::Track),
             Tok::Name(_) => {
                 let path = leading_path(st);
+                let path = spread(&self.engine_state, &path).swap_remove(0);
                 lookup(&self.engine_state, &path).ok().map(Named::kind)
             }
             _ => None,
@@ -464,13 +479,21 @@ impl CmdProcessor {
             .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
             .last()
             .map_or(owner.len(), |(i, _)| i);
-        let segs: Vec<&str> = owner[start..].split('.').collect();
+        // `v1..v8.` goes by the first of them
+        let mut whole = owner[start..].to_string();
+        while let Some(at) = whole.find("..") {
+            let end = whole[at + 2..]
+                .find('.')
+                .map_or(whole.len(), |e| at + 2 + e);
+            whole.replace_range(at..end, "");
+        }
+        let segs: Vec<&str> = whole.split('.').collect();
         let well_formed = |s: &&str| {
             !s.is_empty()
                 && !s.starts_with(|c: char| c.is_ascii_digit())
                 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         };
-        if segs.len() > 3 || !segs.iter().all(well_formed) {
+        if segs.len() > MAX_SEGS || !segs.iter().all(well_formed) {
             return Vec::new();
         }
         let path: Vec<Ident> = segs
@@ -486,7 +509,7 @@ impl CmdProcessor {
                 .map(|p| p.name.clone())
                 .collect()
         };
-        match lookup(es, &path) {
+        match lookup(es, &spread(es, &path)[0]) {
             Ok(Named::Voice(v)) => {
                 let mut out: Vec<String> = es
                     .voices
@@ -504,6 +527,8 @@ impl CmdProcessor {
                 let mut out = Vec::new();
                 if let Some(r) = es.groups.get(&g) {
                     out.extend(r.member_names.keys().cloned());
+                    let inner = es.inner_groups(g).into_iter();
+                    out.extend(inner.filter_map(|g| Some(es.groups.get(&g)?.name.clone())));
                     out.extend(r.procs.keys().cloned());
                     out.extend(r.fx.iter().map(|f| f.name.clone()));
                 }
@@ -514,6 +539,9 @@ impl CmdProcessor {
         }
     }
 }
+
+// how deep a path is completed
+const MAX_SEGS: usize = 8;
 
 // `owner.name`, or `name` at the top level
 fn owned_name(es: &EngineState, owner: ProcOwner, name: &str) -> String {
@@ -588,6 +616,16 @@ fn leading_path(st: &[Token]) -> Vec<Ident> {
 fn statement(before: &str) -> Vec<Token> {
     let mut toks = lex(before).tokens;
     toks.retain(|t| t.kind != Tok::Eof);
+    // `v1..v8` goes by the first of them
+    let last_name = |w: &[Token]| {
+        matches!(
+            [&w[0].kind, &w[1].kind, &w[2].kind],
+            [Tok::Name(_), Tok::DotDot, Tok::Name(_)]
+        )
+    };
+    while let Some(at) = toks.windows(3).position(last_name) {
+        toks.drain(at + 1..at + 3);
+    }
     let from = toks
         .iter()
         .rposition(|t| {

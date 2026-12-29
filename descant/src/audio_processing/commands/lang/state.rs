@@ -4,15 +4,19 @@
 //! and relations that follow the parent are left out; steps print 1-based.
 //! Wave 5 adds what it builds (voice settings, receivers) to this file.
 
+use crate::audio_processing::commands::TempoTarget;
+use crate::audio_processing::commands::follow::{ClockOf, Follow};
 use std::path::Path;
 
-use super::ast::{Ident, PitchUnit};
+use super::ast::{Ident, Kind, PitchUnit};
 use super::errors::{LangErr, Span};
-use super::names::{Named, fx_language_kind, lookup};
-use super::schema::{db_to_linear, kind_word, pitch_semitones};
+use super::names::{Named, fx_language_kind, lookup, spread};
+use super::schema::{db_to_linear, kind_word, pitch_semitones, schema};
+use crate::audio_processing::commands::fx::recorded_defaults;
 use crate::audio_processing::commands::procs::env::curve_word;
 use crate::audio_processing::commands::procs::rnd::RndRepr;
 use crate::audio_processing::commands::procs::seq::MeloOrder;
+use crate::audio_processing::commands::recipes::{RecipeOf, RecipePart};
 use crate::audio_processing::commands::reprs::{DEFAULT_PERIOD, EngineState, MAIN};
 use crate::audio_processing::commands::track::{engine_rate, resolve_track_path};
 use crate::audio_processing::commands::tuning::{
@@ -26,7 +30,7 @@ use crate::audio_processing::commands::{
 };
 use crate::audio_processing::dsc_time::dsc_time::TempoUnit;
 use crate::audio_processing::engine::default_bounce;
-use crate::audio_processing::engine::fx::{defaults, own_settings, spec};
+use crate::audio_processing::engine::fx::{FxType, defaults, own_settings, spec};
 use crate::audio_processing::engine::shift::default_window;
 use crate::audio_processing::engine::{BufSource, ChoirMode, LoopMode, VoiceParam};
 use crate::audio_processing::engine::{WaveParam, WaveShape, wave_defaults};
@@ -38,6 +42,8 @@ fn rnd_text<'a>(rnds: &[&'a RndRepr], target: LfoTarget) -> Option<&'a str> {
         .find(|r| r.target == target)
         .map(|r| r.text.as_str())
 }
+
+const NOTHING: &str = "# nothing here yet";
 
 /// The default rate of `main` (G2); `state` omits it.
 const MAIN_BPM: f32 = 120.0;
@@ -51,7 +57,7 @@ fn clock_text(unit: TempoUnit, interval: f32) -> String {
     format!("{interval}{letter}")
 }
 
-fn quoted(s: &str) -> String {
+pub(super) fn quoted(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
@@ -125,6 +131,18 @@ fn step_text(s: &SeqStep, base: Feel, chance_is_shared: bool) -> String {
     if (s.early, s.late) != base {
         // a step's `~a` is symmetric
         out.push_str(&format!("~{}", s.early.max(s.late)));
+    }
+    out
+}
+
+// a step with only the marks it was written with
+fn own_step_text(s: &SeqStep) -> String {
+    let mut out = position(s.at);
+    if s.own_chance {
+        out.push_str(&format!("%{}", s.chance));
+    }
+    if s.own_jit {
+        out.push_str(&format!("~{}", s.early));
     }
     out
 }
@@ -258,11 +276,21 @@ fn voice_settings_text(r: &VoiceRepr, rnds: &[&RndRepr]) -> String {
 /// from the defaults, in schema order (gain and base through `gain_text`).
 fn fx_line(f: &FxRepr, rnds: &[&RndRepr]) -> String {
     let mut out = format!("{} {}", kind_word(fx_language_kind(f.kind)), f.name);
-    let defaults = defaults(f.kind.ty);
+    let mut defaults = defaults(f.kind.ty);
+    if let Some(space) = &f.space {
+        out.push_str(&format!(" from {}", quoted(&space.name)));
+        if let Some(ms) = space.decay {
+            out.push_str(&format!(" decay={ms}ms"));
+        }
+        recorded_defaults(&mut defaults);
+    }
     if f.kind.variant != 0
         && let Some(word) = spec(f.kind.ty).types.get(usize::from(f.kind.variant))
     {
         out.push_str(&format!(" type={word}"));
+    }
+    if f.pingpong() {
+        out.push_str(" pingpong=yes");
     }
     for (i, s) in own_settings(f.kind.ty).iter().enumerate() {
         let target = LfoTarget::Fx {
@@ -271,8 +299,9 @@ fn fx_line(f: &FxRepr, rnds: &[&RndRepr]) -> String {
         };
         if let Some(text) = rnd_text(rnds, target) {
             out.push_str(&format!(" {}={text}", s.name));
-        } else if f.params[i] != defaults[i] {
+        } else if f.params[i] != defaults[i] || (s.beats && !f.beats()) {
             let value = match (s.db, s.ms) {
+                _ if s.beats && f.beats() => format!("{}b", f.params[i]),
                 (true, _) => gain_text(f.params[i]),
                 (_, true) => format!("{}ms", f.params[i]),
                 _ => f.params[i].to_string(),
@@ -283,12 +312,123 @@ fn fx_line(f: &FxRepr, rnds: &[&RndRepr]) -> String {
     out
 }
 
+// the words of a line: split at the spaces that aren't in quotes or
+// parentheses
+fn words(line: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let (mut quoted, mut escaped, mut depth) = (false, false, 0);
+    for c in line.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            ' ' if !quoted && depth == 0 => {
+                out.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(word) = out.last_mut() {
+            word.push(c);
+        }
+    }
+    out
+}
+
+// whether a recipe of a vis is its morph's
+pub(super) fn is_morph(setting: &str) -> bool {
+    schema(Kind::Morph)
+        .settings
+        .iter()
+        .any(|s| s.name == setting)
+}
+
+/// The settings of an effect that are written by path, after every voice
+/// exists.
+const KEY_SETTINGS: [&str; 2] = ["sidechain", "tap"];
+
+/// `mute drums`, if it is muted.
+fn mute_line(muted: bool, name: &str) -> Option<String> {
+    muted.then(|| format!("mute {name}"))
+}
+
 /// Whether a table wave's source was removed: no script can say it.
 fn table_gone(w: &WaveRepr) -> bool {
     w.shape == WaveShape::Table && w.from == Some(WaveFrom::Gone)
 }
 
 impl EngineState {
+    /// `line` (an object's, without block and pipe) with ` = RECIPE` after each
+    /// value that has one. A value that was left out, being the default, is
+    /// put in. `of`: which settings (and `in`, `on`) the line is for.
+    fn with_recipes(&self, line: String, id: RecipeOf, of: impl Fn(&str) -> bool) -> String {
+        if self.recipes.of(id).next().is_none() {
+            return line;
+        }
+        let mut words = words(&line);
+        for (part, recipe) in self.recipes.of(id) {
+            let after_word = |word: &str| {
+                let i = words.iter().skip(2).position(|w| w == word)? + 2;
+                Some(i + 1).filter(|i| *i < words.len())
+            };
+            let (at, left_out) = match part {
+                RecipePart::Setting(name) if of(name) => {
+                    let start = format!("{name}=");
+                    let at = words.iter().position(|w| w.starts_with(&start));
+                    (at, format!("{start}{}", recipe.value))
+                }
+                RecipePart::In if of("in") => (after_word("in"), format!("in {}", recipe.value)),
+                RecipePart::On if of("on") => (after_word("on"), format!("on {}", recipe.value)),
+                RecipePart::Clock => (Some(2), String::new()),
+                // the last step
+                RecipePart::Steps => {
+                    let other = |w: &String| w.contains('=') || w == "in" || w == "on";
+                    let n = words.iter().skip(2).position(other);
+                    (Some(n.map_or(words.len(), |n| n + 2) - 1), String::new())
+                }
+                _ => continue,
+            };
+            let made = format!(" = {}", recipe.text);
+            match at.and_then(|i| words.get_mut(i)) {
+                Some(word) => word.push_str(&made),
+                None => words.push(left_out + &made),
+            }
+        }
+        words.join(" ")
+    }
+
+    // `with_recipes` for all of an object
+    fn told(&self, line: String, id: AnyId) -> String {
+        self.with_recipes(line, RecipeOf::Object(id), |_| true)
+    }
+
+    // `fx_line`; a send also says where it goes (the groups are printed before
+    // any voice's block)
+    fn effect_line(&self, owner: FxOwner, f: &FxRepr, rnds: &[&RndRepr]) -> String {
+        let mut line = fx_line(f, rnds);
+        if f.kind.ty == FxType::Send {
+            let to = match f.sidechain {
+                Some(KeyTarget::Group(g)) => self.name_of(AnyId::Group(g)),
+                _ => "none".to_string(),
+            };
+            let pre = if f.tap_pre { " pre=yes" } else { "" };
+            line.insert_str("send ".len() + f.name.len(), &format!(" to={to}{pre}"));
+        }
+        let id = RecipeOf::Object(AnyId::Fx { owner, id: f.id });
+        self.with_recipes(line, id, |name| !KEY_SETTINGS.contains(&name))
+    }
+
+    // `mute drums.kick`, if it is
+    fn voice_mute_line(&self, v: VoiceId) -> Option<String> {
+        let r = self.voices.get(&v)?;
+        if self.voice_hidden(v) {
+            return None;
+        }
+        mute_line(r.muted, &self.display_name(v)?)
+    }
+
     /// `wave s1 shape=saw freq=110`: a wave with the settings that differ
     /// from the defaults, in schema order (a table wave says where it was cut
     /// from, and into how many cycles of how many samples).
@@ -302,8 +442,12 @@ impl EngineState {
         let fm = (!names.is_empty()).then(|| names.join("+"));
         let rnds = self.rnds_of(ProcOwner::Voice(r.id));
         let mut out = wave_line(w, fm.as_deref(), &rnds);
+        let id = AnyId::Wave {
+            voice: r.id,
+            id: w.id,
+        };
         if w.shape != WaveShape::Table {
-            return out;
+            return self.told(out, id);
         }
         let from = match w.from {
             Some(WaveFrom::Track(t)) => self.track_name(t).map(quoted),
@@ -326,7 +470,7 @@ impl EngineState {
             Some(i) => out.insert_str(i + at.len(), &table),
             None => out.push_str(&table),
         }
-        out
+        self.told(out, id)
     }
 
     /// The waves of voice `r` a script can write, in evaluation order:
@@ -530,12 +674,13 @@ impl EngineState {
         if self.voice_hidden(v) {
             return Vec::new();
         }
-        self.key_lines(&name, &self.voices[&v].fx)
+        self.key_lines(&name, FxOwner::Voice(v), &self.voices[&v].fx)
     }
 
     // the same for a list of effects under `name`
-    fn key_lines(&self, name: &str, fx: &[FxRepr]) -> Vec<String> {
+    fn key_lines(&self, name: &str, owner: FxOwner, fx: &[FxRepr]) -> Vec<String> {
         fx.iter()
+            .filter(|f| f.kind.ty != FxType::Send)
             .filter_map(|f| {
                 let mut line = format!("{name}.{}", f.name);
                 if let Some(t) = f.sidechain {
@@ -548,7 +693,9 @@ impl EngineState {
                 if f.tap_pre {
                     line.push_str(" tap=pre");
                 }
-                (f.sidechain.is_some() || f.tap_pre).then_some(line)
+                let id = RecipeOf::Object(AnyId::Fx { owner, id: f.id });
+                (f.sidechain.is_some() || f.tap_pre)
+                    .then(|| self.with_recipes(line, id, |name| KEY_SETTINGS.contains(&name)))
             })
             .collect()
     }
@@ -605,7 +752,7 @@ impl EngineState {
         if let Some(seed) = l.seed {
             out.push_str(&format!(" seed={seed}"));
         }
-        Some(out)
+        Some(self.told(out, AnyId::Proc(p)))
     }
 
     /// `env amp attack=5ms decay=200ms sustain=0 to=lo.cutoff depth=3`: an
@@ -651,7 +798,7 @@ impl EngineState {
         if let Some(seed) = e.seed {
             out.push_str(&format!(" seed={seed}"));
         }
-        Some(out)
+        Some(self.told(out, AnyId::Proc(p)))
     }
 
     /// The lfos and envs `owner` holds, one line each, after its effects
@@ -738,14 +885,12 @@ impl EngineState {
             TempoLink::Parent | TempoLink::Voice => String::new(),
             TempoLink::Group(g) if Some(g) == parent => String::new(),
             TempoLink::Group(g) => self
-                .groups
-                .get(&g)
-                .map(|g| format!(" on {}", g.name))
+                .group_path(g)
+                .map(|g| format!(" on {g}"))
                 .unwrap_or_default(),
             TempoLink::Follow(v) => self
-                .voices
-                .get(&v)
-                .map(|v| format!(" on {}", v.name))
+                .short_name(v)
+                .map(|v| format!(" on {v}"))
                 .unwrap_or_default(),
             TempoLink::Context => self
                 .clock_name(tempo)
@@ -757,6 +902,127 @@ impl EngineState {
                 .map(|t| format!(" on {}", clock_text(t.unit, t.interval)))
                 .unwrap_or_default(),
         }
+    }
+
+    /// `on …` as written, for a voice's or group's own clock.
+    pub(super) fn clock_of_text(&self, c: ClockOf) -> Option<String> {
+        match c {
+            ClockOf::Tempo(t) => match self.clock_name(t) {
+                Some(name) => Some(name.to_string()),
+                None => (self.tempos.get(&t)).map(|t| clock_text(t.unit, t.interval)),
+            },
+            ClockOf::Voice(v) => self.short_name(v),
+            ClockOf::Group(g) => self.group_path(g),
+        }
+    }
+
+    pub(super) fn follow_text(&self, f: Follow) -> String {
+        match f {
+            Follow::Own => "own".to_string(),
+            Follow::Group => "group".to_string(),
+            Follow::Named(c) => self.clock_of_text(c).unwrap_or_default(),
+        }
+    }
+
+    // whether the line of `t` comes after that of `c`, so that it can name it
+    fn printed_before(&self, c: ClockOf, t: TempoTarget) -> bool {
+        // (`verse.drums.kick` is there when all of `verse` is)
+        let root = |g: Option<GroupId>| self.outward(g).last().map(|r| r.id);
+        let of = |t: TempoTarget| match t {
+            TempoTarget::Voice(v) => self.voices.get(&v).and_then(|r| r.group),
+            TempoTarget::Group(g) => Some(g),
+            TempoTarget::Proc(_) => None,
+        };
+        let theirs = match c {
+            ClockOf::Tempo(_) => return true,
+            ClockOf::Voice(v) => root(of(TempoTarget::Voice(v))),
+            ClockOf::Group(g) => root(Some(g)),
+        };
+        if theirs.is_some()
+            && theirs == root(of(t))
+            && self.clock_of_text(c).is_some_and(|n| n.contains('.'))
+        {
+            return false;
+        }
+        let mut order: Vec<TempoTarget> = Vec::new();
+        for g in self.groups_in_order() {
+            order.push(TempoTarget::Group(g));
+            let members = self.groups[&g].members.iter();
+            order.extend(members.map(|v| TempoTarget::Voice(*v)));
+        }
+        let alone = self.voices.values().filter(|v| v.group.is_none());
+        order.extend(alone.map(|v| TempoTarget::Voice(v.id)));
+        let at = |t: TempoTarget| order.iter().position(|o| *o == t);
+        let (c, inside) = match c {
+            ClockOf::Tempo(_) => return true,
+            ClockOf::Voice(v) => (TempoTarget::Voice(v), false),
+            ClockOf::Group(g) => {
+                let around = self.clock_fields(t).and_then(|f| f.2);
+                (
+                    TempoTarget::Group(g),
+                    self.outward(around).any(|r| r.id == g),
+                )
+            }
+        };
+        !inside && at(c) < at(t)
+    }
+
+    /// ` on …` and ` follow=…` of a voice or a group: with `late` only what
+    /// names something that is printed after it, for a line of its own; else
+    /// the rest.
+    fn clocks_text(&self, t: TempoTarget, late: bool) -> String {
+        let Some((own, follow, _)) = self.clock_fields(t) else {
+            return String::new();
+        };
+        let mut out = String::new();
+        // (a copy is made where all that it names is there)
+        let bare = matches!(t, TempoTarget::Voice(v) if self.bare == Some(v));
+        let own = own.filter(|c| bare || self.printed_before(*c, t) != late);
+        if let Some(c) = own.and_then(|c| self.clock_of_text(c)) {
+            out.push_str(&format!(" on {c}"));
+        }
+        let now = match follow {
+            Follow::Own => false,
+            Follow::Group => !late,
+            Follow::Named(c) => bare || self.printed_before(c, t) != late,
+        };
+        // (with a late `on`, so that it doesn't warn)
+        if now || late && own.is_some() && follow != Follow::Own {
+            out.push_str(&format!(" follow={}", self.follow_text(follow)));
+        }
+        out
+    }
+
+    // what `clocks_text` left for later, as lines: what is named by another of
+    // them first
+    fn late_clocks(&self, all: impl IntoIterator<Item = TempoTarget>) -> Vec<String> {
+        let line = |t| {
+            let text = Some(self.clocks_text(t, true)).filter(|t| !t.is_empty())?;
+            let name = match t {
+                TempoTarget::Voice(v) => self.short_name(v)?,
+                TempoTarget::Group(g) => self.group_path(g)?,
+                TempoTarget::Proc(_) => return None,
+            };
+            Some(format!("{name}{text}"))
+        };
+        let mut left: Vec<(TempoTarget, String)> = all
+            .into_iter()
+            .filter_map(|t| Some((t, line(t)?)))
+            .collect();
+        let mut out = Vec::new();
+        while !left.is_empty() {
+            let waits = |t: TempoTarget| {
+                let names = |c| self.names_clock(t, c);
+                left.iter().any(|(other, _)| match *other {
+                    TempoTarget::Voice(v) => names(ClockOf::Voice(v)),
+                    TempoTarget::Group(g) => names(ClockOf::Group(g)),
+                    TempoTarget::Proc(_) => false,
+                })
+            };
+            let next = left.iter().position(|(t, _)| !waits(*t)).unwrap_or(0);
+            out.push(left.remove(next).1);
+        }
+        out
     }
 
     fn voice_text(&self, v: VoiceId) -> Option<String> {
@@ -790,12 +1056,13 @@ impl EngineState {
                 ));
             }
         }
-        out.push_str(&self.on_text(r.link, r.tempo, r.group));
+        out.push_str(&self.clocks_text(TempoTarget::Voice(v), false));
         if r.period != DEFAULT_PERIOD {
             out.push_str(&format!(" in {}", r.period));
         }
         out.push_str(&voice_settings_text(r, &self.rnds_of(ProcOwner::Voice(v))));
         out.push_str(&self.own_tuning_text(r.tuning));
+        out = self.told(out, AnyId::Voice(v));
         if r.source == VoiceSrc::Waves {
             let waves: Vec<String> = self
                 .writable_waves(r)
@@ -806,10 +1073,19 @@ impl EngineState {
         Some(out)
     }
 
+    /// The groups in the order `state` prints them, each with those in it.
+    fn groups_in_order(&self) -> Vec<GroupId> {
+        let outermost = self.groups.values().filter(|r| r.parent.is_none());
+        let mut out: Vec<GroupId> = outermost.flat_map(|r| self.groups_in(r.id)).collect();
+        // what a waiting line will make isn't there yet
+        out.retain(|g| !self.is_pending(AnyId::Group(*g)));
+        out
+    }
+
     fn group_text(&self, g: GroupId) -> Option<String> {
         let r = self.groups.get(&g)?;
         let mut out = format!("group {}", r.name);
-        out.push_str(&self.on_text(r.link, r.tempo, None));
+        out.push_str(&self.clocks_text(TempoTarget::Group(g), false));
         if r.period != DEFAULT_PERIOD {
             out.push_str(&format!(" in {}", r.period));
         }
@@ -820,6 +1096,7 @@ impl EngineState {
             out.push_str(&format!(" gain={}", gain_text(r.gain)));
         }
         out.push_str(&self.own_tuning_text(r.tuning));
+        out = self.told(out, AnyId::Group(g));
         // the group's own seqs follow its members in the block; the ones
         // with a pipe of their own come after every voice (`owner_extras`),
         // since the pipe may name a voice that isn't printed yet
@@ -829,20 +1106,35 @@ impl EngineState {
             .filter(|&&p| self.plain_seq(p))
             .filter_map(|&p| self.seq_text(p, None))
             .collect();
-        let mut fx: Vec<String> = r.fx.iter().map(|f| fx_line(f, &rnds)).collect();
+        let owner = FxOwner::Group(g);
+        let mut fx: Vec<String> = (r.fx.iter())
+            .map(|f| self.effect_line(owner, f, &rnds))
+            .collect();
         // after the effects: an lfo may target one
         fx.extend(self.lfo_lines(ProcOwner::Group(g)));
-        if !r.members.is_empty() || !seqs.is_empty() || !fx.is_empty() {
+        let inner: Vec<String> = (self.inner_groups(g).into_iter())
+            .filter(|g| !self.is_pending(AnyId::Group(*g)))
+            .filter_map(|g| self.group_text(g))
+            .collect();
+        if !r.members.is_empty() || !inner.is_empty() || !seqs.is_empty() || !fx.is_empty() {
             out.push_str(" {\n");
             for &m in &r.members {
                 if let Some(line) = self.voice_text(m) {
                     out.push_str(&format!("  {line}\n"));
                 }
             }
+            for line in inner.iter().flat_map(|text| text.lines()) {
+                out.push_str(&format!("  {line}\n"));
+            }
             for line in seqs.iter().chain(&fx) {
                 out.push_str(&format!("  {line}\n"));
             }
             out.push('}');
+        } else if self.copying.is_some()
+            || (self.groups.values()).any(|o| o.id != g && o.name == r.name)
+        {
+            // (without a block it would be like the other)
+            out.push_str(" { }");
         }
         Some(out)
     }
@@ -856,21 +1148,21 @@ impl EngineState {
     }
 
     /// ` | trig hat, melo bass 36 43`.
-    fn pipe_text(&self, recv: &[RecvSpec]) -> String {
-        let voice = |v: &VoiceId| {
-            self.voices
-                .get(v)
-                .map_or_else(String::new, |v| v.name.clone())
+    pub(super) fn pipe_text(&self, recv: &[RecvSpec], id: RecipeOf) -> String {
+        let made = |part| {
+            let recipe = self.recipes.get(id, part);
+            recipe.map_or_else(String::new, |r| format!(" = {}", r.text))
         };
+        let voice = |v: &VoiceId| self.short_name(*v).unwrap_or_default();
         let parts: Vec<String> = recv
             .iter()
-            .map(|r| match r {
+            .enumerate()
+            .map(|(i, r)| match r {
                 RecvSpec::Trig(TrigTarget::Owner) => "trig".to_string(),
                 RecvSpec::Trig(TrigTarget::Voice(v)) => format!("trig {}", voice(v)),
-                RecvSpec::Trig(TrigTarget::Group(g)) => format!(
-                    "trig {}",
-                    self.groups.get(g).map_or("", |g| g.name.as_str())
-                ),
+                RecvSpec::Trig(TrigTarget::Group(g)) => {
+                    format!("trig {}", self.group_path(*g).unwrap_or_default())
+                }
                 RecvSpec::Melo {
                     target,
                     notes,
@@ -880,11 +1172,14 @@ impl EngineState {
                 } => {
                     let notes: Vec<String> = notes.iter().map(|n| n.to_string()).collect();
                     let mut line = format!("melo {} {}", voice(target), notes.join(" "));
-                    if *order != MeloOrder::Seq {
-                        line.push_str(&format!(" order={}", order.word()));
+                    line.push_str(&made(RecipePart::Notes(i)));
+                    let how = made(RecipePart::Receiver(i, "order"));
+                    if *order != MeloOrder::Seq || !how.is_empty() {
+                        line.push_str(&format!(" order={}{how}", order.word()));
                     }
-                    if *stray > 0.0 {
-                        line.push_str(&format!(" rand={stray}"));
+                    let how = made(RecipePart::Receiver(i, "rand"));
+                    if *stray > 0.0 || !how.is_empty() {
+                        line.push_str(&format!(" rand={stray}{how}"));
                     }
                     line
                 }
@@ -928,6 +1223,9 @@ impl EngineState {
             None => r.seq.steps.clone(),
         };
         let base = base_feel(&written);
+        // with a recipe each step has the marks that were written on it
+        let of = RecipeOf::Object(AnyId::Proc(p));
+        let made = self.recipes.get(of, RecipePart::Steps).is_some();
         let shared = shared_chance(&written).is_some();
         if let Some(g) = r.seq.r#gen {
             // the generator is printed, not the steps; the seq-wide values
@@ -942,7 +1240,10 @@ impl EngineState {
         } else {
             for s in &written {
                 out.push(' ');
-                out.push_str(&step_text(s, base, shared));
+                out.push_str(&match made {
+                    true => own_step_text(s),
+                    false => step_text(s, base, shared),
+                });
             }
             if let Some(sg) = &r.seq.slots {
                 if let Some(grid) = sg.grid {
@@ -953,7 +1254,7 @@ impl EngineState {
                 }
             }
         }
-        if r.seq.r#gen.is_some() {
+        if r.seq.r#gen.is_some() || made {
             let [chance, early, late] = r.seq.feel;
             let step = SeqStep {
                 at: 0.0,
@@ -974,8 +1275,9 @@ impl EngineState {
             out.push_str(&format!(" in {}", r.seq.period));
         }
         out.push_str(&self.on_text(r.link, r.tempo, parent));
+        out = self.told(out, AnyId::Proc(p));
         if r.packet.is_none() && r.seq.recv != RecvSpec::owner_trig() {
-            out.push_str(&self.pipe_text(&r.seq.recv));
+            out.push_str(&self.pipe_text(&r.seq.recv, RecipeOf::Object(AnyId::Proc(p))));
         }
         Some(out)
     }
@@ -995,7 +1297,7 @@ impl EngineState {
         let pipe = if default {
             String::new()
         } else {
-            self.pipe_text(&pk.recv)
+            self.pipe_text(&pk.recv, RecipeOf::Packet(pk.id))
         };
         lines.push(format!("}}{pipe}"));
         lines
@@ -1021,7 +1323,8 @@ impl EngineState {
             && let Some(r) = self.voices.get(&v)
         {
             let rnds = self.rnds_of(owner);
-            lines.extend(r.fx.iter().map(|f| fx_line(f, &rnds)));
+            let fx = r.fx.iter();
+            lines.extend(fx.map(|f| self.effect_line(FxOwner::Voice(v), f, &rnds)));
             // a voice of waves only writes them in its own statement
             if r.source != VoiceSrc::Waves {
                 lines.extend(self.writable_waves(r).map(|w| self.wave_line(r, w)));
@@ -1033,7 +1336,7 @@ impl EngineState {
 
     /// The seqs of voice `v`: `kick { seq … }`, or a block when several.
     fn seqs_text(&self, v: VoiceId) -> Option<String> {
-        let owner = self.voices.get(&v)?;
+        let owner = self.short_name(v)?;
         if self.voice_hidden(v) {
             let notes = self.hidden_voice_notes(v);
             return (!notes.is_empty()).then(|| notes.join("\n"));
@@ -1042,10 +1345,10 @@ impl EngineState {
         match lines.as_slice() {
             [] => None,
             [one] if !one.contains('\n') && !one.ends_with('{') && !one.starts_with('#') => {
-                Some(format!("{} {{ {one} }}", owner.name))
+                Some(format!("{owner} {{ {one} }}"))
             }
             many => {
-                let mut out = format!("{} {{\n", owner.name);
+                let mut out = format!("{owner} {{\n");
                 for line in many {
                     out.push_str(&format!("  {line}\n"));
                 }
@@ -1061,18 +1364,19 @@ impl EngineState {
         let Some(group) = self.groups.get(&g) else {
             return Vec::new();
         };
+        let name = self.group_path(g).unwrap_or_default();
         let mut lines = Vec::new();
-        lines.extend(Self::bypass_lines(&group.name, &group.fx));
-        lines.extend(self.key_lines(&group.name, &group.fx));
-        lines.extend(self.lfo_bypass_lines(ProcOwner::Group(g), &group.name));
+        lines.extend(Self::bypass_lines(&name, &group.fx));
+        lines.extend(self.key_lines(&name, FxOwner::Group(g), &group.fx));
+        lines.extend(self.lfo_bypass_lines(ProcOwner::Group(g), &name));
         for &p in group.procs.values() {
             let in_packet = self.procs.get(&p).is_some_and(|r| r.packet.is_some());
             if !in_packet && !self.plain_seq(p) {
-                lines.extend(self.seq_text(p, Some(&group.name)));
+                lines.extend(self.seq_text(p, Some(&name)));
             }
         }
         for pk in self.owner_packets(ProcOwner::Group(g)) {
-            lines.push(self.packet_lines(pk, Some(&group.name)).join("\n"));
+            lines.push(self.packet_lines(pk, Some(&name)).join("\n"));
         }
         lines
     }
@@ -1130,7 +1434,7 @@ impl EngineState {
 
     /// `tuning t19 edo=19`: the source as typed, then a period and a root
     /// that aren't the defaults.
-    fn tuning_line(t: &TuningRepr) -> String {
+    fn tuning_line(&self, t: &TuningRepr) -> String {
         let mut out = format!("tuning {}", t.name);
         match &t.source {
             TuningSrc::Edo(n) => out.push_str(&format!(" edo={n}")),
@@ -1146,7 +1450,7 @@ impl EngineState {
         if t.root != DEFAULT_TUNING_ROOT {
             out.push_str(&format!(" root={}", t.root.text(Bare::Ratio)));
         }
-        out
+        self.told(out, AnyId::Tuning(t.id))
     }
 
     /// ` tuning=NAME`, if the voice or group has a tuning of its own.
@@ -1157,15 +1461,16 @@ impl EngineState {
 
     fn clock_line(&self, t: TempoId, name: &str) -> Option<String> {
         let r = self.tempos.get(&t)?;
-        Some(format!("clock {name} {}", clock_text(r.unit, r.interval)))
+        let line = format!("clock {name} {}", clock_text(r.unit, r.interval));
+        Some(self.told(line, AnyId::Tempo(t)))
     }
 
     /// Voices in the order `state` prints them: each group's members in
     /// order, then the voices outside groups.
     fn voices_in_order(&self) -> Vec<VoiceId> {
         let mut out: Vec<VoiceId> = Vec::new();
-        for g in self.groups.values() {
-            out.extend(&g.members);
+        for g in self.groups_in_order() {
+            out.extend(&self.groups[&g].members);
         }
         out.extend(
             self.voices
@@ -1203,7 +1508,8 @@ impl EngineState {
         if let Some(c) = b.clock.and_then(|c| self.clock_name(c)) {
             out.push_str(&format!(" on {c}"));
         }
-        out
+        let id = RecipeOf::Object(AnyId::Buffer(b.id));
+        self.with_recipes(out, id, |name| name != "from")
     }
 
     /// `buffer NAME from=…` for each buffer that records a voice or a group.
@@ -1214,9 +1520,11 @@ impl EngineState {
                 let from = match b.source {
                     BufSource::Out => return None,
                     BufSource::Voice(v) => self.display_name(v)?,
-                    BufSource::Group(g) => self.groups.get(&g)?.name.clone(),
+                    BufSource::Group(g) => self.group_path(g)?,
                 };
-                Some(format!("buffer {} from={from}", b.name))
+                let line = format!("buffer {} from={from}", b.name);
+                let id = RecipeOf::Object(AnyId::Buffer(b.id));
+                Some(self.with_recipes(line, id, |name| name == "from"))
             })
             .collect()
     }
@@ -1233,7 +1541,7 @@ impl EngineState {
                 lines.push(folder(&v.dir));
             }
             lines.push(self.vis_line(v));
-            lines.extend(Self::morph_line(v));
+            lines.extend(self.morph_line(v));
         }
         if let Some(now) = self.images_dir()
             && dir != Some(now)
@@ -1259,10 +1567,10 @@ impl EngineState {
         if !v.color {
             out.push_str(" color=no");
         }
-        out
+        self.with_recipes(out, RecipeOf::Vis(v.id), |name| !is_morph(name))
     }
 
-    fn morph_line(v: &VisRepr) -> Option<String> {
+    fn morph_line(&self, v: &VisRepr) -> Option<String> {
         let m = v.morph?;
         let mut out = format!("morph {} every={} over={}", v.name, m.every, m.over);
         let plain = descant_vis::morph::Morph::default();
@@ -1283,7 +1591,7 @@ impl EngineState {
                 out.push_str(&format!(" {name}={share}"));
             }
         }
-        Some(out)
+        Some(self.with_recipes(out, RecipeOf::Vis(v.id), is_morph))
     }
 
     /// The mirror without the effects, waves and packets that a waiting line
@@ -1305,6 +1613,83 @@ impl EngineState {
         made
     }
 
+    // The mirror that a copy is made from.
+    fn to_copy_from(&self) -> EngineState {
+        if !self.staging {
+            return self.without_unmade();
+        }
+        // what the lines before it make is there by then, and what they remove
+        // isn't
+        let mut es = self.clone();
+        es.waiting.clear();
+        es.stage_log.clear();
+        for l in es.limbo.clone() {
+            es.apply_removal(l.id);
+        }
+        es
+    }
+
+    // `stop kick.p` for each seq of `owner` that is off (`stop` or `pause`): the
+    // lines of a seq don't say so
+    fn silent_seq_lines(&self, owner: ProcOwner) -> Vec<String> {
+        let procs = self.owner_procs(owner).into_iter().flatten();
+        procs
+            .filter_map(|(_, p)| self.procs.get(p))
+            .filter(|r| !r.enabled && r.lfo.is_none() && r.env.is_none())
+            .filter(|r| !self.is_pending(AnyId::Proc(r.id)) && !self.hidden(AnyId::Proc(r.id)))
+            .filter_map(|r| Some(format!("stop {}", self.proc_path(r.id)?)))
+            .collect()
+    }
+
+    /// The lines that make a voice like `v`, called the same, in no group. A
+    /// line that starts with `#` says what can't be made again.
+    pub(super) fn copy_lines(&self, v: VoiceId) -> Vec<String> {
+        let mut es = self.to_copy_from();
+        es.bare = Some(v);
+        let mut lines: Vec<String> = es.voice_text(v).into_iter().collect();
+        lines.extend(es.seqs_text(v));
+        lines.extend(es.fx_bypass_lines(v));
+        lines.extend(es.fx_key_lines(v));
+        lines.extend(es.lfo_bypass_lines_of(v));
+        lines.extend(es.voice_mute_line(v));
+        lines.extend(es.silent_seq_lines(ProcOwner::Voice(v)));
+        lines.extend(es.table_notes(v));
+        lines
+    }
+
+    /// The lines that make a group like `g` at `place` (`chorus.drums`), the
+    /// first of them the group itself. What is connected inside it is
+    /// connected inside the new one.
+    pub(super) fn copy_group_lines(&self, g: GroupId, place: &str) -> Vec<String> {
+        let mut es = self.to_copy_from();
+        es.copying = Some((g, place.to_string()));
+        let there = |id| !es.is_pending(id);
+        let mut groups = es.groups_in(g);
+        groups.retain(|g| there(AnyId::Group(*g)));
+        let mut voices = es.voices_in(g);
+        voices.retain(|v| there(AnyId::Voice(*v)));
+        let mut lines: Vec<String> = es.group_text(g).into_iter().collect();
+        let all = groups.iter().map(|g| TempoTarget::Group(*g));
+        let voices_too = voices.iter().map(|v| TempoTarget::Voice(*v));
+        lines.extend(es.late_clocks(all.chain(voices_too)));
+        for &v in &voices {
+            lines.extend(es.seqs_text(v));
+            lines.extend(es.fx_bypass_lines(v));
+            lines.extend(es.fx_key_lines(v));
+            lines.extend(es.lfo_bypass_lines_of(v));
+            lines.extend(es.voice_mute_line(v));
+            lines.extend(es.silent_seq_lines(ProcOwner::Voice(v)));
+            lines.extend(es.table_notes(v));
+        }
+        for &g in &groups {
+            lines.extend(es.group_extras(g));
+            lines.extend(es.silent_seq_lines(ProcOwner::Group(g)));
+            let muted = es.groups.get(&g).is_some_and(|r| r.muted);
+            lines.extend(es.group_path(g).and_then(|name| mute_line(muted, &name)));
+        }
+        lines
+    }
+
     fn state_all(&self) -> String {
         let mut lines: Vec<String> = Vec::new();
         for dir in &self.audio_dirs {
@@ -1323,7 +1708,10 @@ impl EngineState {
                 && self
                     .tempos
                     .get(&t)
-                    .is_some_and(|r| r.unit == TempoUnit::Bpm && r.interval == MAIN_BPM);
+                    .is_some_and(|r| r.unit == TempoUnit::Bpm && r.interval == MAIN_BPM)
+                && (self.recipes.of(RecipeOf::Object(AnyId::Tempo(t))))
+                    .next()
+                    .is_none();
             if !is_default && let Some(line) = self.clock_line(t, name) {
                 lines.push(line);
             }
@@ -1336,7 +1724,7 @@ impl EngineState {
             .filter(|t| !self.is_pending(AnyId::Tuning(t.id)))
             .collect();
         tunings.sort_by_key(|t| t.id);
-        lines.extend(tunings.into_iter().map(Self::tuning_line));
+        lines.extend(tunings.into_iter().map(|t| self.tuning_line(t)));
 
         // tracks first: the voices read them
         lines.extend(self.track_lines());
@@ -1347,14 +1735,11 @@ impl EngineState {
         // what a waiting line will make isn't there yet; what one will
         // remove still is
         let there = |id: AnyId| !self.is_pending(id);
-        let groups: Vec<GroupId> = self
-            .groups
-            .keys()
-            .copied()
-            .filter(|g| there(AnyId::Group(*g)))
-            .collect();
+        let groups = self.groups_in_order();
         for &g in &groups {
-            lines.extend(self.group_text(g));
+            if self.groups.get(&g).is_some_and(|r| r.parent.is_none()) {
+                lines.extend(self.group_text(g));
+            }
         }
         for v in self
             .voices
@@ -1363,22 +1748,31 @@ impl EngineState {
         {
             lines.extend(self.voice_text(v.id));
         }
+        let all = groups.iter().map(|g| TempoTarget::Group(*g));
+        let voices = self.voices_in_order().into_iter().map(TempoTarget::Voice);
+        lines.extend(self.late_clocks(all.chain(voices)));
         for v in self.voices_in_order() {
             lines.extend(self.seqs_text(v));
             lines.extend(self.table_notes(v));
             lines.extend(self.fx_bypass_lines(v));
             lines.extend(self.fx_key_lines(v));
             lines.extend(self.lfo_bypass_lines_of(v));
+            lines.extend(self.voice_mute_line(v));
         }
         for &g in &groups {
             lines.extend(self.group_extras(g));
+            lines.extend(
+                self.groups
+                    .get(&g)
+                    .and_then(|r| mute_line(r.muted, &self.group_path(g)?)),
+            );
         }
         lines.extend(self.buffer_source_lines());
         lines.extend(self.session_lines());
         lines.extend(self.vis_lines());
 
         if lines.is_empty() {
-            return "# nothing here yet".to_string();
+            return NOTHING.to_string();
         }
         lines.join("\n")
     }
@@ -1388,33 +1782,44 @@ impl EngineState {
             Named::Clock(t) => self.clock_line(t, name),
             Named::Group(g) => {
                 let mut parts: Vec<String> = self.group_text(g).into_iter().collect();
-                if let Some(group) = self.groups.get(&g) {
-                    parts.extend(group.members.iter().filter_map(|&m| self.seqs_text(m)));
+                let voices = self.voices_in(g);
+                let mut groups = self.groups_in(g);
+                groups.retain(|g| !self.is_pending(AnyId::Group(*g)));
+                let all = groups.iter().map(|g| TempoTarget::Group(*g));
+                let voices_too = voices.iter().map(|v| TempoTarget::Voice(*v));
+                parts.extend(self.late_clocks(all.chain(voices_too)));
+                parts.extend(voices.iter().filter_map(|&m| self.seqs_text(m)));
+                for &g in &groups {
+                    parts.extend(self.group_extras(g));
                 }
-                parts.extend(self.group_extras(g));
+                parts.extend(voices.iter().filter_map(|&m| self.voice_mute_line(m)));
+                for r in groups.iter().filter_map(|g| self.groups.get(g)) {
+                    let name = self.group_path(r.id).unwrap_or_default();
+                    parts.extend(mute_line(r.muted, &name));
+                }
                 Some(parts.join("\n"))
             }
             Named::Voice(v) => {
                 let mut parts: Vec<String> = self.voice_text(v).into_iter().collect();
+                parts.extend(self.late_clocks([TempoTarget::Voice(v)]));
                 parts.extend(self.seqs_text(v));
                 parts.extend(self.fx_bypass_lines(v));
                 parts.extend(self.fx_key_lines(v));
                 parts.extend(self.lfo_bypass_lines_of(v));
+                parts.extend(self.voice_mute_line(v));
                 Some(parts.join("\n"))
             }
             Named::Lfo(p) | Named::Env(p) => self.procs.get(&p).and_then(|r| {
                 let line = self.lfo_line(p).or_else(|| self.env_line(p))?;
                 let (owner_name, text) = match r.owner {
-                    ProcOwner::Voice(v) => {
-                        let owner = self.voices.get(&v)?;
-                        (
-                            self.display_name(v)?,
-                            format!("{} {{ {line} }}", owner.name),
-                        )
-                    }
+                    ProcOwner::Voice(v) => (
+                        self.display_name(v)?,
+                        format!("{} {{ {line} }}", self.short_name(v)?),
+                    ),
                     ProcOwner::Group(g) => {
-                        let owner = self.groups.get(&g)?;
-                        (owner.name.clone(), format!("{} {{ {line} }}", owner.name))
+                        let owner = self.group_path(g)?;
+                        let text = format!("{owner} {{ {line} }}");
+                        (owner, text)
                     }
                     ProcOwner::Session => return None,
                 };
@@ -1432,14 +1837,20 @@ impl EngineState {
                 ..
             } => self.groups.get(&g).and_then(|owner| {
                 let f = owner.fx.iter().find(|f| f.id == id)?;
+                let name = self.group_path(g)?;
                 let rnds = self.rnds_of(ProcOwner::Group(g));
-                let mut parts = vec![format!("{} {{ {} }}", owner.name, fx_line(f, &rnds))];
+                let mut parts = vec![format!(
+                    "{} {{ {} }}",
+                    name,
+                    self.effect_line(FxOwner::Group(g), f, &rnds)
+                )];
                 parts.extend(
-                    Self::bypass_lines(&owner.name, &owner.fx)
+                    Self::bypass_lines(&name, &owner.fx)
                         .into_iter()
                         .filter(|l| l.ends_with(&format!(".{}", f.name))),
                 );
-                parts.extend(self.key_lines(&owner.name, std::slice::from_ref(f)));
+                let f = std::slice::from_ref(f);
+                parts.extend(self.key_lines(&name, FxOwner::Group(g), f));
                 Some(parts.join("\n"))
             }),
             Named::Fx {
@@ -1449,14 +1860,19 @@ impl EngineState {
             } => self.voices.get(&v).and_then(|owner| {
                 let f = owner.fx.iter().find(|f| f.id == id)?;
                 let rnds = self.rnds_of(ProcOwner::Voice(v));
-                let mut parts = vec![format!("{} {{ {} }}", owner.name, fx_line(f, &rnds))];
+                let mut parts = vec![format!(
+                    "{} {{ {} }}",
+                    self.short_name(v)?,
+                    self.effect_line(FxOwner::Voice(v), f, &rnds)
+                )];
                 parts.extend(
                     self.fx_bypass_lines(v)
                         .into_iter()
                         .filter(|l| l.ends_with(&format!(".{}", f.name))),
                 );
                 if let Some(name) = self.display_name(v) {
-                    parts.extend(self.key_lines(&name, std::slice::from_ref(f)));
+                    let f = std::slice::from_ref(f);
+                    parts.extend(self.key_lines(&name, FxOwner::Voice(v), f));
                 }
                 Some(parts.join("\n"))
             }),
@@ -1465,7 +1881,11 @@ impl EngineState {
                 if table_gone(w) {
                     return Some(Self::table_note(&owner.name, w));
                 }
-                let mut parts = vec![format!("{} {{ {} }}", owner.name, self.wave_line(owner, w))];
+                let mut parts = vec![format!(
+                    "{} {{ {} }}",
+                    self.short_name(voice)?,
+                    self.wave_line(owner, w)
+                )];
                 parts.extend(
                     self.fx_bypass_lines(voice)
                         .into_iter()
@@ -1480,24 +1900,24 @@ impl EngineState {
                 }
                 match r.owner {
                     ProcOwner::Voice(v) => {
-                        let owner = self.voices.get(&v)?;
-                        Some(format!("{} {{ {} }}", owner.name, self.seq_text(p, None)?))
+                        let owner = self.short_name(v)?;
+                        Some(format!("{owner} {{ {} }}", self.seq_text(p, None)?))
                     }
                     ProcOwner::Group(g) => {
-                        let owner = self.groups.get(&g)?;
+                        let owner = self.group_path(g)?;
                         if self.plain_seq(p) {
                             let line = self.seq_text(p, None)?;
-                            return Some(format!("{} {{ {line} }}", owner.name));
+                            return Some(format!("{owner} {{ {line} }}"));
                         }
-                        self.seq_text(p, Some(&owner.name))
+                        self.seq_text(p, Some(&owner))
                     }
                     ProcOwner::Session => self.seq_text(p, None),
                 }
             }),
             Named::Packet(k) => self.packets.get(&k).map(|pk| self.packet_text(pk)),
-            Named::Tuning(t) => self.tuning_by_id(t).map(Self::tuning_line),
+            Named::Tuning(t) => self.tuning_by_id(t).map(|t| self.tuning_line(t)),
             Named::Vis(v) => self.vis_by_id(v).map(|v| {
-                let morph = Self::morph_line(v).map(|m| format!("\n{m}"));
+                let morph = self.morph_line(v).map(|m| format!("\n{m}"));
                 self.vis_line(v) + &morph.unwrap_or_default()
             }),
             Named::Buffer(b) => self.buffer_by_id(b).map(|r| {
@@ -1518,11 +1938,11 @@ impl EngineState {
     /// A packet by itself: by path when an owner holds it.
     fn packet_text(&self, pk: &PacketRepr) -> String {
         let owner = match pk.owner {
-            ProcOwner::Voice(v) => self.voices.get(&v).map(|v| v.name.as_str()),
-            ProcOwner::Group(g) => self.groups.get(&g).map(|g| g.name.as_str()),
+            ProcOwner::Voice(v) => self.short_name(v),
+            ProcOwner::Group(g) => self.group_path(g),
             ProcOwner::Session => None,
         };
-        self.packet_lines(pk, owner).join("\n")
+        self.packet_lines(pk, owner.as_deref()).join("\n")
     }
 }
 
@@ -1545,12 +1965,27 @@ impl CmdProcessor {
     pub(super) fn state_text(&self, path: Option<&[Ident]>) -> Result<String, LangErr> {
         let es = &self.engine_state;
         let made = es.without_unmade();
-        let Some(path) = path else {
-            return Ok(made.state_all());
+        let text = match path {
+            None => made.state_all(),
+            Some(path) => {
+                let name = path.last().map_or("", |i| i.name.as_str());
+                let mut parts = Vec::new();
+                for path in spread(es, path) {
+                    parts.push(made.state_named(lookup(es, &path)?, name));
+                }
+                parts.join("\n")
+            }
         };
-        let named = lookup(es, path)?;
-        let name = path.last().map_or("", |i| i.name.as_str());
-        Ok(made.state_named(named, name))
+        // the variables first: rolled ones, and those that recipes use
+        let (mut lines, last) = self.vars.lines(&text, path.is_none());
+        if lines.len() + last.len() == 0 || text != NOTHING {
+            lines.push(text);
+        }
+        lines.extend(last);
+        if path.is_none() {
+            lines.extend(self.describe_timers());
+        }
+        Ok(lines.join("\n"))
     }
 }
 

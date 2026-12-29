@@ -42,6 +42,10 @@ pub const OTHER_WORDS: &[(&str, &str)] = &[
         "let name = value: a number, clock or duration; use as $name or (expr)",
     ),
     (
+        "reroll",
+        "reroll [NAMES] [every D [by clock]] [over D [curve]]: draws what a roll or pick made again, and what was made from it; without names, everything. every repeats it, over glides there; reroll stop [NAMES] ends the repeating",
+    ),
+    (
         "source",
         "source NAME [read] [history] [stop]: runs NAME (sources/NAME.dsc; or a quoted path); read prints it without running; history adds its statements to the history (Up) without running them; stop cancels a running script of that name (it stops nothing)",
     ),
@@ -76,6 +80,10 @@ pub const OTHER_WORDS: &[(&str, &str)] = &[
     (
         "images",
         "images from \"FOLDER\": where vis finds pictures (a folder in it is a collection); images alone lists them",
+    ),
+    (
+        "own",
+        "follow=own: a voice or group plays at its own clock (its `on`)",
     ),
     ("check", "check NAME: checks a script file, changes nothing"),
     ("help", "help [kind|action]: this text"),
@@ -228,25 +236,27 @@ fn kind_page(kind: Kind) -> String {
         }
         if sc.kind == Kind::Env && sc.settings.iter().any(|s| s.random) {
             out.push_str(
-                "  'random' settings take rand(lo, hi[, step]) or pick(a, b, ...), drawn again on every\n  hit: env decay=rand(50ms, 300ms) hold=pick(0.5b, 1b, 2b); seed= makes it repeat\n  decay=rand(0.1b, 0.4b) over 64b glides the range; each hit draws from it as it is then\n",
+                "  any value can be drawn once: decay=roll(50ms, 300ms) hold=pick(0.5b, 1b)\n  'random' settings can draw on every note: env decay=(roll(50ms, 300ms) every note); seed= makes\n  it repeat; decay=(roll(0.1b, 0.4b) every note) over 64b glides the range\n",
             );
         } else if sc.kind == Kind::Lfo {
             out.push_str(
-                "  'random' settings take rand(lo, hi[, step]) or pick(a, b, ...), drawn again every\n  cycle (no every): lfo wob to=pan depth=rand(0.2, 0.8) freq=pick(1b, 2b, 4b); seed= makes it repeat\n  depth=rand(0.1, 0.3) over 60s glides the range; each cycle draws from it as it is then\n",
+                "  any value can be drawn once: depth=roll(0.2, 0.8) shape=pick(sine, tri)\n  'random' settings can draw every cycle, written every note: lfo wob to=pan depth=(roll(0.2, 0.8)\n  every note) freq=(pick(1b, 2b, 4b) every note); seed= makes it repeat\n  depth=(roll(0.1, 0.3) every note) over 60s glides the range\n",
             );
         } else if sc.settings.iter().any(|s| takes_random(sc.kind, s)) {
             out.push_str(
-                "  'random' settings take rand(lo, hi[, step]) or pick(a, b, ...), drawn again on every\n  hit of the owner; (rand(1, 2) every 4b [by CLOCK] over 1b) draws on a clock and glides there\n  rand(800, 3000) over 300s log glides the range itself (not pick)\n",
+                "  any value can be drawn once: roll(lo, hi[, step]) or pick(a, b, ...)\n  'random' settings can draw again: (roll(1, 2) every note), or (roll(1, 2) every 4b [by CLOCK]\n  over 1b) on a clock, gliding there; (roll(800, 3000) every note) over 300s log glides the range\n",
             );
         }
     }
     if kind == Kind::Group {
         out.push_str(
             "  editing:\n    \
-             group drums { hat }      adds a top-level voice; a voice in another group moves\n    \
+             group drums { hat }      adds a voice; in two groups, each plays its own\n    \
              ungroup drums.hat        takes one member out, on the clock it hears\n    \
              ungroup drums            dissolves the group; the members stay\n    \
              remove drums             deletes the group with its members\n    \
+             group song { drums }     a group in a group; ungroup song.drums takes it out\n    \
+             group set2 { drums }     in two groups: each plays its own, set2.drums is one\n    \
              remove all               deletes everything except main\n    \
              drums gain=0 over 2      fades the members; drums in 8 sets the group's period\n",
         );
@@ -291,7 +301,7 @@ fn over_help() -> String {
     }
     out.push_str("\n  lin is the default: a straight line.");
     out.push_str(
-        "\n  After a rand(…), 'over' glides the range: lead.lo cutoff=rand(800, 3000) over 300s log.\n  Each draw (hit, env trigger, lfo cycle) takes the ends as they are then. Not after pick(…).",
+        "\n  After (roll(…) every note), 'over' glides the range: lead.lo cutoff=(roll(800, 3000) every note) over 300s log.\n  Each draw (note, env trigger, lfo cycle) takes the ends as they are then. Not after (pick(…) every note).",
     );
     out
 }

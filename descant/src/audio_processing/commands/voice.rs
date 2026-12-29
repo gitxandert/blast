@@ -45,6 +45,9 @@ pub struct VoiceRepr {
     pub(crate) group: Option<GroupId>,
     pub(crate) tempo: TempoId,
     pub(crate) link: TempoLink,
+    /// Its own clock (`on`), and what it listens to (`follow=`).
+    pub(crate) own: Option<super::follow::ClockOf>,
+    pub(crate) follow: super::follow::Follow,
     /// Its period in ticks of its clock (`in N`, G5).
     pub(crate) period: u32,
     /// The base value of every parameter, as the engine holds it (`slice`
@@ -79,6 +82,8 @@ pub struct VoiceRepr {
     pub(crate) fx_cap: usize,
     /// Its waves, in the order they were made (WAVa).
     pub(crate) waves: Vec<WaveRepr>,
+    /// `mute`d: silent, but it goes on.
+    pub(crate) muted: bool,
     /// The engine's `VoiceState.active`: started or resumed and not since
     /// stopped or paused (a paused group still leaves it set). Kept so the
     /// mirror knows which clocks run (CLKG).
@@ -109,7 +114,8 @@ impl EngineState {
         let modulates =
             |t: LfoTarget| matches!(t, LfoTarget::Voice(VoiceParam::Pitch | VoiceParam::Stretch));
         let mine = |owner: ProcOwner| {
-            owner == ProcOwner::Voice(v) || repr.group.is_some_and(|g| owner == ProcOwner::Group(g))
+            owner == ProcOwner::Voice(v)
+                || (self.outward(repr.group)).any(|g| owner == ProcOwner::Group(g.id))
         };
         self.procs.values().any(|p| {
             (mine(p.owner)
@@ -279,6 +285,19 @@ pub struct StopArgs {
     pub target: Target,
 }
 
+/// Arguments for `Command::Cut`: the fade and the echoes of a voice or
+/// group (with its members). The usual `Stop` follows it.
+pub struct CutArgs {
+    pub target: Target,
+}
+
+/// Arguments for `Command::Mute`: whether a voice or group is silent while it
+/// goes on.
+pub struct MuteArgs {
+    pub target: Target,
+    pub on: bool,
+}
+
 /// Arguments for `Command::Unload`.
 pub struct UnloadArgs {
     pub voice: VoiceId,
@@ -443,6 +462,8 @@ impl CmdProcessor {
                 group: None,
                 tempo: tempo.id(),
                 link,
+                own: super::follow::own_from(tempo.id(), link),
+                follow: Default::default(),
                 period,
                 params: default_params(),
                 loop_mode: LoopMode::Off,
@@ -459,6 +480,7 @@ impl CmdProcessor {
                 fx_cap: 0,
                 waves: Vec::new(),
                 active: false,
+                muted: false,
                 tuning: None,
             },
         );
@@ -474,12 +496,24 @@ impl CmdProcessor {
         }))
     }
 
+    /// The command that starts a group unless it runs already.
+    pub(crate) fn run_group(&mut self, group: GroupId) -> Command {
+        let target = Target::Group(group);
+        self.engine_state.run_transport(ActionWord::Start, target);
+        self.silent_moved(ActionWord::Start, target);
+        Command::GroupEdit(super::GroupEditArgs {
+            group,
+            op: super::GroupOp::Run,
+        })
+    }
+
     /// The command for a transport action on `targets`: one command per
     /// target, a Batch for several. Words that aren't transport give an
     /// empty Batch. The mirror's run states follow the engine's.
     pub(crate) fn transport(&mut self, word: ActionWord, targets: &[Target]) -> Command {
         for &t in targets {
             self.engine_state.run_transport(word, t);
+            self.silent_moved(word, t);
         }
         let one = |target: Target| match word {
             ActionWord::Start => Command::Start(StartArgs { target }),

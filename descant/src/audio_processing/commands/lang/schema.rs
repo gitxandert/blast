@@ -3,7 +3,7 @@
 //! setting, type or range come from here, where the kind is known.
 
 use super::ast::*;
-use super::errors::{Code, LangErr, Span, not_here};
+use super::errors::{Code, LangErr, Span, no_roll_here, not_here};
 use crate::audio_processing::engine::fx::spec;
 
 /// The type and range of a setting's value.
@@ -71,9 +71,11 @@ pub struct SettingSpec {
     /// Whether it is a time in milliseconds: a bare number is ms, and `5ms`
     /// or `0.2s` are accepted.
     pub ms: bool,
-    /// Whether it takes `rand(…)`/`pick(…)` (RND): drawn when the setting is
+    /// Whether it takes `(roll(…) every …)`/`(pick(…) every …)` (RND): drawn when the setting is
     /// used, not when the line is read.
     pub random: bool,
+    /// Whether it may also be a time in beats (`0.75b`), besides `ms`.
+    pub beats: bool,
 }
 
 /// Whether a relation or positional item is allowed.
@@ -147,6 +149,24 @@ pub const ACTIONS: &[ActionSpec] = &[
         built: None,
     },
     ActionSpec {
+        word: "cut",
+        takes: "voices, groups, `all` (or nothing: all)",
+        doc: "stops, echoes and all, with a 5 ms fade",
+        built: None,
+    },
+    ActionSpec {
+        word: "mute",
+        takes: "voices, groups, `all`",
+        doc: "silent, but it goes on",
+        built: None,
+    },
+    ActionSpec {
+        word: "unmute",
+        takes: "voices, groups, `all`",
+        doc: "heard again",
+        built: None,
+    },
+    ActionSpec {
         word: "pause",
         takes: "voices, groups, clocks, seqs, vis, `all`",
         doc: "holds in place",
@@ -167,7 +187,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         word: "ungroup",
         takes: "a group, or members, `all`",
-        doc: "a member back to the session level; a group dissolves, keeping its members",
+        doc: "a member goes to the next group out, or to none; a group dissolves, keeping its members",
         built: None,
     },
     ActionSpec {
@@ -197,6 +217,7 @@ pub const fn setting(
         db: false,
         ms: false,
         random: false,
+        beats: false,
     }
 }
 
@@ -214,9 +235,15 @@ impl SettingSpec {
         self
     }
 
-    /// The same setting, marked as one that takes `rand(…)` and `pick(…)`.
+    /// The same setting, marked as one that can draw again (`every`).
     pub const fn random(mut self) -> Self {
         self.random = true;
+        self
+    }
+
+    /// The same, also taking beats.
+    pub const fn beats(mut self) -> Self {
+        self.beats = true;
         self
     }
 
@@ -237,6 +264,16 @@ const TUNING_SETTING: SettingSpec = setting(
     SettingType::Word(&[]),
     "none",
     "the tuning melo plays degrees of (a name; none takes it away); a group's reaches members without their own",
+    None,
+);
+
+/// `follow=` on a voice or a group (FOLLOW).
+const FOLLOW_SETTING: SettingSpec = setting(
+    "follow",
+    'f',
+    SettingType::Word(&[]),
+    "own",
+    "whose clock it plays at: own (its `on`, else its group's, else main), group (its group's, else its own) or the name of a voice, a group or a clock",
     None,
 );
 
@@ -372,7 +409,7 @@ const VOICE_SETTINGS: &[SettingSpec] = &[
         'z',
         SettingType::Word(&["iir", "cubic"]),
         "iir",
-        "how a plain head reads the source: iir (band-limited at any rate, default) or cubic (Hermite; aliases above 1x). Not for pitch/stretch, whose grains and spectral shifter read the source themselves. A sounding note keeps its method until the next hit",
+        "how a plain head reads the source: iir (band-limited at any rate, default) or cubic (Hermite; aliases above 1x). Not for pitch/stretch, whose grains and spectral shifter read the source themselves. A sounding note keeps its method until the next note",
         None,
     ),
     setting(
@@ -392,6 +429,7 @@ const VOICE_SETTINGS: &[SettingSpec] = &[
         None,
     ),
     TUNING_SETTING,
+    FOLLOW_SETTING,
 ];
 
 const GROUP_SETTINGS: &[SettingSpec] = &[
@@ -406,6 +444,7 @@ const GROUP_SETTINGS: &[SettingSpec] = &[
     .glides()
     .db(),
     TUNING_SETTING,
+    FOLLOW_SETTING,
 ];
 
 /// The sample formats of raw PCM (`file_parsing::raw::SampleEncoding`).
@@ -584,7 +623,7 @@ static VOICE: KindSchema = KindSchema {
 
 static GROUP: KindSchema = KindSchema {
     kind: Kind::Group,
-    doc: "voices that start, stop and share a clock together; `NAME on slow` moves the group and the members that follow it",
+    doc: "voices (and groups) that start, stop and share a clock together; `NAME on slow` moves the group and the members that follow it",
     from: Req::No,
     on: Req::Optional,
     period: Req::Optional,
@@ -641,7 +680,7 @@ const LFO_SETTINGS: &[SettingSpec] = &[
             max: 1000.0,
         },
         "(required)",
-        "peak deviation in the target's units (a cutoff: octaves; pitch: semitones, so 7, 7st or 50c); rand(…) or pick(…) draws it again every cycle",
+        "peak deviation in the target's units (a cutoff: octaves; pitch: semitones, so 7, 7st or 50c); (roll(…) every note) draws it again every cycle",
         None,
     )
     .glides()
@@ -651,7 +690,7 @@ const LFO_SETTINGS: &[SettingSpec] = &[
         'f',
         SettingType::Rate,
         "1",
-        "speed: 5hz is five cycles a second; any other value is how long one cycle lasts: a bare number in periods of the owner (0.5 is two a period), 4b in beats, 250ms, 2s or 4800f in time; pick(1b, 2b, 4b) or rand(…) draws a new one every cycle (all rates or all lengths)",
+        "speed: 5hz is five cycles a second; any other value is how long one cycle lasts: a bare number in periods of the owner (0.5 is two a period), 4b in beats, 250ms, 2s or 4800f in time; (pick(1b, 2b, 4b) every note) draws a new one every cycle (all rates or all lengths)",
         None,
     )
     .glides()
@@ -672,7 +711,7 @@ const LFO_SETTINGS: &[SettingSpec] = &[
             max: 1000.0,
         },
         "0",
-        "added to the wave (depth=0.5 offset=0.5 swings 0..1); rand(…) or pick(…) draws it again every cycle",
+        "added to the wave (depth=0.5 offset=0.5 swings 0..1); (roll(…) every note) draws it again every cycle",
         None,
     )
     .glides()
@@ -717,7 +756,7 @@ const ENV_SETTINGS: &[SettingSpec] = &[
         'a',
         SettingType::Duration,
         "0",
-        "the rise from the current level to 1: a bare number is a fraction of the owner's period; 5ms, 2b, 480f; rand(5ms, 20ms) or pick(…) draws on every hit (so do decay, sustain, hold, release and depth)",
+        "the rise from the current level to 1: a bare number is a fraction of the owner's period; 5ms, 2b, 480f; (roll(5ms, 20ms) every note) draws on every note (so do decay, sustain, hold, release and depth)",
         None,
     ).glides()
     .random(),
@@ -793,7 +832,7 @@ const ENV_SETTINGS: &[SettingSpec] = &[
             max: i64::MAX,
         },
         "random",
-        "makes the rand(…)/pick(…) draws repeat",
+        "makes the random settings repeat",
         None,
     ),
 ];
@@ -1261,6 +1300,9 @@ pub fn action_word(word: ActionWord) -> &'static str {
     match word {
         ActionWord::Start => "start",
         ActionWord::Stop => "stop",
+        ActionWord::Cut => "cut",
+        ActionWord::Mute => "mute",
+        ActionWord::Unmute => "unmute",
         ActionWord::Pause => "pause",
         ActionWord::Resume => "resume",
         ActionWord::Remove => "remove",
@@ -1309,6 +1351,7 @@ pub fn eval_num(n: &Num) -> Result<f64, LangErr> {
         Num::Lit(v, _) => Ok(*v),
         Num::Var(id) => Err(unknown_var(id)),
         Num::Expr(e, span) => eval_expr(e, *span),
+        Num::Roll(r) => Err(no_roll_here(r.span)),
     }
 }
 
@@ -1463,7 +1506,7 @@ pub fn check_melo_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(
     check_value(spec, value, at)
 }
 
-/// Whether setting `spec` of `kind` takes `rand(…)`/`pick(…)`: the env
+/// Whether setting `spec` of `kind` takes `(roll(…) every …)`/`(pick(…) every …)`: the env
 /// settings marked `random`, and every voice, group, effect and wave
 /// parameter that glides (a wave's `ratio` is a mode, not a value to draw).
 pub fn takes_random(kind: Kind, spec: &SettingSpec) -> bool {
@@ -1473,9 +1516,9 @@ pub fn takes_random(kind: Kind, spec: &SettingSpec) -> bool {
             && !(kind == Kind::Wave && spec.name == "ratio"))
 }
 
-/// Checks a `rand(…)` or `pick(…)` for `spec`: the setting must take one,
+/// Checks a `(roll(…) every …)` or `(pick(…) every …)` for `spec`: the setting must take one,
 /// and each argument is checked as the setting's plain value would be (so
-/// `sustain=rand(0, 2)` is out of range, and a duration setting refuses
+/// `sustain=(roll(0, 2) every note)` is out of range, and a duration setting refuses
 /// `5st`). Words (`retrigger`) and nested random values aren't arguments.
 /// The count of arguments was checked by the parser.
 fn check_random(kind: Kind, spec: &SettingSpec, r: &RandomValue, at: Span) -> Result<(), LangErr> {
@@ -1486,7 +1529,7 @@ fn check_random(kind: Kind, spec: &SettingSpec, r: &RandomValue, at: Span) -> Re
     // an lfo once per cycle
     if let Some(t) = &r.timing {
         if kind == Kind::Lfo {
-            return Err(not_here(r.span).with_hint("an lfo draws once per cycle: drop every/over"));
+            return Err(not_here(r.span).with_hint("an lfo draws once per cycle: write every note"));
         }
         if kind == Kind::Env {
             return Err(not_here(r.span));
@@ -1508,7 +1551,7 @@ fn check_random(kind: Kind, spec: &SettingSpec, r: &RandomValue, at: Span) -> Re
         }
     }
     let (args, step): (Vec<&Value>, Option<&Value>) = match &r.kind {
-        RandomKind::Rand { lo, hi, step } => (vec![lo, hi], step.as_ref()),
+        RandomKind::Roll { lo, hi, step } => (vec![lo, hi], step.as_ref()),
         RandomKind::Pick(values) => (values.iter().collect(), None),
     };
     for arg in args.iter().copied().chain(step) {
@@ -1525,7 +1568,16 @@ fn check_random(kind: Kind, spec: &SettingSpec, r: &RandomValue, at: Span) -> Re
         return Err(wrong_type(
             r.span,
             spec.name,
-            "every value of rand/pick the same kind: all bare numbers or all durations",
+            "every value of roll/pick the same kind: all bare numbers or all durations",
+        ));
+    }
+    // a time draws in one unit
+    let beats = |v: &Value| matches!(v, Value::Duration(_, DurUnit::Ticks));
+    if spec.beats && all.iter().any(|v| beats(v)) && !all.iter().all(|v| beats(v)) {
+        return Err(wrong_type(
+            r.span,
+            spec.name,
+            "every value of roll/pick in one unit: all beats or all ms",
         ));
     }
     if let Some(Value::Num(n) | Value::Duration(n, _) | Value::Pitch(n, _)) = step
@@ -1534,7 +1586,7 @@ fn check_random(kind: Kind, spec: &SettingSpec, r: &RandomValue, at: Span) -> Re
         return Err(LangErr::new(
             Code::OutOfRange,
             n.span(),
-            "the step of rand(…) must be above 0",
+            "the step of roll(…) must be above 0",
         ));
     }
     Ok(())
@@ -1616,6 +1668,17 @@ fn check_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(), LangEr
     }
     match (spec.ty, value) {
         (SettingType::Word([]), Value::Word(_)) => Ok(()),
+        // a delay's time in beats: any length above 0
+        (SettingType::Number { .. }, Value::Duration(n, DurUnit::Ticks)) if spec.beats => {
+            if eval_num(n)? <= 0.0 {
+                return Err(LangErr::new(
+                    Code::OutOfRange,
+                    span,
+                    format!("{name} must be above 0 beats"),
+                ));
+            }
+            Ok(())
+        }
         // (`lower_morph` has the ranges)
         (SettingType::Beats, Value::Num(_) | Value::Duration(_, DurUnit::Ticks)) => Ok(()),
         (SettingType::Beats, _) => Err(wrong_type(span, name, "beats (2b) or periods (1)")),
@@ -1678,7 +1741,7 @@ fn check_value(spec: &SettingSpec, value: &Value, at: Span) -> Result<(), LangEr
         | (SettingType::Number { min, max }, Value::Duration(n, DurUnit::Ms | DurUnit::S))
             if matches!(value, Value::Num(_))
                 || (spec.db && matches!(value, Value::Db(_)))
-                || (spec.ms && matches!(value, Value::Duration(..))) =>
+                || ((spec.ms || name == "depth") && matches!(value, Value::Duration(..))) =>
         {
             let v = match value {
                 Value::Db(_) => db_to_linear(eval_num(n)?),
@@ -1969,6 +2032,7 @@ pub fn check_items<'a>(
                     errs.push(wrong_type(s.span, kind, "no steps"));
                 }
             }
+            Item::Made(_) => {}
             Item::Clock(c) => {
                 if sc.positional != Positional::Clock {
                     errs.push(wrong_type(c.span, kind, "no clock rate"));
@@ -2081,6 +2145,9 @@ mod tests {
         for word in [
             ActionWord::Start,
             ActionWord::Stop,
+            ActionWord::Cut,
+            ActionWord::Mute,
+            ActionWord::Unmute,
             ActionWord::Pause,
             ActionWord::Resume,
             ActionWord::Remove,

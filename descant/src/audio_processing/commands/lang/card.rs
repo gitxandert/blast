@@ -75,47 +75,44 @@ pub const EXAMPLES: &[Example] = &[
 const PROSE: &str = "\
 Descant: live audio by statements about named things.
 - Time is plural: clocks are objects (124b = 124 beats a minute, 500ms = 500 ms, 24000f
-  = frames). Everything runs on a clock; no `on` means its parent's; the
-  session's clock is `main`.
+  = frames). Without `on`: on its parent's, else on `main`.
 - Clocks change while playing: `clock main 124b` retimes without a jump;
-  `hat on slow` / `on 93b` / `on kick` moves hat (and what follows it) to
-  another clock; `remove slow` frees one nothing uses.
+  `hat on slow` / `on 93b` / `on kick` is hat's own clock, `hat follow=group`
+  its group's, `follow=own` its own; `remove slow` frees one nothing uses.
 - Rhythm is positions on a clock: `seq pat 1 2 3 4 in 4` (1-based). A seq only
   bangs; `| trig` (restart a voice) or `| melo v 60 62` (pitch) says what it
   plays. `| trig drums` restarts a voice or a group's members; a pipe may list
-  several (`| trig, melo bass 36 43`) and several seqs may share a target.
+  several (`| trig, melo bass 36 43`); seqs may share a target.
   `melo` sets the next note (60 = no shift) and restarts the voice. Restating
-  only a pipe replaces it: `kick.pat | trig hat`. `packet fills { seq a 1;
+  a pipe replaces it: `kick.pat | trig hat`. `packet fills { seq a 1;
   seq b 3 } | trig snare` shares one pipe (`start`, `pause`, `remove` and
   the like act on its seqs); a seq or packet outside any block needs a pipe
   and follows `main`.
 - Statements create or update by name: `voice kick from \"kick\" rate=0.8`,
   later `kick rate=0.5`. Quoted = a file/track; bare words = your objects.
 - Voice settings: `gain=0.5` or `gain=-6db`, `pan=-1..1`, `rate=-1` (back),
-  `pitch=2` (pitch only: a ratio, 1 = normal, 0.5 = an octave down; also
+  `pitch=2` (a ratio: 0.5 = an octave down; also
   `7st`, `50c`, `1.5x`),
   `stretch=2` (speed only), `start= end= loopstart= loopend=` (0..1 of the
   track), `loop=forward|pingpong|off`, `slices=4 slice=2`
-  (from 1). `bounce=2ms` fades a ping-pong turnaround to stop the click
-  (0 = off). `kick from \"snare\"` swaps a voice's track.
-- Tracks: the assets folder's files are tracks at startup. `track \"bass\" from
+  (from 1). `bounce=2ms` declicks a ping-pong turnaround. `kick from \"snare\"` swaps it.
+- Tracks: the assets folder's files are tracks. `track \"bass\" from
   \"~/s/bass.wav\"` imports one (a relative path starts in the audio folder;
   raw PCM takes `format=s16le rate=44100 channels=2`); restating it with another
   file swaps the samples under every voice playing it. `rescan` imports files
-  new in the audio folder; `remove \"bass\"` drops a track no voice uses.
+  new in the audio folder; `remove \"bass\"` drops an unused track.
 - Choirs: `choir=4` sings with four instances; `choirmode=seq` (a round,
   each step takes the next) or `choirmode=sim` (each step starts all);
-  `intonation=0.8` (1 = exact) lets each instance drift in pitch, pan, level
-  and onset.
+  `intonation=0.8` (1 = exact) lets each drift in pitch, pan, level, onset.
 - Tunings: `tuning t19 edo=19` (or `ratios=\"9/8 5/4 3/2\"`, `cents=`); a voice or
   group with `tuning=t19` makes `melo` play degrees (0 = root, -2, 3.5);
   `t19 edo=24 over 8b` glides it, sounding notes with it; `remove t19`.
 - Pictures: `images from \"~/pics\"`, `vis sky from \"space\"` (a folder in it),
   `start sky`, `morph sky every=2b over=1b`. `audio from \"~/x\"`: audio folder.
 - Blocks mean \"belongs to\": `kick { seq pat 1 2 3 4 }` makes kick.pat;
-  `group drums { kick; hat }` puts voices in a group (restate a voice to move
-  it, `ungroup drums.hat` takes it out, `drums gain=0.5 over 2` fades it).
-  A seq in a group's block (`group drums { kick; hat; seq extra 1 3 }`)
+  `group drums { kick; hat }` puts voices or groups in a group (one in two
+  plays in each; `ungroup drums.hat` takes it out, `drums gain=0.5 over 2` fades it).
+  A seq in a group's block (`drums { seq extra 1 3 }`)
   retriggers every member.
 - Seqs edit in place: `kick.pat 1 3` replaces the steps without a restart,
   `kick.pat seed=7` makes chance repeat, `pause kick.pat` / `resume
@@ -128,20 +125,21 @@ Descant: live audio by statements about named things.
 - Glides: `over D` after a voice setting moves it there gradually:
   `snare r=2 over 1`, `snare pitch=2 over 1 gain=0.5 over 3b` (a bare number
   is periods, `b` beats, or `250ms`). Without `over` a change is instant.
-- `rand(lo, hi)` as a value draws on each hit; `over D` after it glides the
-  range: `lead.lo cutoff=rand(800, 3000) over 300s log` (env and lfo too).
+- `roll(1, 4)`, `pick(saw, tri)` draw once; `gain=(roll(0.1, 0.3) every note)`
+  or `every 4b over 1b` keeps drawing; `over D` after `)` glides the range.
+  `reroll [NAMES] [every 5m] [over 1m]` draws those made by a roll again;
+  `reroll stop` ends an `every`.
 Statement: [kind] name [from \"track\"] [on clock] [in N (cycle/period, beats)]
   [setting=value...] [{...}] [| receiver, ...] [at N | after N [by clock]]
 Join with `and` to apply in the same instant. End with newline or `;`.
+`v1..v8` is 8 names.
 Waiting: `at N` is the next multiple of N beats of the first target's clock,
   `after N` is N beats on; `by clock` counts on another. Creating or removing
   can't wait on an `at`/`after` line (E410), but can after `then`, `wait` or in a
   script after a `wait` (voices, groups, clocks, seqs, lfos, envs, effects; not
   buffers, tracks or removing an effect). Such an object is not in `state` until
-  it is made, and a line typed now can't name it before (E411). An object whose
-  removal waits stays nameable for a line typed now until the removal runs: a
-  setting on the glide `thenif` watches cuts the removal (W105), `remove` removes
-  it now (W103), and its name is taken (E302).
+  it is made, and a line typed now can't name it before (E411). One whose removal
+  waits stays nameable until it runs, and its name is taken (E302).
 Sequence: `a over 2b then b` runs b once a's longest glide is over, whatever
   happened to it; `thenif` runs it only if no glide was cut short (a retarget
   drops the rest, W105); `wait 4b then b` waits 4 beats of main first (`by clock`
@@ -156,9 +154,9 @@ Timed scripts: a line `wait 4b` of its own makes the lines after it run 4 beats
 const TAIL: &str = "\
 Script: let x = 3; $x; (expr); source NAME [read]. Queries: state [path] [to
   NAME], check NAME, help [kind], quit (or exit). NAME is a file in the sources folder.
-Durations: 0.5 = half the period; 2b beats; 5ms, 1.5s, 480f.
+Durations: 0.5 = half the period; 2b beats; 5ms, 1.5s, 5m (minutes), 480f.
 Errors: [file:]line:col: CODE message (suggestion). `state` output is valid
-  input. Something not built yet answers E404 and names its task.
+  input. E404 = not built yet.
 ";
 
 /// The kinds that work today, each with what it takes.

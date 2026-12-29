@@ -3,6 +3,7 @@
 //! base value the language set never changes.
 
 use super::{Draw, Ends, RangeGlide, RangeOver, seq::Ramp};
+use crate::audio_processing::engine::group::voices_in;
 use crate::audio_processing::{
     commands::{
         GroupId, LfoArgs, LfoEditArgs, ProcOwner, ProcSetting, RecvSpec, SeqEditArgs, SeqVecs,
@@ -166,7 +167,7 @@ pub struct Lfo {
     rng: X128P,
     /// The settings drawn at each new cycle (boxed, as an env's shape is).
     draws: Box<LfoDraws>,
-    /// Their ranges on the way (`over` after a `rand`).
+    /// Their ranges on the way (`over` after a random value).
     glides: LfoGlides,
     /// `sh` must draw again (its shape changed), though the cycle didn't.
     sh_stale: bool,
@@ -308,11 +309,17 @@ impl Lfo {
         };
         match (owner, self.target) {
             (ProcOwner::Voice(id), _) => modulate(voices, id, target, v),
-            (ProcOwner::Group(g), LfoTarget::Voice(_)) => {
-                let Some(group) = groups.get(g.index()) else {
+            (ProcOwner::Group(g), LfoTarget::Voice(param)) => {
+                // a group with no members (a return) moves its own gain
+                if let Some(group) = groups.get_mut(g.index())
+                    && group.is_empty()
+                {
+                    if param == VoiceParam::Gain {
+                        group.gain_mod += v;
+                    }
                     return;
-                };
-                for &m in &group.members {
+                }
+                for m in voices_in(groups, g) {
                     if let Some(voice) = voices.get_mut(m.index())
                         && voice_is_running(voice, groups)
                     {
@@ -469,7 +476,7 @@ impl Lfo {
         recv
     }
 
-    pub(super) fn targets(&self, _v: VoiceId, _group: Option<GroupId>) -> bool {
+    pub(super) fn targets(&self, _v: VoiceId, _inside: impl Fn(GroupId) -> bool) -> bool {
         false
     }
 

@@ -15,12 +15,17 @@
 //! - `keeps`: what follows the commands that were sent, not what plays, and the
 //!   lists that hold what a waiting line makes. Only the lowering changes them.
 
+use super::follow::{ClockOf, Follow, forget};
 use std::sync::Arc;
 
+use super::lang::Span;
+use super::lang::ast::Ident;
+use super::lang::vars::{VarValue, Vars};
 use super::procs::lfo::LfoRepr;
 use super::procs::packet::PacketRepr;
 use super::procs::rnd::RndRepr;
-use super::reprs::{EngineState, StageRec};
+use super::recipes::{Recipe, RecipeEdit, RecipeOf, RecipePart};
+use super::reprs::{EngineState, Limbo, StageRec, WaitingLine};
 use super::vis::VisOp;
 use super::{
     EnvRepr, FxOwner, FxRepr, GroupRepr, ProcRepr, SeqRepr, TempoRepr, TuningRepr, VoiceId,
@@ -97,18 +102,19 @@ fields!(VoiceRepr {
         bounce,
         tuning,
         // (changes only with the `SetShifters` of a voice that isn't made yet)
+        muted,
         shifters_built,
     ],
     nested: [params],
-    places: [group, tempo, link, active],
+    places: [group, own, follow, tempo, link, active],
     // (a name changes only when a line that ran makes two alike)
     keeps: [id, name, procs, fx, fx_cap, waves],
 });
 
 fields!(GroupRepr {
-    values: [period, gain, tuning],
+    values: [period, gain, tuning, muted, off],
     nested: [],
-    places: [tempo, link, active],
+    places: [parent, own, follow, tempo, link, active],
     keeps: [id, name, members, member_names, procs, fx, fx_cap],
 });
 
@@ -173,12 +179,52 @@ fields!(EnvText {
     keeps: [],
 });
 
-fields!(FxRepr {
-    values: [bypass, sidechain, tap_pre],
-    nested: [params],
-    places: [],
-    keeps: [name, id, kind, held, held_unknown],
-});
+// by hand: a delay's time and its unit are two parameters and one value
+impl Fields for FxRepr {
+    fn differs(old: &Self, new: &Self) -> bool {
+        let FxRepr {
+            bypass,
+            sidechain,
+            tap_pre,
+            space,
+            params,
+            name: _,
+            id: _,
+            kind: _,
+            held: _,
+            held_unknown: _,
+        } = old;
+        *bypass != new.bypass
+            || *sidechain != new.sidechain
+            || *tap_pre != new.tap_pre
+            || *space != new.space
+            || *params != new.params
+    }
+    fn merge(&mut self, old: &Self, new: &Self) {
+        if old.bypass != new.bypass {
+            self.bypass = new.bypass;
+        }
+        if old.sidechain != new.sidechain {
+            self.sidechain = new.sidechain;
+        }
+        if old.tap_pre != new.tap_pre {
+            self.tap_pre = new.tap_pre;
+        }
+        if old.space != new.space {
+            self.space.clone_from(&new.space);
+        }
+        self.params.merge(&old.params, &new.params);
+        self.merge_time(old, new);
+    }
+    fn merge_places(&mut self, _: &Self, _: &Self) {}
+    fn restore(&mut self, now: &Self) {
+        self.bypass = now.bypass;
+        self.sidechain = now.sidechain;
+        self.tap_pre = now.tap_pre;
+        self.space.clone_from(&now.space);
+        self.params = now.params;
+    }
+}
 
 fields!(WaveRepr {
     values: [
@@ -317,9 +363,33 @@ pub(crate) enum Edit {
     Fx(FxOwner, Box<[FxRepr; 2]>),
     Wave(VoiceId, Box<[WaveRepr; 2]>),
     Vis(VisOp),
+    Recipe(Box<RecipeEdit>),
+    Side(Side),
 }
 
-/// The edits of a statement; the mirror is copied often, they never change.
+/// What a statement does besides changing objects. The processor does it
+/// (`settle_sides`): at once, or when the line has run.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Side {
+    /// A variable has a new value, by the recipe it had then.
+    Var(String, String, VarValue),
+    /// A `let` in a line that waits, for a variable that is rolled.
+    Let(String, VarValue, Option<String>),
+    /// The timer with this mark slot started.
+    TimerStart(u8),
+    TimerStop(u8),
+    /// A `state` in a line that waits: of what, and the file with where it was
+    /// asked for, and the variables the line had. Its session is the next of
+    /// `EngineState::shots`.
+    State(
+        Option<Vec<Ident>>,
+        Option<(std::path::PathBuf, Span)>,
+        Box<Vars>,
+    ),
+}
+
+/// The edits of a statement; the mirror is copied often, they hardly ever
+/// change (`forget_clock`).
 #[derive(Clone, Default)]
 pub(crate) struct Edits(Arc<Vec<Edit>>);
 
@@ -340,12 +410,47 @@ impl Edits {
         self.0.iter()
     }
 
-    /// With what the statement did to vis objects.
-    pub(crate) fn and_vis(mut self, ops: Vec<VisOp>) -> Edits {
+    /// What the statement gives as own clocks and `follow=`: `gone` is `now`
+    /// instead, or nothing.
+    pub(crate) fn forget_clock(&mut self, gone: ClockOf, now: Option<ClockOf>) {
+        let names = |own: Option<ClockOf>, follow: Follow| {
+            own == Some(gone) || follow == Follow::Named(gone)
+        };
+        let any = self.iter().any(|e| match e {
+            Edit::Voice(p) => p.iter().any(|r| names(r.own, r.follow)),
+            Edit::Group(p) => p.iter().any(|r| names(r.own, r.follow)),
+            _ => false,
+        });
+        if !any {
+            return;
+        }
+        for e in Arc::make_mut(&mut self.0) {
+            match e {
+                Edit::Voice(p) => {
+                    (p.iter_mut()).for_each(|r| forget(&mut r.own, &mut r.follow, gone, now));
+                }
+                Edit::Group(p) => {
+                    (p.iter_mut()).for_each(|r| forget(&mut r.own, &mut r.follow, gone, now));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// With what the statement did to vis objects, and besides.
+    pub(crate) fn and(mut self, ops: Vec<VisOp>, sides: Vec<Side>) -> Edits {
         if let Some(list) = Arc::get_mut(&mut self.0) {
             list.extend(ops.into_iter().map(Edit::Vis));
+            list.extend(sides.into_iter().map(Edit::Side));
         }
         self
+    }
+
+    pub(crate) fn sides(&self) -> impl Iterator<Item = &Side> {
+        self.iter().filter_map(|e| match e {
+            Edit::Side(s) => Some(s),
+            _ => None,
+        })
     }
 
     pub(crate) fn vis_ops(&self) -> impl Iterator<Item = &VisOp> {
@@ -414,6 +519,8 @@ impl EngineState {
         for (id, r) in &self.packets {
             out.extend(pair(old.packets.get(id), r).map(|p| Edit::Packet(Box::new(p))));
         }
+        let recipes = self.recipe_edits(old).into_iter();
+        out.extend(recipes.map(|r| Edit::Recipe(Box::new(r))));
         Edits(Arc::new(out))
     }
 
@@ -430,6 +537,14 @@ impl EngineState {
                 Edit::Tuning(p) => put(self.tunings.get_mut(&p[1].id), p),
                 Edit::Packet(p) => put(self.packets.get_mut(&p[1].id), p),
                 Edit::Vis(op) => self.vis_apply(op),
+                Edit::Recipe(r) => self.merge_recipe(r),
+                Edit::Side(s) => {
+                    if matches!(s, Side::State(..)) {
+                        let now = self.clone();
+                        self.shots.push(now);
+                    }
+                    self.sides.push(s.clone());
+                }
                 Edit::Fx(owner, p) => {
                     let list = self.fx_list_mut(*owner).map(|(list, _)| list);
                     put(list.and_then(|l| l.iter_mut().find(|f| f.id == p[1].id)), p);
@@ -443,6 +558,97 @@ impl EngineState {
                 }
             }
         }
+    }
+
+    fn merge_recipe(&mut self, r: &RecipeEdit) {
+        // a `reroll` that waited drew by the recipe there was then: one that was
+        // written since stays, and so does its absence
+        if let Some(new) = r.2.as_ref().filter(|new| new.again) {
+            let now = self.recipes.get(r.0, r.1).cloned();
+            if let Some(now) =
+                now.filter(|now| !now.text.contains(" every ") || now.text == new.text)
+            {
+                let text = now.text;
+                self.recipes.set(
+                    r.0,
+                    r.1,
+                    Some(Recipe {
+                        text,
+                        ..new.clone()
+                    }),
+                );
+            }
+            return;
+        }
+        self.recipes.set(r.0, r.1, r.2.clone());
+    }
+
+    /// Does `side`, and keeps it if the statement waits.
+    pub(crate) fn side_do(&mut self, side: Side) {
+        self.sides.push(side.clone());
+        if self.staging {
+            self.side_log.push(side);
+        }
+    }
+
+    /// What lines that ran, and then those that wait, do besides.
+    pub(crate) fn planned_sides(&self) -> impl Iterator<Item = &Side> {
+        let waits = self.plans().flat_map(|r| r.edits.sides());
+        self.sides.iter().chain(waits)
+    }
+
+    /// The entries that will change this value when a `reroll`'s glide ends.
+    pub(crate) fn late_entries(&self, id: RecipeOf, part: RecipePart) -> Vec<u64> {
+        let sets = |e: &Edit| matches!(e, Edit::Recipe(r) if r.0 == id && r.1 == part);
+        let late = |r: &StageRec| r.late && r.edits.iter().any(sets);
+        let lines = self.waiting.iter();
+        let lines = lines.filter(|w| w.staged.iter().any(late));
+        lines.map(|w| w.seq_no).collect()
+    }
+
+    // A line that ran set values which a `reroll` typed after it would change
+    // when its glide ends: they are set now.
+    pub(crate) fn settle_late(&mut self, rec: &StageRec) {
+        for e in rec.edits.iter() {
+            if let Edit::Recipe(r) = e {
+                for seq in self.late_entries(r.0, r.1) {
+                    let line = self.waiting.iter().find(|w| w.seq_no == seq);
+                    let parent = line.and_then(|w| w.parent);
+                    // (one that isn't there yet comes later)
+                    if !parent.is_some_and(|p| self.is_waiting(p)) {
+                        self.unschedule.push(seq);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether all that waits is a timer's, or the end of a `reroll`'s glide.
+    pub(crate) fn only_rerolls_wait(&self) -> bool {
+        let late = |w: &WaitingLine| !w.staged.is_empty() && w.staged.iter().all(|r| r.late);
+        self.waiting.iter().all(|w| w.timer || late(w))
+    }
+
+    /// Takes away what other lines will do, for a timer's round: it is drawn from
+    /// what is there. `show_plans` brings it back.
+    pub(crate) fn hide_plans(&mut self) -> (Vec<WaitingLine>, Vec<Limbo>, Vec<StageRec>) {
+        let waiting = std::mem::take(&mut self.waiting);
+        let limbo = std::mem::take(&mut self.limbo);
+        let log = std::mem::take(&mut self.stage_log);
+        self.rebuild_names(None);
+        (waiting, limbo, log)
+    }
+
+    pub(crate) fn show_plans(
+        &mut self,
+        waiting: Vec<WaitingLine>,
+        limbo: Vec<Limbo>,
+        log: Vec<StageRec>,
+    ) {
+        self.waiting = waiting;
+        self.limbo = limbo;
+        self.stage_log.splice(0..0, log);
+        self.rebuild_names(None);
     }
 
     /// The records of the statements that wait, as they were typed.
@@ -513,6 +719,8 @@ impl EngineState {
         restore_all(&mut self.rnds, &now.rnds);
         restore_all(&mut self.tunings, &now.tunings);
         restore_all(&mut self.packets, &now.packets);
+        self.recipes = now.recipes.clone();
+        self.sides.clone_from(&now.sides);
         self.lift_vis(now);
         self.rebuild_names(None);
     }

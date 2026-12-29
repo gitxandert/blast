@@ -93,7 +93,7 @@ pub struct EnvEditArgs {
     pub over: RangeOver,
 }
 
-/// The settings of an env as written (`200ms`, `0.5`, `pick(0.5b, 1b)`,
+/// The settings of an env as written (`200ms`, `0.5`, `(pick(0.5b, 1b) every note)`,
 /// `retrigger`); empty for a default. `state` prints them back. `sustain`
 /// and `depth` are kept only when they are random: a plain number is
 /// printed from its value.
@@ -176,10 +176,7 @@ impl CmdProcessor {
             });
         };
         let member = match owner {
-            ProcOwner::Group(g) => es
-                .groups
-                .get(&g)
-                .is_some_and(|g| g.member_names.contains_key(name)),
+            ProcOwner::Group(g) => es.has_member(g, name),
             ProcOwner::Voice(_) | ProcOwner::Session => false,
         };
         if procs
@@ -233,10 +230,11 @@ impl CmdProcessor {
         if let Some(env) = es.procs.get_mut(&proc).and_then(|p| p.env.as_mut()) {
             env.live_rng = live;
         }
+        let along = es.staging && link.by_owner(owner);
         Ok(Command::Env(EnvArgs {
             proc,
             owner,
-            tempo: TempoUse::Shared(tempo),
+            tempo: TempoUse::Shared(tempo).for_proc(along),
             shape: Box::new(new.shape),
             target: new.target,
             rng,

@@ -82,6 +82,12 @@ impl Conductor {
                 init.id
             }
             TempoUse::Shared(id) => id,
+            TempoUse::Owner(id) => match owner {
+                ProcOwner::Voice(v) => self.voices.get(v.index()).map(|v| v.state.tempo),
+                ProcOwner::Group(g) => self.groups.get(g.index()).map(|g| g.state.tempo),
+                ProcOwner::Session => None,
+            }
+            .unwrap_or(id),
         }
     }
 
@@ -201,7 +207,7 @@ impl Conductor {
                     rnd.glide_from_value(now, over);
                     self.note_glide(over.frames);
                 }
-                _ if !running => rnd.draw_now(&mut self.voices, &mut self.groups, owner),
+                _ if !running => rnd.draw_now(&mut self.voices, &mut self.groups, owner, None),
                 _ => {}
             }
         }
@@ -218,24 +224,42 @@ impl Conductor {
         }
     }
 
-    /// Gives a random value a new range in place (`rand(…) over D`): it
+    /// Gives a random value a new range in place (`(roll(…) every …) over D`): it
     /// glides there if the owner is playing, else it lands and a value is
     /// drawn.
-    pub(crate) fn rnd_edit(&mut self, args: RndEditArgs) {
+    pub(crate) fn rnd_edit(&mut self, mut args: RndEditArgs) {
         let running = self.owner_running(args.owner);
         let used = if running { args.over.frames } else { 0 };
         let Some(slot) = self.procs.get_mut(args.id.index()) else {
             debug_assert!(false, "edit of a missing process {:?}", args.id);
+            if let Some(list) = args.pick {
+                self.retire(Garbage::Draw(list));
+            }
             return;
         };
         slot.bump(ProcSetting::Rnd(args.owner));
+        let mut list = None;
         if let Process::Rnd(r) = &mut slot.process {
-            r.retarget(&args, running);
+            list = r.retarget(&mut args, running);
             if !running {
-                r.draw_now(&mut self.voices, &mut self.groups, args.owner);
+                r.draw_now(&mut self.voices, &mut self.groups, args.owner, None);
             }
         }
+        if let Some(list) = list.or(args.pick) {
+            self.retire(Garbage::Draw(list));
+        }
         self.note_glide(used);
+    }
+
+    /// Draws a value now, besides those a clock draws.
+    pub(crate) fn rnd_draw(&mut self, args: RndDrawArgs) {
+        let running = self.owner_running(args.owner);
+        if let Some(slot) = self.procs.get_mut(args.id.index())
+            && let Process::Rnd(r) = &mut slot.process
+        {
+            let glide = running.then_some(args.glide);
+            r.draw_now(&mut self.voices, &mut self.groups, args.owner, glide);
+        }
     }
 
     /// Edits an env in place: a new shape waits for the next hit. A glide on
@@ -345,9 +369,9 @@ impl Conductor {
                 // a Seq owns its step Vecs, so it leaves as garbage
                 if let Some(slot) = self.procs.remove(id) {
                     self.retire(Garbage::Process(slot.process));
-                } else {
-                    debug_assert!(false, "removal of a missing process {:?}", args.id);
                 }
+                // (or the line that was to make it is gone, or a line that waited
+                // took it along)
             }
             // it may have gone while the line waited
             ProcOp::KeepClock => {

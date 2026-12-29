@@ -99,6 +99,7 @@ pub enum Stmt {
     Object(Object),
     Action(Action),
     Let(Let),
+    Reroll(Reroll),
     Source(SourceStmt),
     Folder(FolderStmt),
     Query(Query),
@@ -134,6 +135,9 @@ pub enum Item {
     Setting(Ident, Value, Option<Over>),
     Step(Step),
     Clock(ClockLit),
+    /// `= RECIPE` after an item: how its value was made, as `state` prints it
+    /// (the steps are one). Taken out before a statement is lowered.
+    Made(Vec<Item>),
 }
 
 /// `over D`: how long a setting takes to get to its value. A bare number is
@@ -242,8 +246,8 @@ pub enum Value {
     /// parser for `ratio` when the text is number literals and `+ - * / ( )`.
     Typed(Num, String),
     Str(String),
-    /// `rand(lo, hi[, step])` or `pick(a, b, …)` (RND): drawn when the
-    /// setting is read, not when the line is. Boxed: it holds `Value`s.
+    /// `roll(lo, hi[, step])` or `pick(a, b, …)`, or one with `every` in
+    /// parentheses. Boxed: it holds `Value`s.
     Random(Box<RandomValue>),
 }
 
@@ -251,17 +255,18 @@ pub enum Value {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RandomValue {
     pub kind: RandomKind,
-    /// `rand(` through `)`.
+    /// `roll(` through `)`.
     pub span: Span,
-    /// The timing words of RNDc (`every`, `by`, `over`). The parser never
-    /// fills this in RNDb; RNDc extends `RandomTiming`.
+    /// No `every`: drawn when the line is read, and then it is a plain value.
+    pub once: bool,
+    /// `every DUR` and `over DUR`. None with `every note` alone.
     pub timing: Option<RandomTiming>,
 }
 
 /// Which random form, and its arguments (each a plain `Value`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum RandomKind {
-    Rand {
+    Roll {
         lo: Value,
         hi: Value,
         step: Option<Value>,
@@ -269,7 +274,8 @@ pub enum RandomKind {
     Pick(Vec<Value>),
 }
 
-/// `every DUR [by CLOCK] [over DUR]` after a random value (RNDc).
+/// `every DUR [by CLOCK] [over DUR]` after a random value (RNDc); without
+/// `every` here it is `every note`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RandomTiming {
     pub every: Option<Value>,
@@ -284,6 +290,8 @@ pub enum Num {
     Lit(f64, Span),
     Var(Ident),
     Expr(Box<Expr>, Span),
+    /// `roll(…)` or `pick(…)` where only a number goes (a step, a note).
+    Roll(Box<RandomValue>),
 }
 
 impl Num {
@@ -292,6 +300,7 @@ impl Num {
         match self {
             Num::Lit(_, s) | Num::Expr(_, s) => *s,
             Num::Var(i) => i.span,
+            Num::Roll(r) => r.span,
         }
     }
 }
@@ -346,6 +355,11 @@ pub enum ReceiverKind {
 pub enum ActionWord {
     Start,
     Stop,
+    /// `stop` with no tail; without targets it is `cut all`.
+    Cut,
+    /// Silent, but it goes on.
+    Mute,
+    Unmute,
     Pause,
     Resume,
     Remove,
@@ -367,12 +381,37 @@ pub enum ActionTargets {
     List(Vec<Target>),
 }
 
-/// `let name = value`; the value is a number or a duration.
+/// `let name = value`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Let {
     pub name: Ident,
     pub value: Value,
+    /// `= RECIPE` after the value (see `Item::Made`).
+    pub made: Option<Value>,
     pub span: Span,
+}
+
+/// `reroll [names] [every D [by CLOCK]] [over D [CURVE]]`, `reroll stop
+/// [names]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reroll {
+    /// Empty: everything that was rolled.
+    pub names: Vec<RerollName>,
+    pub every: Option<Value>,
+    pub by: Option<ClockRef>,
+    pub over: Option<Over>,
+    /// `reroll stop`: ends timers.
+    pub stop: bool,
+    pub span: Span,
+}
+
+/// What a `reroll` names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RerollName {
+    /// `$x`.
+    Var(Ident),
+    /// An object, or else a variable.
+    Path(Vec<Ident>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

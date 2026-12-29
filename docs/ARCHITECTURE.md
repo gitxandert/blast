@@ -16,6 +16,7 @@ The workspace has four crates: `descant` (the engine, the language and the termi
   - errors: `CmdErr` (and the reserved name `all`)
   - queue: `cmd_queue`, `CmdSender`/`CmdReceiver` (the command queue to the audio thread, an rtrb pair)
   - reprs: the ID types, `IdPool`, `Target`/`ProcOwner`/`TempoOwner`/`TempoLink`, `EngineState` (the REPL-side mirror of the engine and the ID authority) and its lookups, `all_ids`
+  - recipes: how a value was made (`roll(0.1, 0.3)`, `($x * 500)`), kept beside the mirror so `state` can print it
   - edits, places: what the lines that wait will change (`Edits`, `PlaceOp`): laid over the mirror while a later waiting line is lowered, put in it when the line has run
   - named_ids: which objects a command names, so a waiting line can be dropped when one of them is removed
   - inspect: `completions`, what Tab offers
@@ -25,7 +26,7 @@ The workspace has four crates: `descant` (the engine, the language and the termi
   - procs/packet: seqs that share one pipe (only in the mirror)
   - procs/lfo: `make_lfo`/`edit_lfo`, `LfoArgs`/`LfoEditArgs` and the mirror's `LfoRepr` (`ProcRepr.lfo`)
   - procs/env: `make_env`/`edit_env`, `EnvArgs`/`EnvEditArgs` and the mirror's `EnvRepr` (`ProcRepr.env`)
-  - procs/rnd: `RndArgs`/`RndEditArgs` and the mirror's `RndRepr`: a parameter set to `rand(...)` or `pick(...)`
+  - procs/rnd: `RndArgs`/`RndEditArgs`/`RndDrawArgs` and the mirror's `RndRepr`: a parameter set to `(roll(...) every ...)` or `(pick(...) every ...)`
   - fx: `FxArgs`/`FxOp`, the mirror's `FxRepr` (the effects of a voice or group, in chain order) and the typed core `make_fx`/`set_fx_param`/`retype_fx`/`bypass_fx`/`remove_fx`
   - wave: `WaveArgs`/`WaveOp` and the mirror's `WaveRepr` (a voice's oscillators)
   - tuning: `TuningArgs`/`TuningOp`, `PitchVal` and the mirror's `TuningRepr`
@@ -37,7 +38,8 @@ The workspace has four crates: `descant` (the engine, the language and the termi
     - names: the session's one namespace and `lookup` (clocks, voices, groups, tunings, vis, `group.voice`, `voice.seq`)
     - schema: what each kind and action takes, and the checks (`check_items`)
     - vars: `let` variables, `$name` and `(expr)`
-    - lower: a script lowered against the mirror into one `Command` (all or nothing), including seq steps; lower/ has a file each for `then` chains, random values, buffers, LFOs, tunings, visuals and waves
+    - lower/reroll, lower/timers: `reroll`: works out what to draw again from the recipes and puts it as statements would; `every` is a timer with a mark slot in the engine, whose rounds `pump` draws half a second ahead
+    - lower: a script lowered against the mirror into one `Command` (all or nothing), including seq steps; roll: `roll` and `pick` that draw once, tried with every value first; lower/ has a file each for `then` chains, random values, buffers, LFOs, tunings, visuals and waves
     - session: incomplete input kept between lines (`CmdProcessor::parse`, `pending`)
     - script, runner: `source`, `check` and `--script`; scripts with `wait` run in the background (`pump`)
     - state, help, card: `state` (the session printed as statements), `help`, and the page `--card` prints
@@ -52,7 +54,12 @@ The workspace has four crates: `descant` (the engine, the language and the termi
   - grains, shift: pitch and speed apart from each other, by overlapping grains or by the spectral shifter of `ss-port` (`VoiceShifters`)
   - wave: `Waves`, a voice's oscillators; `wave/table`: wavetables cut from a track or buffer (`WaveTable`); blep: the band-limited steps that keep the oscillators from aliasing
   - tuning: `Tuning` and `Table`, pitches per period and the glide between two tables
-  - fx/: the effect chain of a voice or group (`FxChain`), a `Vec` grown from the command thread and run over the output frame; kinds/ has a file per effect: filter (lp, hp, bp, notch), drive, crush, loud (equal loudness), comp (compressor with a sidechain)
+  - fx/: the effect chain of a voice or group (`FxChain`), a `Vec` grown from the command thread and run over the output frame; kinds/ has a file per effect: filter (lp, hp, bp, notch), drive, crush, loud (equal loudness), comp (compressor with a sidechain), delay (echoes, in a line), reverb (diffusion and a feedback loop of eight delays, in a line; its matrix comes from `tools/reverb-tune`), send (an entry that only works out its level: `render` adds the voice, before or after its chain, to the bus of the group it names)
+    - long memory: the line is allocated and written on the command thread, arrives as `FxOp::Line` and leaves as `Garbage::FxLine`; nothing on the audio thread walks it (clearing only resets how much of it counts as written)
+    - space.rs is a reverb made from a recording: a `Kernel` (the prepared recording, shared; `commands/space.rs` makes it and holds every one in use, so the audio thread never frees one) and a `Convolver` (what one reverb has heard) that runs in the slot instead of the effect; partitioned convolution on the audio thread, in blocks of 128 and 4096 frames, the big blocks' work spread evenly
+    - an owner that isn't running whose delay or reverb still sounds "rings": `render` runs its chain over silence (`FxChain::ring`) and mixes it as before; chains without a line cost one test
+  - fade: the 5 ms ramp from the last mixed frame to silence after `cut` and `remove` of a voice or group that rings
+  - mute: the 5 ms fade out and in of a muted voice or group, which goes on
   - buffer: `BufData` (shared `AtomicU32` samples, one half live or two), `BufferSlot` (a take: position, pause, loop, dither), `BufSource`; voices play a buffer while it records; a take with `to=` also fills a private `SaveBox`, handed back as `Garbage::BufferSave`
   - tempo, process: `Tempo` and `ProcSlot`, what the tempo and process arenas hold
   - track: `Track`, decoded samples shared by every Voice as an `Arc<[f32]>`
@@ -73,7 +80,7 @@ The workspace has four crates: `descant` (the engine, the language and the termi
   - seq: the `Seq` step sequencer
   - lfo: the `Lfo` low-frequency oscillator (adds a wave to one parameter of its owner through the modulation bank)
   - env: the `Env` envelope (fires on every trigger of its owner and shapes one parameter: multiplies gain, adds elsewhere)
-  - rnd: the `Rnd` process (draws a parameter's next random value, on each hit or on a clock)
+  - rnd: the `Rnd` process (draws a parameter's next random value, on each note or on a clock)
   - draw: `Draw`, a value that may be drawn at random: fixed, a range (with or without steps) or a list of picks
 
 **src/cli.rs**: `parse_args` (lexopt); `dsc --help` lists every option

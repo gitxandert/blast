@@ -1001,8 +1001,8 @@ fn a_dropped_thenif_does_not_call_unmade_things_gone() {
         r.log
     );
 
-    // two waiting lines that group the same voices both run, the last to
-    // run winning (REQ-160)
+    // two waiting lines that group the same voices both run, and each group
+    // has its own (GROUPS)
     let mut r = rig_with_d();
     r.script(
         "a gain=0.4 over 1b thenif wait 2 by d then group h1 on c { a and b }\n\
@@ -1012,10 +1012,11 @@ fn a_dropped_thenif_does_not_call_unmade_things_gone() {
     r.run(16000);
     assert!(r.log.is_empty(), "{:?}", r.log);
     let s = &r.cp.engine_state;
-    let h1 = s.group_id("h1").unwrap();
-    for name in ["h1.a", "h1.b"] {
+    for name in ["h1.a", "h1.b", "h2.a", "h2.b"] {
+        let group = s.group_id(&name[..2]).unwrap();
         let v = s.voice_id(name).unwrap();
-        assert_eq!(r.c.voices.get(v.index()).unwrap().group, Some(h1), "{name}");
+        let there = r.c.voices.get(v.index()).unwrap().group;
+        assert_eq!(there, Some(group), "{name}");
     }
 }
 
@@ -1170,7 +1171,7 @@ fn order_e407_hints_at_the_one_line_form_when_every_user_is_going() {
         (&[ORDER_V_D, "start v"], fade, "v"),
         (&[ORDER_V_C, "start v", "v { seq s 1 on d }"], fade, "v"),
         (&[ORDER_V_D, "start v", "v { lfo w to=pan depth=0.3 }"], fade, "v"),
-        (&[ORDER_V_C, "start v", "v gain=(rand(0.3, 0.8) every 1b by d)"],
+        (&[ORDER_V_C, "start v", "v gain=(roll(0.3, 0.8) every 1b by d)"],
             "v pan=1 over 8b thenif remove v", "v"),
         (&["group g on d { voice gv from \"kick\" }", "start g"],
             "g gain=0 over 8b thenif remove g", "g"),
@@ -1204,7 +1205,7 @@ fn order_e407_has_no_hint_while_a_user_is_staying() {
         (&[ORDER_V_D, "start v", "voice w from \"hat\" on c", "w { seq s 1 on d }"], fade),
         (&[ORDER_V_D, "start v", "group g on d { voice gv from \"tc\" on c }"], fade),
         (&[ORDER_V_D, "start v", "voice w from \"hat\" on c",
-            "w gain=(rand(0.3, 0.8) every 1b by d)"], fade),
+            "w gain=(roll(0.3, 0.8) every 1b by d)"], fade),
     ];
     for (setup, removal) in cases {
         for script in [true, false] {
@@ -1252,5 +1253,90 @@ fn order_the_hinted_line_removes_both_or_keeps_both() {
                 assert_eq!(r.cp.engine_state.scheduled_pending(), 0, "{at}");
             }
         }
+    }
+}
+
+// ---- NAMES ----
+
+#[test]
+fn several_names_in_a_timed_script() {
+    let mut r = rig();
+    r.script("start a b\nwait 2 by c\na b gain=0 over 4b\n")
+        .unwrap();
+    let gains = |r: &Rig| {
+        ["a", "b"].map(|n| {
+            let id = r.cp.engine_state.voice_id(n).unwrap();
+            let voice = r.c.voices.get(id.index()).unwrap();
+            voice
+                .state
+                .get_param(crate::audio_processing::engine::VoiceParam::Gain)
+        })
+    };
+    r.run(1900);
+    assert_eq!(gains(&r), [1.0, 1.0]);
+    r.run(2100);
+    let halfway = gains(&r);
+    assert!(
+        halfway.iter().all(|g| (0.4..0.6).contains(g)),
+        "{halfway:?}"
+    );
+    r.run(2200);
+    assert_eq!(gains(&r), [0.0, 0.0]);
+}
+
+// how often `text` warns that `a` is silent
+fn silent_a(text: &str) -> usize {
+    text.matches("W113 'a' is silent until its group plays: start drums")
+        .count()
+}
+
+#[test]
+fn w113_knows_what_waiting_lines_did_to_the_group() {
+    // (lines, W113 for a `start a` typed once they have run)
+    for (lines, warns) in [
+        (&["start drums at 2 by c"][..], 0),
+        (&["start drums", "stop drums after 2 by c"], 1),
+        (&["start drums", "pause drums after 2 by c"], 1),
+        (&["wait 1b by c then start drums"], 0),
+    ] {
+        let mut r = rig();
+        r.line("group drums { a; b }");
+        for line in lines {
+            r.line(line);
+        }
+        r.run(4000);
+        let text = r.try_line("start a").unwrap().unwrap_or_default();
+        assert_eq!(silent_a(&text), warns, "{lines:?}: '{text}'");
+        // the engine agrees: `a` is heard unless it warned
+        let heard = r.run(200).iter().any(|s| *s != 0);
+        assert_eq!(heard, warns == 0, "{lines:?}");
+    }
+    // the same after a timed script
+    let mut r = rig();
+    r.line("group drums { a; b }");
+    r.script("wait 1 by c\nstart drums\n").unwrap();
+    r.run(4000);
+    let text = r.try_line("start a").unwrap().unwrap_or_default();
+    assert_eq!(silent_a(&text), 0, "'{text}'");
+}
+
+#[test]
+fn w113_of_a_timed_script_is_said_once_when_it_starts() {
+    for script in [
+        "start a\nwait 1 by c\nb gain=0.5\nwait 1 by c\nb gain=1\n",
+        "wait 1 by c\nb gain=0.5\nwait 1 by c\nb gain=1\nwait 1 by c\nstart a\n",
+    ] {
+        let mut r = rig();
+        r.line("group drums { a; b }");
+        let (_, warns) = r.cp.run_text("t", script, &mut r.tx).unwrap();
+        let said: Vec<String> = warns.iter().map(ToString::to_string).collect();
+        assert_eq!(silent_a(&said.join("\n")), 1, "{script:?}: {said:?}");
+        let out = r.run(5000);
+        assert!(r.log.is_empty(), "{script:?}: {:?}", r.log);
+        // it was right, and `a` did start: it is heard once the group plays
+        assert!(out.iter().all(|s| *s == 0), "{script:?}");
+        assert!(r.running("drums.a"), "{script:?}");
+        r.line("start drums");
+        assert!(r.run(200).iter().any(|s| *s != 0), "{script:?}");
     }
 }

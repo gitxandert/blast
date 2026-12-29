@@ -2409,7 +2409,7 @@ fn thenif_runs_after_removing_what_was_removed_by_hand() {
 fn thenif_runs_after_a_random_value_is_set_again() {
     let (ran, printed) = after_line(
         &[],
-        "hat gain=rand(0.1, 0.2) and kick gain=0 over 4b thenif start lead",
+        "hat gain=(roll(0.1, 0.2) every note) and kick gain=0 over 4b thenif start lead",
         &["hat gain=0.5"],
     );
     assert!(ran, "{printed:?}");
@@ -3108,10 +3108,6 @@ fn thenif_watches_the_group_of_a_leave_that_waits() {
             "remove g1",
         ),
         (
-            format!("{fade} g2 {{ g1.snare }} thenif start lead"),
-            "remove g1",
-        ),
-        (
             format!("{fade} ungroup g1.snare thenif wait 1 by c then start lead"),
             "remove g1",
         ),
@@ -3351,7 +3347,7 @@ fn ghost_a_thenif_watches_what_its_left_made_under_a_freed_id() {
         (&[GHOST_DRUMS], "remove drums and group g3 on c { hat }", "remove g3"),
         (&["kick { filter lo }"], "remove kick.lo and kick { filter hi }", "remove kick.hi"),
         (&[GHOST_ORGAN], "remove organ.s1 and organ { wave s2 }", "remove organ.s2"),
-        (&["hat gain=rand(0.1, 0.2)"], "hat gain=0.5 and kick { lfo w to=pan depth=0.3 }", "remove kick.w"),
+        (&["hat gain=(roll(0.1, 0.2) every note)"], "hat gain=0.5 and kick { lfo w to=pan depth=0.3 }", "remove kick.w"),
     ];
     for (setup, left, removal) in cases {
         let line = format!("{left} and kick gain=0 over 4b thenif start lead");
@@ -4820,7 +4816,7 @@ fn unmade_leaves_in_what_only_waits_to_be_removed() {
     });
 }
 
-// ---- of several lines that regroup a voice, the last to run wins (REQ-160) ----
+// ---- several lines that regroup a voice, in every order (REQ-160, GROUPS) ----
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Regroup {
@@ -4992,25 +4988,114 @@ fn regroup_afterwards(g: &mut Ghost, at: &str) {
     assert!(g.cp.engine_state.voice_id(&sn).is_err(), "{at}");
 }
 
-// types the lines, runs them all, and checks `sn` is where the last one that
-// ran put it
+// What the lines should leave: every `sn` there is, by a number of its own, the
+// group it is in and its clock (`own`: one it keeps when it is put in a group).
+#[derive(Clone, Debug, PartialEq)]
+struct Copy {
+    id: usize,
+    place: Option<&'static str>,
+    clock: &'static str,
+    own: bool,
+}
+
+// what a line does when it runs, settled when it is typed
+#[derive(Clone, Debug)]
+enum Does {
+    Nothing,
+    // the one in no group goes in
+    Goes(usize, &'static str),
+    Makes(Copy),
+    // the last of its name leaves its group; one of several is removed
+    Leaves(usize, &'static str),
+    Removes(usize),
+}
+
+fn regroup_does(op: Regroup, named: Option<&str>, seen: &[Copy], id: usize) -> Does {
+    let there = |g: Option<&str>| seen.iter().find(|c| c.place == g);
+    match op {
+        Regroup::New(n) | Regroup::Join(n) => {
+            if there(Some(n)).is_some() {
+                return Does::Nothing;
+            }
+            if let Some(c) = there(None) {
+                return Does::Goes(c.id, n);
+            }
+            let from = there(named).unwrap_or(&seen[0]);
+            Does::Makes(Copy {
+                id,
+                place: Some(n),
+                clock: if from.own {
+                    from.clock
+                } else {
+                    regroup_clock(n)
+                },
+                own: from.own,
+            })
+        }
+        Regroup::Out => {
+            let c = there(named).unwrap();
+            match seen.len() {
+                1 => Does::Leaves(c.id, c.place.unwrap()),
+                _ => Does::Removes(c.id),
+            }
+        }
+    }
+}
+
+fn regroup_run(does: &Does, on: &mut Vec<Copy>) {
+    match does {
+        Does::Nothing => (),
+        Does::Goes(id, n) => {
+            if let Some(c) = on.iter_mut().find(|c| c.id == *id) {
+                c.place = Some(n);
+                if !c.own {
+                    c.clock = regroup_clock(n);
+                }
+            }
+        }
+        Does::Makes(c) => on.push(c.clone()),
+        // taken out of a group, one without a clock of its own is on `main`
+        Does::Leaves(id, from) => {
+            let here = |c: &&mut Copy| c.id == *id && c.place == Some(from);
+            if let Some(c) = on.iter_mut().find(here) {
+                c.place = None;
+                if !c.own {
+                    c.clock = "main";
+                }
+            }
+        }
+        Does::Removes(id) => on.retain(|c| c.id != *id),
+    }
+}
+
+// types the lines, runs them all, and checks that `sn` is in the groups they
+// put it in, whatever order they ran in
 fn regroup_play(grouped: bool, sn: Sn, lines: &[(Regroup, When)]) {
     let mut g = regroup_session(grouped, sn);
-    let mut view = grouped.then_some("g0");
     let faders = ["snare", "tom", "lead"];
     if lines.iter().any(|l| l.1 == When::Cut) {
         g.say("start lead");
     }
-    // what runs, by tick: at once is tick 0, in the order typed
-    let mut runs: Vec<(usize, Regroup, Option<&str>)> = Vec::new();
+    let (place, clock) = match grouped {
+        true => (Some("g0"), "c"),
+        false => (None, "main"),
+    };
+    let mut now = vec![Copy {
+        id: 0,
+        place,
+        clock: if sn == Sn::OnD { "d" } else { clock },
+        own: sn == Sn::OnD,
+    }];
+    // as the lines typed so far will leave it, and what runs, by tick
+    let mut plan = now.clone();
+    let mut runs: Vec<(usize, Does)> = Vec::new();
+    let mut last = place;
     for (i, &(op, when)) in lines.iter().enumerate() {
+        let seen = if when == When::Now { &now } else { &plan };
         // typed now while only a waiting line has grouped `sn`: it isn't in
         // the group yet, so there is nothing to take it out of
-        let joins = |l: &&(Regroup, When)| matches!(l.0, Regroup::New(_) | Regroup::Join(_));
-        let earlier: Vec<When> = lines[..i].iter().filter(joins).map(|l| l.1).collect();
-        let waits_only = !earlier.is_empty() && earlier.iter().all(|w| matches!(w, When::Wait(_)));
-        if !grouped && op == Regroup::Out && when == When::Now && waits_only {
-            let path = view.map_or("sn".into(), |n| format!("{n}.sn"));
+        if op == Regroup::Out && seen.iter().all(|c| c.place.is_none()) {
+            let path = last.map_or("sn".into(), |n| format!("{n}.sn"));
             for line in ["ungroup sn".into(), format!("ungroup {path}")] {
                 let (mut tx, _rx) = cmd_queue(16);
                 let said = g.cp.submit(&line, &mut tx).expect_err(&line).to_string();
@@ -5019,13 +5104,15 @@ fn regroup_play(grouped: bool, sn: Sn, lines: &[(Regroup, When)]) {
             }
             continue;
         }
-        let named = regroup_type(&mut g, op, when, faders[i], view);
+        let named = regroup_type(&mut g, op, when, faders[i], last);
+        let does = regroup_does(op, named, seen, i + 1);
+        regroup_run(&does, &mut plan);
         match when {
-            When::Wait(t) => runs.push((t, op, named)),
-            When::Now => runs.push((0, op, named)),
+            When::Wait(t) => runs.push((t, does)),
+            When::Now => regroup_run(&does, &mut now),
             When::Cut => (),
         }
-        view = match op {
+        last = match op {
             Regroup::New(n) | Regroup::Join(n) => Some(n),
             Regroup::Out => None,
         };
@@ -5035,29 +5122,16 @@ fn regroup_play(grouped: bool, sn: Sn, lines: &[(Regroup, When)]) {
         g.say(&format!("{} gain=0.5", faders[i]));
     }
     let warned = g.finish();
-    runs.sort_by_key(|r| r.0);
-    let mut place = grouped.then_some("g0");
-    let mut clock = if grouped { "c" } else { "main" };
-    // taken out of a group on a named clock (all of these are), a follower
-    // keeps that clock as its own
-    let mut own = false;
-    for (_, op, named) in runs {
-        match op {
-            Regroup::New(n) | Regroup::Join(n) => {
-                place = Some(n);
-                if !own {
-                    clock = regroup_clock(n);
-                }
-            }
-            Regroup::Out if place == named => {
-                place = None;
-                own = true;
-            }
-            Regroup::Out => (),
-        }
+    // (as the prompt does all the time: clocks that lines run out of order left
+    // wrong are put right)
+    let (mut tx, mut rx) = cmd_queue(64);
+    g.cp.pump(&mut tx);
+    while let Some(cmd) = rx.try_pop() {
+        g.c.apply(cmd);
     }
-    if sn == Sn::OnD {
-        clock = "d";
+    runs.sort_by_key(|r| r.0);
+    for (_, does) in &runs {
+        regroup_run(does, &mut now);
     }
     if lines.iter().all(|l| l.1 != When::Cut) {
         // an ungroup may name a group that isn't made yet when it is due;
@@ -5067,16 +5141,29 @@ fn regroup_play(grouped: bool, sn: Sn, lines: &[(Regroup, When)]) {
     }
     regroup_agree(&g, "all ran");
     let s = &g.cp.engine_state;
-    let voice = &s.voices[&vid(&g.cp, &regroup_path(&g, "sn"))];
-    let found = voice.group.map(|id| s.groups[&id].name.as_str());
-    assert_eq!(found, place, "where sn is; {warned:?}");
-    assert_eq!(voice.tempo, ctx(&g.cp, clock), "sn's clock ({clock})");
+    let mut found = Vec::new();
+    // (one in no group gives way to one in a group: `sn_`)
+    for v in s
+        .voices
+        .values()
+        .filter(|v| v.name.starts_with("sn") && v.name != "snare")
+    {
+        let group = v.group.map(|id| s.groups[&id].name.clone());
+        found.push((group, v.tempo));
+        if sn == Sn::WithSeq {
+            let of = |p: &&ProcRepr| p.name == "s" && p.owner == ProcOwner::Voice(v.id);
+            let seq = s.procs.values().find(of).unwrap();
+            assert_eq!(seq.tempo, v.tempo, "the seq's clock");
+        }
+    }
+    let mut want: Vec<_> = (now.iter())
+        .map(|c| (c.place.map(String::from), ctx(&g.cp, c.clock)))
+        .collect();
+    found.sort();
+    want.sort();
+    assert_eq!(found, want, "where sn is, and its clock; {warned:?}");
     for (member, group) in [("x0", "g0"), ("x1", "g1"), ("x2", "g2")] {
         assert_eq!(regroup_path(&g, member), format!("{group}.{member}"));
-    }
-    if sn == Sn::WithSeq {
-        let seq = s.procs.values().find(|p| p.name == "s").unwrap();
-        assert_eq!(seq.tempo, voice.tempo, "the seq's clock");
     }
     regroup_afterwards(&mut g, "afterwards");
 }
@@ -5192,32 +5279,34 @@ fn regroup_a_dropped_line_changes_nothing() {
 
 #[test]
 fn regroup_a_removed_or_dissolved_group_against_a_waiting_line() {
-    // the lines, whether `sn` is there afterwards and in which group, and
+    // the lines, the groups `sn` is in afterwards (none: no `sn` is left), and
     // whether a line has to be dropped with W103
-    type Row<'a> = ([&'a str; 2], Option<Option<&'a str>>, bool);
+    // (a voice that a line puts in a second group is copied when it is typed)
+    type Row<'a> = ([&'a str; 2], &'a [Option<&'a str>], bool);
     let out = "wait 4 by c then ungroup g0.sn";
     let out2 = "wait 2 by c then ungroup g0.sn";
     let join = "wait 4 by c then g1 { sn }";
     let join2 = "wait 2 by c then g1 { sn }";
     #[rustfmt::skip]
     let rows: &[Row] = &[
-        ([out, "wait 2 by c then remove g0"], None, true),
-        ([out2, "wait 4 by c then remove g0"], Some(None), false),
-        ([join, "wait 2 by c then remove g0"], None, true),
-        ([join2, "wait 4 by c then remove g0"], Some(Some("g1")), false),
-        ([join, "wait 2 by c then remove g1"], Some(Some("g0")), true),
-        ([join2, "wait 4 by c then remove g1"], None, false),
-        ([join, "ungroup g1"], Some(Some("g0")), true),
-        ([join, "wait 2 by c then ungroup g1"], Some(Some("g0")), true),
-        ([join2, "wait 4 by c then ungroup g1"], Some(None), false),
-        ([out, "ungroup g0"], Some(None), false),
-        ([out, "wait 2 by c then ungroup g0"], Some(None), false),
-        ([out2, "wait 4 by c then ungroup g0"], Some(None), false),
+        ([out, "wait 2 by c then remove g0"], &[], true),
+        ([out2, "wait 4 by c then remove g0"], &[None], false),
+        ([join, "wait 2 by c then remove g0"], &[Some("g1")], false),
+        ([join2, "wait 4 by c then remove g0"], &[Some("g1")], false),
+        ([join, "wait 2 by c then remove g1"], &[Some("g0")], true),
+        ([join2, "wait 4 by c then remove g1"], &[Some("g0")], false),
+        ([join, "ungroup g1"], &[Some("g0")], true),
+        // it would remove the one that isn't there yet
+        ([join, "wait 2 by c then ungroup g1"], &[Some("g0"), Some("g1")], true),
+        ([join2, "wait 4 by c then ungroup g1"], &[Some("g0")], false),
+        ([out, "ungroup g0"], &[None], false),
+        ([out, "wait 2 by c then ungroup g0"], &[None], false),
+        ([out2, "wait 4 by c then ungroup g0"], &[None], false),
         // a `remove` typed at once takes what the engine has in the group
-        ([out, "remove g0"], None, true),
-        ([join, "remove g0"], None, true),
-        ([join, "remove g1"], Some(Some("g0")), true),
-        ([out, "remove g1"], Some(None), false),
+        ([out, "remove g0"], &[], true),
+        ([join, "remove g0"], &[Some("g1")], false),
+        ([join, "remove g1"], &[Some("g0")], true),
+        ([out, "remove g1"], &[None], false),
     ];
     sweep_rows(rows, |(lines, place, dropped)| {
         let mut g = regroup_session(true, Sn::Follows);
@@ -5230,10 +5319,12 @@ fn regroup_a_removed_or_dissolved_group_against_a_waiting_line() {
             assert!(warned.iter().any(|w| w.contains("W103")), "{warned:?}");
         }
         let s = &g.cp.engine_state;
-        let found = s.voices.values().find(|v| v.name == "sn");
-        let found = found.map(|v| v.group.map(|id| s.groups[&id].name.as_str()));
+        let found = s.voices.values().filter(|v| v.name == "sn");
+        let found: Vec<_> = found
+            .map(|v| v.group.map(|id| s.groups[&id].name.as_str()))
+            .collect();
         assert_eq!(found, *place, "{warned:?}");
-        if place.is_some() {
+        if !place.is_empty() {
             regroup_afterwards(&mut g, "afterwards");
         }
     });
@@ -5437,7 +5528,7 @@ const ASRUN_EDITS: &[(&[&str], &str)] = &[
     (&[], "kick tuning=t19"),
     (&[], "kick loop=forward"),
     (&[], "kick gain=0.3 over 1b"),
-    (&[], "kick gain=rand(0.1, 0.2)"),
+    (&[], "kick gain=(roll(0.1, 0.2) every note)"),
     (&[], "g gain=0.3"),
     (&[], "g in 3"),
     (&[], "g on d"),
@@ -5528,8 +5619,8 @@ fn asrun_a_cancelled_scripts_edit_never_shows_and_can_be_typed_again() {
 
 #[test]
 fn asrun_an_edit_a_waiting_line_will_make_is_heard_when_typed() {
-    // a waiting `rand` makes an object, so a typed one keeps E411 (open)
-    let made = |e: &&(&[&str], &str)| !e.1.contains("rand");
+    // a waiting `every note` makes an object, so a typed one keeps E411 (open)
+    let made = |e: &&(&[&str], &str)| !e.1.contains("roll");
     let rows: Vec<_> = ASRUN_EDITS.iter().filter(made).collect();
     asrun_rows(&rows, |&&(more, edit)| {
         let mut g = asrun_new(more);
@@ -6130,7 +6221,7 @@ fn settle_what_is_added_goes_along_with_a_waiting_move() {
         ("sn { lfo w to=pan freq=1 depth=0.1 }", "w"),
         ("sn { env e to=gain attack=2ms }", "e"),
         ("voice z from \"hat\" on sn", "z"),
-        ("sn gain=(rand(0.2, 0.4) every 1b)", "gain"),
+        ("sn gain=(roll(0.2, 0.4) every 1b)", "gain"),
     ];
     asrun_rows(rows, |&(typed, added)| {
         let mut g = settle_new(&["voice sn from \"kick\" on c"]);
@@ -6187,28 +6278,20 @@ fn settle_a_seq_with_a_clock_of_its_naming_stays_when_its_voice_joins() {
     // (setup, the waiting join, what names a clock, that clock, typed later)
     type Row<'a> = (&'a [&'a str], &'a str, &'a str, &'a str, bool);
     let plain: &[&str] = &["voice tom from \"hat\"", "voice sn from \"kick\""];
-    let grouped: &[&str] = &[
-        "voice tom from \"hat\"",
-        "voice sn from \"kick\"",
-        "group g1 on c { sn }",
-        "group g2 on d { tom }",
-    ];
     let to_d: &[&str] = &[plain[0], plain[1], "group g1 on d { tom }"];
     let join = "group g1 { sn }";
-    let over = "g2 { g1.sn }";
     let seq = "sn { seq q on main 1 2 }";
-    let rand = "sn pan=(rand(-1, 1) every 1 by main)";
+    let rand = "sn pan=(roll(-1, 1) every 1 by main)";
     let rows: &[Row] = &[
         (to_d, join, seq, "main", false),
         (to_d, join, seq, "main", true),
         (to_d, join, rand, "main", false),
-        (grouped, over, "g1.sn { seq q on c 1 2 }", "c", false),
     ];
     asrun_rows(rows, |&(setup, join, names, clock, later)| {
         let mut g = settle_new(setup);
         let path = regroup_path(&g, "sn");
         g.asrun_type(&format!("{path} {{ seq r 3 }}"));
-        let what = if names.contains("rand") { "pan" } else { "q" };
+        let what = if names.contains("roll") { "pan" } else { "q" };
         if !later {
             g.asrun_type(names);
         }
@@ -6262,9 +6345,9 @@ fn settle_a_groups_waiting_move_does_not_keep_one_that_left() {
     ];
     // what takes hh out of g2, typed or waiting, and what is typed after
     let rows: &[(&str, &str)] = &[
-        ("group g1 { g2.hh }", ""),
-        ("wait 2 by c then group g1 { g2.hh }", ""),
-        ("group g1 { g2.hh }", "g1.hh on c"),
+        ("ungroup g2.hh and group g1 { hh }", ""),
+        ("wait 2 by c then ungroup g2.hh and group g1 { hh }", ""),
+        ("ungroup g2.hh and group g1 { hh }", "g1.hh on c"),
         ("ungroup g2.hh", "hh on c"),
     ];
     asrun_rows(rows, |&(leave, then)| {
@@ -6275,6 +6358,7 @@ fn settle_a_groups_waiting_move_does_not_keep_one_that_left() {
             g.asrun_type(then);
         }
         settle(&mut g);
+        // (it left a group on `d`, with no clock of its own)
         assert_eq!(settle_voice_clock(&g, "hh"), ctx(&g.cp, "c"), "hh");
         let main = ctx(&g.cp, "main");
         assert_eq!(settle_voice_clock(&g, "snare"), main, "snare");
@@ -6299,4 +6383,347 @@ fn settle_pump_with_nothing_to_settle_queues_nothing() {
     nothing(&mut g, "one waits");
     settle(&mut g);
     nothing(&mut g, "settled");
+}
+
+// ---- ONBEAT (REQ-166): a line due on a beat applies before that beat's steps ----
+//
+// Clock `c` starts at frame 0 with 1000 frames a beat, so position N (beat
+// N + 1) is frame N * 1000 exactly, and frames are compared exactly.
+
+// `kick` is -1 on its first frame and `hat` -1000, silent after, so a sample
+// tells which of them were hit. `ramp` counts up after its -1, so the slope
+// tells the note it plays.
+fn onbeat() -> (CmdProcessor, Conductor) {
+    sample_rate::set(48000);
+    let track =
+        |name: &str, samples: Vec<i16>| AudioFile::new(name, "wav", 48000, 1, 16, pcm(&samples));
+    let click = |v: i16| {
+        let mut s = vec![0; 100_000];
+        s[0] = v;
+        s
+    };
+    let ramp = (0..100_000).map(|i| if i == 0 { -1 } else { i.min(100) as i16 });
+    let tracks = vec![
+        track("kick", click(-1)),
+        track("hat", click(-1000)),
+        track("ramp", ramp.collect()),
+    ];
+    let (mut cp, mut c) = setup_with(Limits::default(), 1, tracks);
+    c.apply(cp.boot());
+    for line in ["clock c 1000f", "start c"] {
+        run(&mut cp, &mut c, line);
+    }
+    (cp, c)
+}
+
+// Types each line on its frame and returns all that was rendered up to `end`.
+fn onbeat_play(script: &[(usize, &str)], end: usize) -> Vec<i16> {
+    let (mut cp, mut c) = onbeat();
+    let mut out = Vec::new();
+    for (frame, line) in script {
+        out.extend(render_i16(&mut c, 1, frame - out.len()));
+        run(&mut cp, &mut c, line);
+    }
+    out.extend(render_i16(&mut c, 1, end - out.len()));
+    out
+}
+
+// every sounding frame with its sample: the hits, when only clicks play
+fn onbeat_hits(script: &[(usize, &str)], end: usize) -> Vec<(usize, i16)> {
+    let out = onbeat_play(script, end);
+    out.into_iter().enumerate().filter(|s| s.1 != 0).collect()
+}
+
+// `kick` was hit on these frames, once each, and nothing else sounded
+#[track_caller]
+fn onbeat_kicks(script: &[(usize, &str)], end: usize, want: &[usize]) {
+    let want: Vec<(usize, i16)> = want.iter().map(|f| (*f, -1)).collect();
+    assert_eq!(onbeat_hits(script, end), want, "{script:?}");
+}
+
+// Every hit of a voice on "ramp": its frame, and the note's speed (60 is 1,
+// 72 is 2, 84 is 4), read 5 frames in.
+fn onbeat_notes(script: &[(usize, &str)], end: usize) -> Vec<(usize, i16)> {
+    let out = onbeat_play(script, end);
+    let hits = triggers(&out);
+    hits.into_iter().map(|f| (f, out[f + 5] / 5)).collect()
+}
+
+const ONBEAT_KICK: (usize, &str) = (0, "voice kick from \"kick\" on c");
+const ONBEAT_SEQ: (usize, &str) = (0, "kick { seq s 1 3 in 4 }");
+const ONBEAT_MELO: [(usize, &str); 2] = [
+    (0, "voice r from \"ramp\" on c"),
+    (0, "r { seq s 1 3 in 4 | melo r 60 72 84 }"),
+];
+
+#[test]
+fn onbeat_a_start_plays_the_step_it_lands_on() {
+    // each is due on frame 4000: position 4, step 1 of the second cycle
+    for (typed, line) in [
+        (2300, "start kick at 4"),
+        (2000, "start kick after 2"),
+        (2000, "wait 2 by c then start kick"),
+        (2000, "hat gain=0.5 over 2b then start kick"),
+    ] {
+        let hat = (0, "voice hat from \"hat\" on c");
+        let script = [
+            ONBEAT_KICK,
+            ONBEAT_SEQ,
+            hat,
+            (0, "start hat"),
+            (typed, line),
+        ];
+        let hits = onbeat_hits(&script, 9000);
+        // hat has no seq: it sounds once, when it starts
+        let want = [(0, -1000), (4000, -1), (6000, -1), (8000, -1)];
+        assert_eq!(hits, want, "{line}");
+    }
+    // a step inside the cycle (3, at position 6), not only its first
+    let script = [ONBEAT_KICK, ONBEAT_SEQ, (2000, "start kick after 4")];
+    onbeat_kicks(&script, 9000, &[6000, 8000]);
+}
+
+#[test]
+fn onbeat_a_started_group_or_own_clock_plays_the_step() {
+    let group = (0, "group g on c { kick }");
+    let script = [ONBEAT_KICK, ONBEAT_SEQ, group, (2300, "start g at 4")];
+    onbeat_kicks(&script, 9000, &[4000, 6000, 8000]);
+    // a group's own seq
+    let seq = (0, "g { seq s 1 3 in 4 }");
+    let script = [ONBEAT_KICK, group, seq, (2300, "start g at 4")];
+    onbeat_kicks(&script, 9000, &[4000, 6000, 8000]);
+    // a clock of its own starts from the top with the voice: 700 frames a beat
+    let own = (0, "voice kick from \"kick\" on 700f");
+    let script = [own, ONBEAT_SEQ, (2300, "start kick at 4 by c")];
+    onbeat_kicks(&script, 8000, &[4000, 5400, 6800]);
+}
+
+#[test]
+fn onbeat_a_resume_plays_the_step_it_lands_on() {
+    let group = (0, "group g on c { kick }");
+    for (setup, start, pause, resume) in [
+        (
+            ONBEAT_SEQ,
+            "start kick",
+            "pause kick",
+            "resume kick at 4 by c",
+        ),
+        (group, "start g", "pause g", "resume g at 4 by c"),
+        (
+            ONBEAT_SEQ,
+            "start kick",
+            "pause kick.s",
+            "resume kick.s at 4 by c",
+        ),
+        (
+            ONBEAT_SEQ,
+            "start kick",
+            "stop kick.s",
+            "start kick.s at 4 by c",
+        ),
+    ] {
+        let mut script = vec![ONBEAT_KICK, ONBEAT_SEQ];
+        if setup != ONBEAT_SEQ {
+            script.push(setup);
+        }
+        script.extend([(0, start), (1500, pause), (2300, resume)]);
+        // step 3 passes unheard while it is paused, and isn't made good
+        onbeat_kicks(&script, 9000, &[0, 4000, 6000, 8000]);
+    }
+}
+
+#[test]
+fn onbeat_a_seq_made_by_a_waiting_line_plays_its_first_step() {
+    let made = (2000, "wait 2 by c then kick { seq s 1 3 in 4 }");
+    // kick has no seq until then: `start` sounds at once
+    let script = [ONBEAT_KICK, (0, "start kick"), made];
+    onbeat_kicks(&script, 9000, &[0, 4000, 6000, 8000]);
+    // the voice, its seq and its start, all by the one line
+    let line = "wait 4 by c then voice kick from \"kick\" on c \
+                and kick { seq s 1 3 in 4 } and start kick";
+    onbeat_kicks(&[(0, line)], 9000, &[4000, 6000, 8000]);
+}
+
+#[test]
+fn onbeat_a_melo_starts_with_its_first_note() {
+    let [voice, seq] = ONBEAT_MELO;
+    let got = onbeat_notes(&[voice, seq, (2300, "start r at 4")], 11_000);
+    assert_eq!(got, [(4000, 1), (6000, 2), (8000, 4), (10_000, 1)]);
+}
+
+#[test]
+fn onbeat_a_voice_fed_by_a_top_level_seq_plays_the_step() {
+    let voice = ONBEAT_MELO[0];
+    let seq = (0, "seq top 1 3 in 4 on c | melo r 60 72 84");
+    // the list moves while r is stopped (0: 60, 2000: 72), so 4000 has 84
+    let got = onbeat_notes(&[voice, seq, (2300, "start r at 4")], 9000);
+    assert_eq!(got, [(4000, 4), (6000, 1), (8000, 2)]);
+    // with `trig`: the start and the step are one hit, and a voice that is
+    // stopped makes no sound
+    let seq = (0, "seq top 1 3 in 4 on c | trig kick");
+    let script = [ONBEAT_KICK, seq, (2300, "start kick at 4")];
+    onbeat_kicks(&script, 9000, &[4000, 6000, 8000]);
+    // the seq itself resumed on the beat
+    let script = [
+        ONBEAT_KICK,
+        seq,
+        (0, "start kick"),
+        (1500, "pause top"),
+        (2300, "resume top at 4 by c"),
+    ];
+    onbeat_kicks(&script, 9000, &[0, 4000, 6000, 8000]);
+}
+
+#[test]
+fn onbeat_a_pause_or_stop_silences_the_step_it_lands_on() {
+    for line in [
+        "pause kick at 4",
+        "stop kick at 4",
+        "pause kick.s at 4 by c",
+        "stop kick.s at 4 by c",
+    ] {
+        let script = [ONBEAT_KICK, ONBEAT_SEQ, (0, "start kick"), (2300, line)];
+        onbeat_kicks(&script, 9000, &[0, 2000]);
+    }
+    let seq = (0, "seq top 1 3 in 4 on c | trig kick");
+    let pause = (2300, "pause top at 4 by c");
+    onbeat_kicks(
+        &[ONBEAT_KICK, seq, (0, "start kick"), pause],
+        9000,
+        &[0, 2000],
+    );
+}
+
+#[test]
+fn onbeat_a_pause_keeps_the_melo_on_its_note() {
+    let [voice, seq] = ONBEAT_MELO;
+    for (pause, resume) in [
+        ("pause r at 4", "resume r at 4 by c"),
+        ("pause r.s at 4 by c", "resume r.s at 4 by c"),
+    ] {
+        let script = [voice, seq, (0, "start r"), (2300, pause), (6300, resume)];
+        // 60, 72, silent on 4000 and 6000, then the third note
+        let got = onbeat_notes(&script, 11_000);
+        assert_eq!(got, [(0, 1), (2000, 2), (8000, 4), (10_000, 1)], "{pause}");
+    }
+}
+
+#[test]
+fn onbeat_edited_steps_and_receivers_play_on_that_beat() {
+    let start = (0, "start kick");
+    // a step taken away on 4000 isn't heard there; the new ones follow
+    let script = [
+        ONBEAT_KICK,
+        ONBEAT_SEQ,
+        start,
+        (2300, "kick.s 2 4 at 4 by c"),
+    ];
+    onbeat_kicks(&script, 8500, &[0, 2000, 5000, 7000]);
+    // a step put there is: at the top of the cycle, and inside it
+    let two = (0, "kick { seq s 2 in 4 }");
+    let script = [ONBEAT_KICK, two, start, (2300, "kick.s 1 2 at 4 by c")];
+    onbeat_kicks(&script, 8500, &[1000, 4000, 5000, 8000]);
+    let script = [ONBEAT_KICK, two, start, (2000, "kick.s 2 3 after 4 by c")];
+    onbeat_kicks(&script, 9500, &[1000, 5000, 6000, 9000]);
+    // a new receiver takes over on the beat, and the old one is silent on it
+    let script = [
+        ONBEAT_KICK,
+        ONBEAT_SEQ,
+        (0, "voice hat from \"hat\" on c"),
+        (0, "hat { seq q 4 in 4 }"),
+        (0, "start kick and start hat"),
+        (2300, "kick.s | trig hat at 4 by c"),
+    ];
+    let want = [
+        (0, -1),
+        (2000, -1),
+        (3000, -1000),
+        (4000, -1000),
+        (6000, -1000),
+        (7000, -1000),
+        (8000, -1000),
+    ];
+    assert_eq!(onbeat_hits(&script, 9000), want);
+}
+
+#[test]
+fn onbeat_a_line_between_steps_changes_nothing() {
+    // due on 5000, between step 1 (4000) and step 3 (6000)
+    let start = (0, "start kick");
+    let script = [ONBEAT_KICK, ONBEAT_SEQ, (2000, "start kick after 3")];
+    onbeat_kicks(&script, 9000, &[6000, 8000]);
+    for line in [
+        "kick gain=1 after 3",
+        "kick.s 1 3 after 3 by c",
+        "resume kick after 3",
+    ] {
+        let script = [ONBEAT_KICK, ONBEAT_SEQ, start, (2000, line)];
+        onbeat_kicks(&script, 9000, &[0, 2000, 4000, 6000, 8000]);
+    }
+}
+
+#[test]
+fn onbeat_a_seq_keeps_to_its_clocks_cycle() {
+    // started on beat 5 of 8: beat 1 of the next cycle is beat 9
+    let seq = (0, "kick { seq s 1 in 8 }");
+    let script = [ONBEAT_KICK, seq, (2300, "start kick at 4")];
+    onbeat_kicks(&script, 17_000, &[8000, 16_000]);
+}
+
+#[test]
+fn onbeat_a_line_one_frame_after_a_step_does_not_repeat_it() {
+    // both make the seq forget its last position
+    let lines = ["pause kick and resume kick", "kick.s in 5"];
+    let rows: Vec<_> = [("120b", 24_000), ("1000f", 1000)]
+        .into_iter()
+        .flat_map(|clock| lines.map(|line| (clock, line)))
+        .collect();
+    asrun_rows(&rows, |&((clock, beat), line)| {
+        for k in 1..12 {
+            let on = k * beat;
+            let clock = format!("clock d {clock}");
+            let script = [
+                (0, clock.as_str()),
+                (0, "start d"),
+                (0, "voice kick from \"kick\" on d"),
+                (0, "kick { seq s 1 2 3 4 in 4 }"),
+                (0, "start kick"),
+                (on + 1, line),
+            ];
+            let want: Vec<usize> = (0..=k).map(|n| n * beat).collect();
+            onbeat_kicks(&script, on + 100, &want);
+        }
+    });
+}
+
+#[test]
+fn onbeat_no_step_is_doubled_or_lost_at_awkward_tempos() {
+    // (bpm, the beat it starts on), the cycle being 32
+    let mut rows = Vec::new();
+    for bpm in [101.0, 103.55, 140.0, 73.17, 89.0] {
+        rows.extend([(bpm, 21), (bpm, 29)]);
+    }
+    asrun_rows(&rows, |&(bpm, beat)| {
+        let (mut cp, mut c) = onbeat();
+        let from = beat - 1;
+        for line in [
+            &format!("clock d {bpm}b"),
+            "start d",
+            "voice kick from \"kick\" on d",
+            "kick { seq s 1..32 in 32 }",
+            &format!("start kick at {from}"),
+        ] {
+            run(&mut cp, &mut c, line);
+        }
+        // the first frame on which the clock has reached position `p`
+        let beat_len = f64::from(interval(&cp, &c, "d"));
+        let on = |p: usize| {
+            let f = (p as f64 * beat_len) as usize;
+            (f.saturating_sub(2)..).find(|f| *f as f64 / beat_len >= p as f64)
+        };
+        // past the wrap, into the second cycle
+        let want: Vec<usize> = (from..35).filter_map(on).collect();
+        let got = triggers(&render_i16(&mut c, 1, want[want.len() - 1] + 100));
+        assert_eq!(got, want);
+    });
 }

@@ -69,7 +69,7 @@ pub struct LfoRepr {
     pub(crate) seed: Option<u64>,
     /// With a random `freq`, its kind and first bound.
     pub(crate) rate: LfoRate,
-    /// The speed as written (`4b`, `2`, `5hz`, `pick(1b, 2b)`); empty for
+    /// The speed as written (`4b`, `2`, `5hz`, `(pick(1b, 2b) every note)`); empty for
     /// the default.
     pub(crate) freq_text: String,
     /// What is drawn each cycle. `depth` and `offset` above are then the
@@ -139,10 +139,7 @@ impl CmdProcessor {
             });
         };
         let member = match owner {
-            ProcOwner::Group(g) => es
-                .groups
-                .get(&g)
-                .is_some_and(|g| g.member_names.contains_key(name)),
+            ProcOwner::Group(g) => es.has_member(g, name),
             ProcOwner::Voice(_) | ProcOwner::Session => false,
         };
         if procs
@@ -191,10 +188,11 @@ impl CmdProcessor {
         if let Some(procs) = es.owner_procs_mut(owner) {
             procs.insert(name.to_string(), proc);
         }
+        let along = es.staging && link.by_owner(owner);
         Ok(Command::Lfo(LfoArgs {
             proc,
             owner,
-            tempo: TempoUse::Shared(tempo),
+            tempo: TempoUse::Shared(tempo).for_proc(along),
             shape: new.shape,
             target: new.target,
             rate: new.rate,

@@ -22,12 +22,12 @@ use std::path::Path;
 
 use super::ast::{ActionWord, EndStmt, Line, Part, Script, SourceStmt, Stmt, Wait};
 use super::errors::{Code, LangErr, Span};
-use super::lower::{Errs, Out};
+use super::lower::{Errs, Out, Timer};
 use super::script::{lone_source, shown, tag};
 use crate::audio_processing::commands::vis::{VisAct, VisId, VisOp};
 use crate::audio_processing::commands::{
     AnyId, BatchArgs, CancelScriptArgs, CmdProcessor, CmdSender, Command, MarkGlidesArgs,
-    ScheduleArgs, SetMarkArgs, Target as Eng, TempoId, WhenSpec, cannot_stage,
+    ScheduleArgs, SetMarkArgs, TIMER_BASE, Target as Eng, TempoId, WhenSpec, cannot_stage,
     reprs::schedule_count,
 };
 
@@ -45,6 +45,12 @@ pub struct Runner {
     /// Scripts that are over but still have tagged entries in the engine:
     /// their slots stay taken until those retire.
     draining: Vec<Drain>,
+    /// The rerolls that repeat (`lower/timers.rs`).
+    pub(super) timers: Vec<Timer>,
+    /// The mark slots of timers that are over, for the engine to clear.
+    pub(super) cancels: Vec<u8>,
+    /// What `state` lines that waited have to print.
+    pub(super) said: Vec<String>,
     /// While a script's lines are lowered: which one.
     cur: Option<Cur>,
     /// Set while the lines of a later segment are lowered: they are
@@ -132,6 +138,9 @@ impl Default for Runner {
             ahead: AHEAD,
             scripts: Vec::new(),
             draining: Vec::new(),
+            timers: Vec::new(),
+            cancels: Vec::new(),
+            said: Vec::new(),
             cur: None,
             defer_numbering: false,
             waited: false,
@@ -154,10 +163,29 @@ impl Runner {
                 })
                 .collect(),
             draining: self.draining.clone(),
+            timers: self.timers.clone(),
+            cancels: self.cancels.clone(),
+            said: self.said.clone(),
             cur: None,
             defer_numbering: false,
             waited: false,
         }
+    }
+
+    /// The slot of the script whose lines are being lowered.
+    pub(super) fn current_slot(&self) -> Option<u8> {
+        self.cur.as_ref().map(|c| c.slot)
+    }
+
+    /// Holds a slot until the entries with it have retired.
+    pub(super) fn hold_slot(&mut self, slot: u8, seqs: Vec<u64>) {
+        self.draining.push(Drain { slot, seqs });
+    }
+
+    /// Whether no timer has this slot, nor left entries with it.
+    pub(super) fn slot_is_free(&self, slot: u8) -> bool {
+        self.timers.iter().all(|t| !t.has_slot(slot))
+            && self.draining.iter().all(|d| d.slot != slot)
     }
 
     // a script that is over: its slot is held until its entries retire
@@ -272,11 +300,14 @@ fn cannot_wait(span: Span) -> LangErr {
     .with_hint("do it before the wait, or at the prompt")
 }
 
-// every `Schedule` in the tree belongs to script `slot`
+// every `Schedule` in the tree belongs to script `slot`, but for a timer's:
+// those go on when the script is over
 fn tag_script(cmd: &mut Command, slot: u8) {
     match cmd {
         Command::Schedule(a) => {
-            a.script = Some(slot);
+            if a.script.is_none_or(|s| s < TIMER_BASE) {
+                a.script = Some(slot);
+            }
             tag_script(&mut a.cmd, slot);
         }
         Command::Batch(b) => {
@@ -291,7 +322,7 @@ fn tag_script(cmd: &mut Command, slot: u8) {
 // whether `cmd` cancels a script itself (not in an entry nested in it)
 fn cancels(cmd: &Command) -> bool {
     match cmd {
-        Command::CancelScript(_) => true,
+        Command::CancelScript(a) => a.slot < TIMER_BASE,
         Command::Batch(b) => b.cmds.iter().any(cancels),
         _ => false,
     }
@@ -319,7 +350,7 @@ fn end_entries(cmd: &Command, out: &mut Vec<u64>) {
 fn tagged_seqs(cmd: &Command, out: &mut Vec<u64>) {
     match cmd {
         Command::Schedule(a) => {
-            if a.script.is_some() {
+            if a.script.is_some_and(|s| s < TIMER_BASE) {
                 out.push(a.seq_no);
             }
             tagged_seqs(&a.cmd, out);
@@ -428,6 +459,12 @@ impl CmdProcessor {
         self.runner.scripts.is_empty() && self.runner.draining.is_empty()
     }
 
+    /// Whether every script has sent its last segment (some may still be
+    /// waiting to fire).
+    pub(crate) fn all_sent(&self) -> bool {
+        self.runner.scripts.iter().all(|r| r.rest.is_empty())
+    }
+
     /// Seconds in one beat of `main` now (`None` before `boot`).
     pub fn main_beat_secs(&self) -> Option<f64> {
         let r = self
@@ -521,8 +558,10 @@ impl CmdProcessor {
         }
         if let Some(cur) = self.runner.cur.take() {
             let cmd = self.cancel_command(cur.slot, &cur.started);
-            self.runner.cur = Some(cur);
             out.push(cmd);
+            // (its timers go when the mirror hears of the `end`: they aren't all
+            // known yet)
+            self.runner.cur = Some(cur);
             return Ok(());
         }
         // checking a script file: nothing is running yet
@@ -543,6 +582,8 @@ impl CmdProcessor {
         for run in found {
             let cmd = self.cancel_command(run.slot, &run.started);
             out.push(cmd);
+            self.cancel_timers(run.slot, out);
+            self.leave_timers(run.slot, true);
         }
         Ok(())
     }
@@ -556,8 +597,20 @@ impl CmdProcessor {
                 slot: run.slot,
                 stops: Vec::new(),
             }));
+            self.cancel_timers(run.slot, out);
+            self.leave_timers(run.slot, true);
         }
         Ok(())
+    }
+
+    // the engine drops the timers that script `slot` started
+    fn cancel_timers(&self, slot: u8, out: &mut Out) {
+        for slot in self.timers_of_script(slot) {
+            out.push(Command::CancelScript(CancelScriptArgs {
+                slot,
+                stops: Vec::new(),
+            }));
+        }
     }
 
     fn prompt_only(&self, what: &str, span: Span) -> Result<(), Errs> {
@@ -646,6 +699,7 @@ impl CmdProcessor {
         if !run.rest.is_empty() || !run.sent.is_empty() || !run.end_seqs.is_empty() {
             self.runner.scripts.push(run);
         } else {
+            self.leave_timers(run.slot, false);
             self.runner.drain(run);
         }
         Ok(())
@@ -738,6 +792,7 @@ impl CmdProcessor {
             self.engine_state.clone(),
             self.vars.clone(),
             run.started.clone(),
+            self.runner.timers.clone(),
         );
         self.runner.cur = Some(Cur {
             slot: run.slot,
@@ -754,12 +809,14 @@ impl CmdProcessor {
         let mut early = Vec::new();
         for f in &seg.lines {
             let snapshot = (self.engine_state.clone(), self.vars.clone());
+            let timers = self.runner.timers.clone();
             let mut lo = Out::default();
             let lowered = self
                 .lower_line(&f.line, &mut lo)
                 .and_then(|()| self.check_not_creating(&f.line, &lo));
             if let Err(Errs(es)) = lowered {
                 (self.engine_state, self.vars) = snapshot;
+                self.runner.timers = timers;
                 let why = es.first().map_or_else(String::new, |e| e.message.clone());
                 let line = f.line.span.line;
                 fresh_texts.push(
@@ -778,27 +835,27 @@ impl CmdProcessor {
             // the engine drops (`stop`, a removed clock) must not take them
             // along. Installing them early is inert.
             early.extend(self.owed_shifters().into_iter().map(|(_, c)| c));
-            fresh_texts.extend(lo.texts);
+            fresh_texts.append(&mut lo.texts);
             fresh_texts.extend(
                 lo.warns
                     .iter()
                     .map(|w| w.clone().in_file(&f.file).to_string()),
             );
-            let (wrote, failed) = self.perform_writes(lo.writes);
+            let (wrote, failed) = self.perform_writes(std::mem::take(&mut lo.writes));
             fresh_texts.extend(wrote);
             fresh_texts.extend(failed.iter().map(ToString::to_string));
-            if lo.cmds.is_empty() {
-                continue;
+            // (a `reroll` is several)
+            for (cmds, filed) in lo.take_statements(&mut self.engine_state) {
+                let mut cmd = Command::Schedule(ScheduleArgs {
+                    when: WhenSpec::AfterGlides { watch: None },
+                    cmd: Box::new(one(cmds)),
+                    seq_no: filed,
+                    script: None,
+                });
+                tag_script(&mut cmd, run.slot);
+                body.push(cmd);
+                line_texts.push(f.line.text.clone());
             }
-            let mut cmd = Command::Schedule(ScheduleArgs {
-                when: WhenSpec::AfterGlides { watch: None },
-                cmd: Box::new(one(lo.cmds)),
-                seq_no: lo.filed,
-                script: None,
-            });
-            tag_script(&mut cmd, run.slot);
-            body.push(cmd);
-            line_texts.push(f.line.text.clone());
         }
         let seq = run.next;
         if let Some(tempo) = next_tempo {
@@ -827,7 +884,12 @@ impl CmdProcessor {
         });
         let limit = u64::from(self.engine_state.limits.scheduled);
         if self.engine_state.scheduled_pending() + schedule_count(&cmd) > limit {
-            (self.engine_state, self.vars, run.started) = before;
+            (
+                self.engine_state,
+                self.vars,
+                run.started,
+                self.runner.timers,
+            ) = before;
             return Err(LangErr::new(
                 Code::LimitReached,
                 wait.span,
@@ -839,6 +901,7 @@ impl CmdProcessor {
         let seq_no = self
             .engine_state
             .note_segment(&seg.text, &line_texts, &mut cmd);
+        self.note_timers(&cmd);
         end_entries(&cmd, &mut run.end_seqs);
         tagged_seqs(&cmd, &mut run.seqs);
         run.sent.push_back(Sent {
@@ -872,10 +935,17 @@ impl CmdProcessor {
     pub fn pump(&mut self, queue: &mut CmdSender) -> Vec<String> {
         // lines the engine dropped after they made or removed something
         let mut texts = self.engine_state.take_notes();
+        self.settle_sides();
+        texts.append(&mut self.runner.said);
         // what the lines that ran want and couldn't be built before
         if self.engine_state.line_ran && !queue.is_full() {
             self.engine_state.line_ran = false;
-            let mut cmds = self.engine_state.settle_clocks();
+            let mut cmds = self.engine_state.told_removals();
+            cmds.extend(self.engine_state.settle_clocks());
+            cmds.extend(self.settle_follow());
+            // (a clock let go here is no loss to a line typed from now on)
+            let warns = self.engine_state.settle_warnings();
+            texts.extend(warns.into_iter().map(|(code, msg)| format!("{code} {msg}")));
             cmds.extend(self.owed_shifters().into_iter().map(|(_, c)| c));
             if !cmds.is_empty() {
                 // can't fail: there was room
@@ -883,21 +953,31 @@ impl CmdProcessor {
             }
         }
         self.prune_drains();
-        if self.runner.scripts.is_empty() {
-            return texts;
-        }
         let scripts = std::mem::take(&mut self.runner.scripts);
         let mut kept = Vec::with_capacity(scripts.len());
         for mut run in scripts {
             if self.advance(&mut run, queue, &mut texts) {
                 kept.push(run);
             } else {
+                self.leave_timers(run.slot, run.ended);
                 self.runner.drain(run);
             }
         }
         // nothing is added while pumping
         self.runner.scripts = kept;
+        self.advance_timers(queue, &mut texts);
         texts
+    }
+
+    // the timers of a script whose `end` fired: cancelled with it, or since
+    fn end_timers(&mut self, slot: u8, queue: &mut CmdSender) {
+        for slot in self.timers_of_script(slot) {
+            let _ = queue.try_push(Command::CancelScript(CancelScriptArgs {
+                slot,
+                stops: Vec::new(),
+            }));
+        }
+        self.leave_timers(slot, true);
     }
 
     // frees the slots whose tagged entries have all retired
@@ -929,6 +1009,7 @@ impl CmdProcessor {
             // Cancelling again is harmless if it fired.
             run.ended = true;
             run.rest.clear();
+            self.end_timers(run.slot, queue);
             if !queue.is_full() {
                 let _ = queue.try_push(Command::CancelScript(CancelScriptArgs {
                     slot: run.slot,

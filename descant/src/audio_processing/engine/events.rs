@@ -72,6 +72,11 @@ pub enum Garbage {
     SeqData(SeqVecs),
     /// The effect chain an insert outgrew (empty; it owns the buffer).
     FxChain(Vec<FxSlot>),
+    /// A delay's memory: replaced, its effect removed, or one that found no
+    /// effect.
+    FxLine(Box<[f32]>),
+    /// A recorded reverb's memory: its effect was removed, or wasn't there.
+    FxSpace(Box<super::fx::space::Convolver>),
     /// A command's emptied `Vec`s (the `Batch` list).
     Commands(Vec<Command>),
     /// The box of a scheduled command that fired (its contents were moved
@@ -83,6 +88,8 @@ pub enum Garbage {
     WaveTable(std::sync::Arc<crate::audio_processing::engine::WaveTable>),
     /// The glides a `thenif` entry watched (its list of `GlideWatch`).
     Watch(Box<[crate::audio_processing::commands::GlideWatch]>),
+    /// The box of a new list of a random value (its contents were copied).
+    Draw(Box<crate::audio_processing::processes::Draw<f32>>),
     /// A tuning's table, replaced or removed with its tuning (TUNa).
     Tuning(Box<crate::audio_processing::engine::Table>),
 }
@@ -139,8 +146,8 @@ pub fn describe(event: &Event, names: &EngineState) -> String {
                     Some(name) => format!("voice '{name}'"),
                     None => format!("voice #{}", v.0),
                 },
-                TempoOwner::Group(g) => match names.groups.get(&g) {
-                    Some(group) => format!("group '{}'", group.name),
+                TempoOwner::Group(g) => match names.group_path(g) {
+                    Some(name) => format!("group '{name}'"),
                     None => format!("group #{}", g.0),
                 },
                 TempoOwner::Context => "tempo context".to_string(),

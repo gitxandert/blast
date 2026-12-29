@@ -13,6 +13,7 @@ use crate::audio_processing::engine::buffer::BufData;
 use crate::audio_processing::engine::fx::FxChain;
 use crate::audio_processing::engine::glide::{Curve, Glide};
 use crate::audio_processing::engine::grains::{GrainSet, align};
+use crate::audio_processing::engine::mute::Mute;
 use crate::audio_processing::engine::shift::{
     ColdBudget, HitKey, HitOutcome, ReadPath, ShiftParams, VoiceShifters,
 };
@@ -820,6 +821,17 @@ pub struct Voice {
     /// effects: the mean of each sounding instance's channels times its
     /// `gain_mul`, summed. The `tap=pre` key of a `comp`'s `sidechain=`.
     pub(crate) pre_key: f32,
+    /// What it mixed on the last frame, zero if it didn't render: what
+    /// `cut` and `remove` fade out from.
+    pub(crate) last: [f32; MAX_VOICE_CHANNELS],
+    pub(crate) mute: Mute,
+    /// A note that started in a muted group: silent whatever is left of the
+    /// group's fade.
+    pub(crate) hushed: bool,
+    /// It was hushed on the last frame and would have been heard.
+    pub(crate) hidden: bool,
+    // the notes started when it last rendered
+    noted: u32,
     /// The spectral shifters, one per built choir instance (PSHa); built on
     /// the command thread and carried in by `Command::SetShifters`.
     pub(crate) shifters: Option<Box<VoiceShifters>>,
@@ -845,6 +857,11 @@ impl Voice {
             waves: Waves::new(),
             taps: Vec::new(),
             pre_key: 0.0,
+            last: [0.0; MAX_VOICE_CHANNELS],
+            mute: Mute::OFF,
+            hushed: false,
+            hidden: false,
+            noted: 0,
             shifters: None,
             iir: RefCell::new(new_bank()),
             seen_half: 0,
@@ -865,10 +882,32 @@ impl Voice {
             waves: Waves::new(),
             taps: Vec::new(),
             pre_key: 0.0,
+            last: [0.0; MAX_VOICE_CHANNELS],
+            mute: Mute::OFF,
+            hushed: false,
+            hidden: false,
+            noted: 0,
             shifters: None,
             iir: RefCell::new(new_bank()),
             seen_half: 0,
         }
+    }
+
+    /// Whether what sounded before a new note may sound on under it: its
+    /// echoes, or the other singers of a choir.
+    pub(crate) fn overlaps(&self) -> bool {
+        self.fx.rings() || self.state.choir() > 1
+    }
+
+    /// Whether a note has started that `new_note` hasn't told of.
+    pub(crate) fn has_new_note(&self) -> bool {
+        self.noted != self.state.trigger_count()
+    }
+
+    /// Whether a note has started since the last call.
+    pub(crate) fn new_note(&mut self) -> bool {
+        let count = self.state.trigger_count();
+        std::mem::replace(&mut self.noted, count) != count
     }
 
     /// The track's samples (tests; panics for a buffer voice).
@@ -895,6 +934,11 @@ impl Voice {
             waves: Waves::new(),
             taps: Vec::new(),
             pre_key: 0.0,
+            last: [0.0; MAX_VOICE_CHANNELS],
+            mute: Mute::OFF,
+            hushed: false,
+            hidden: false,
+            noted: 0,
             shifters: None,
             iir: RefCell::new(new_bank()),
             seen_half,

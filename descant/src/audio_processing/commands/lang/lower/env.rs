@@ -115,7 +115,7 @@ impl CmdProcessor {
         }
         let checked = check_items(schema(Kind::Env), &name.name, &o.items, creating, o.span)?;
 
-        // the settings that were written; each may be `rand(…)`/`pick(…)`
+        // the settings that were written; each may be `(roll(…) every note)`
         // (the text of a random one is kept as written, for `state`)
         let seed = match checked.setting("seed").map(|c| c.value) {
             Some(Value::Num(n)) => Some(eval_num(n)? as u64),
@@ -128,6 +128,9 @@ impl CmdProcessor {
                 Value::Pitch(n, unit) => {
                     pitch_semitones(eval_num(n)?, *unit).map_or(0.0, |v| v as f32)
                 }
+                // a depth on a delay's time, in ms
+                Value::Duration(n, DurUnit::S) => (eval_num(n)? * 1000.0) as f32,
+                Value::Duration(n, _) => eval_num(n)? as f32,
                 _ => 0.0,
             })
         };
@@ -185,11 +188,9 @@ impl CmdProcessor {
             let procs = &self.engine_state.procs[&id];
             procs.env.as_ref().map(|r| r.target_text.clone())
         });
-        check_depth_unit(
-            &checked,
-            target.as_ref().map(|t| t.1.as_str()),
-            now_text.as_deref(),
-        )?;
+        let aimed = target.as_ref().map(|t| t.1.as_str());
+        let timed_ok = self.is_delay_time(owner, aimed.or(now_text.as_deref()));
+        check_depth_unit(&checked, aimed, now_text.as_deref(), timed_ok)?;
 
         // what an env being made starts from, or what a restated one is now
         let (now_shape, now_text, now_target) = match existing {

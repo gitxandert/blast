@@ -4,16 +4,14 @@
 
 use crate::audio_processing::commands::TuningId;
 use crate::audio_processing::engine::glide::Curve;
+use crate::audio_processing::engine::group::outward;
 use crate::audio_processing::engine::{Group, Voice, arena::Arena};
 
-/// The tuning voice's melo notes are degrees of: its own, else its group's.
+/// The tuning voice's melo notes are degrees of: its own, else its
+/// group's, else that of the next group out.
 pub fn effective_tuning(voice: &Voice, groups: &Arena<Group>) -> Option<TuningId> {
-    voice.state.tuning.or_else(|| {
-        voice
-            .group
-            .and_then(|g| groups.get(g.index()))
-            .and_then(|g| g.state.tuning)
-    })
+    let mut of_groups = outward(groups, voice.group).filter_map(|(_, g)| g.state.tuning);
+    voice.state.tuning.or_else(|| of_groups.next())
 }
 
 /// The most pitches one period can hold, besides its root.

@@ -20,6 +20,7 @@ pub enum Kw {
     Wait,
     End,
     Let,
+    Reroll,
     Source,
     State,
     Check,
@@ -31,6 +32,7 @@ pub enum Kw {
     All,
     Yes,
     No,
+    Own,
 }
 
 /// What a token is.
@@ -97,6 +99,7 @@ pub const KEYWORDS: &[(&str, Tok)] = &[
     ("morph", Tok::Kind(Kind::Morph)),
     ("audio", Tok::Kw(Kw::Audio)),
     ("images", Tok::Kw(Kw::Images)),
+    ("own", Tok::Kw(Kw::Own)),
     ("from", Tok::Kw(Kw::From)),
     ("on", Tok::Kw(Kw::On)),
     ("in", Tok::Kw(Kw::In)),
@@ -113,12 +116,16 @@ pub const KEYWORDS: &[(&str, Tok)] = &[
     ("melo", Tok::Recv(ReceiverKind::Melo)),
     ("start", Tok::Act(ActionWord::Start)),
     ("stop", Tok::Act(ActionWord::Stop)),
+    ("cut", Tok::Act(ActionWord::Cut)),
+    ("mute", Tok::Act(ActionWord::Mute)),
+    ("unmute", Tok::Act(ActionWord::Unmute)),
     ("pause", Tok::Act(ActionWord::Pause)),
     ("resume", Tok::Act(ActionWord::Resume)),
     ("remove", Tok::Act(ActionWord::Remove)),
     ("ungroup", Tok::Act(ActionWord::Ungroup)),
     ("rescan", Tok::Act(ActionWord::Rescan)),
     ("let", Tok::Kw(Kw::Let)),
+    ("reroll", Tok::Kw(Kw::Reroll)),
     ("source", Tok::Kw(Kw::Source)),
     ("state", Tok::Kw(Kw::State)),
     ("check", Tok::Kw(Kw::Check)),
@@ -487,6 +494,11 @@ impl Lexer {
             self.push(Tok::Db(n), line, col);
             return;
         }
+        // minutes are kept as seconds
+        if suffix == "m" {
+            self.push(Tok::Dur(n * 60.0, DurUnit::S), line, col);
+            return;
+        }
         if let Some(u) = pitch_unit(&suffix) {
             self.push(Tok::Pitch(n, u), line, col);
             return;
@@ -496,7 +508,7 @@ impl Lexer {
             None => {
                 let hint = match suffix.as_str() {
                     "ct" => "cents are written 50c",
-                    _ => "units are b, s, ms, us, ns, f, hz (db for gain; st, c, x for pitch)",
+                    _ => "units are b, m, s, ms, us, ns, f, hz (db for gain; st, c, x for pitch)",
                 };
                 self.error(
                     Code::BadNumber,

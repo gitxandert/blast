@@ -31,9 +31,12 @@ use crate::audio_processing::commands::lang::schema::{
 pub(super) mod biquad;
 mod comp;
 mod crush;
+mod delay;
 mod drive;
 mod filter;
 mod loud;
+mod reverb;
+pub(crate) mod send;
 #[cfg(test)]
 mod thru;
 
@@ -52,6 +55,34 @@ pub trait Effect: Copy + std::fmt::Debug {
     /// `variant` is the position of the `type=` word in `SPEC.types`. `ctx`
     /// has the sample rate and the keys of the other objects.
     fn run(&mut self, variant: u8, p: &[f32], frame: &mut [f32], ctx: &FxCtx);
+    /// `run` for an effect with long memory: `line` is what `SPEC.memory`
+    /// asked for, or empty before it has arrived.
+    fn run_line(
+        &mut self,
+        variant: u8,
+        p: &[f32],
+        frame: &mut [f32],
+        ctx: &FxCtx,
+        _line: &mut [f32],
+    ) {
+        self.run(variant, p, frame, ctx);
+    }
+    /// The owner starts (again) over a memory that still rings.
+    fn restart(&mut self) {}
+    /// Whether the long memory still holds something audible.
+    fn ringing(&self) -> bool {
+        false
+    }
+}
+
+/// The long memory an effect needs.
+#[derive(Clone, Copy)]
+pub struct FxMemory {
+    /// How many samples a line of `length_ms` takes at `sr` frames a second.
+    pub samples: fn(length_ms: f32, sr: f32, channels: usize) -> usize,
+    /// The setting that is the length, in ms; none for an effect that always
+    /// needs the same (`samples` gets 0).
+    pub length: Option<&'static str>,
 }
 
 /// What the language and the engine know about an effect.
@@ -69,6 +100,13 @@ pub struct FxSpec {
     pub refs: u8,
     /// Settings whose modulation moves in octaves (filter: `cutoff`).
     pub octaves: &'static [&'static str],
+    /// Settings after `type` that are neither parameters nor references: a
+    /// choice the slot holds as a flag (a delay's `pingpong`).
+    pub flags: u8,
+    /// The line the effect needs, if any.
+    pub memory: Option<FxMemory>,
+    /// Without `mix` and `gain`: it leaves the frame alone (`send`).
+    pub bare: bool,
     pub schema: KindSchema,
 }
 
@@ -90,6 +128,9 @@ impl FxSpec {
             settings,
             refs: 0,
             octaves,
+            flags: 0,
+            memory: None,
+            bare: false,
             schema: KindSchema {
                 kind: Kind::Fx(ty),
                 doc,
@@ -104,6 +145,30 @@ impl FxSpec {
                 update_built: None,
             },
         }
+    }
+
+    /// The same spec, with `n` flags.
+    pub const fn with_flags(mut self, n: u8) -> Self {
+        self.flags = n;
+        self
+    }
+
+    /// The same spec, with long memory.
+    pub const fn with_memory(mut self, memory: FxMemory) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// The same spec, that can be made `from` a sound.
+    pub const fn with_from(mut self) -> Self {
+        self.schema.from = Req::Optional;
+        self
+    }
+
+    /// The same spec, without `mix` and `gain`.
+    pub const fn bare(mut self) -> Self {
+        self.bare = true;
+        self
     }
 
     /// The same spec, with `n` references right after `type`.
@@ -157,6 +222,34 @@ macro_rules! fx_kinds {
                     $($(#[$m])* FxMem::$v(e) => e.run(variant, p, frame, ctx)),*
                 }
             }
+
+            /// `run`, with the effect's line.
+            pub fn run_line(
+                &mut self,
+                variant: u8,
+                p: &[f32],
+                frame: &mut [f32],
+                ctx: &FxCtx,
+                line: &mut [f32],
+            ) {
+                match self {
+                    $($(#[$m])* FxMem::$v(e) => e.run_line(variant, p, frame, ctx, line)),*
+                }
+            }
+
+            /// The owner starts over a memory that still rings.
+            pub fn restart(&mut self) {
+                match self {
+                    $($(#[$m])* FxMem::$v(e) => e.restart()),*
+                }
+            }
+
+            /// Whether the long memory still holds something audible.
+            pub fn ringing(&self) -> bool {
+                match self {
+                    $($(#[$m])* FxMem::$v(e) => e.ringing()),*
+                }
+            }
         }
     };
 }
@@ -167,15 +260,20 @@ fx_kinds! {
     Crush => crush::Crush,
     Loud => loud::Loud,
     Comp => comp::Comp,
+    Delay => delay::Delay,
+    Reverb => reverb::Reverb,
+    Send => send::Send,
     #[cfg(test)]
     Thru => thru::Thru,
 }
 
-/// The settings that become parameters: everything but `type` and the
-/// references. The last two are mix and gain.
+/// The settings that become parameters: everything but `type`, the
+/// references and the flags. The last two are mix and gain, but for a bare
+/// effect.
 pub fn own_settings(ty: FxType) -> &'static [SettingSpec] {
     let s = spec(ty);
-    &s.settings[usize::from(!s.types.is_empty()) + usize::from(s.refs)..]
+    let skip = usize::from(!s.types.is_empty()) + usize::from(s.refs) + usize::from(s.flags);
+    &s.settings[skip..]
 }
 
 /// The reference settings (not parameters), in written order.
@@ -187,7 +285,7 @@ pub fn ref_settings(ty: FxType) -> &'static [SettingSpec] {
 
 /// How many parameters are the effect's own (before mix and gain).
 pub fn own_count(ty: FxType) -> usize {
-    own_settings(ty).len() - 2
+    own_settings(ty).len() - if spec(ty).bare { 0 } else { 2 }
 }
 
 /// The parameter a setting writes (its index among the settings that aren't
@@ -210,7 +308,8 @@ pub fn range_of(s: &SettingSpec) -> (f32, f32) {
 pub fn defaults(ty: FxType) -> [f32; FX_PARAMS] {
     let mut out = [0.0; FX_PARAMS];
     for (o, s) in out.iter_mut().zip(own_settings(ty)) {
-        *o = s.default.parse().unwrap_or(0.0);
+        // a default in beats is written `0.75b`
+        *o = s.default.trim_end_matches('b').parse().unwrap_or(0.0);
     }
     out
 }
@@ -232,8 +331,10 @@ mod tests {
             let own = own_settings(ty);
             assert!(own.len() <= FX_PARAMS, "{}: too many settings", s.word);
             let n = s.settings.len();
-            assert_eq!(s.settings[n - 2].name, "mix", "{}", s.word);
-            assert_eq!(s.settings[n - 1].name, "gain", "{}", s.word);
+            if !s.bare {
+                assert_eq!(s.settings[n - 2].name, "mix", "{}", s.word);
+                assert_eq!(s.settings[n - 1].name, "gain", "{}", s.word);
+            }
             assert_eq!(
                 !s.types.is_empty(),
                 s.settings[0].name == "type",
@@ -269,12 +370,19 @@ mod tests {
             }
             for (i, x) in own.iter().enumerate() {
                 let (lo, hi) = range_of(x);
-                let d: f32 = x
-                    .default
+                // a time may be in beats (`0.75b`): the range is of the
+                // other unit
+                let beats = x.default.strip_suffix('b');
+                let d: f32 = beats
+                    .unwrap_or(x.default)
                     .parse()
                     .unwrap_or_else(|_| panic!("{}.{}: default parses", s.word, x.name));
                 assert!(
-                    (lo..=hi).contains(&d),
+                    if beats.is_some() {
+                        d > 0.0
+                    } else {
+                        (lo..=hi).contains(&d)
+                    },
                     "{}.{}: default in range",
                     s.word,
                     x.name

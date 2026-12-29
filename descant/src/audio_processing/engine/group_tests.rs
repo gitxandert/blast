@@ -307,7 +307,7 @@ fn group_keeps_owned_seq_tempo() {
     let (mut cp, mut c) = setup(1, vec![track("a", 1, 16)]);
     boot(&mut cp, &mut c);
     run(&mut cp, &mut c, "voice a from \"a\"");
-    run(&mut cp, &mut c, "a { seq own 1 on 140b }");
+    run(&mut cp, &mut c, "a { seq mine 1 on 140b }");
     run(&mut cp, &mut c, "a { seq follow 1 }");
     let own = seq_tempos(&c, &cp, "a")[0];
     run(&mut cp, &mut c, "group g on 240b { a }");
@@ -817,7 +817,7 @@ fn add_over_limit_errors_atomically() {
 }
 
 #[test]
-fn move_between_groups() {
+fn a_voice_in_two_groups_follows_each() {
     let (mut cp, mut c) = edit_rig();
     run_all(
         &mut cp,
@@ -833,11 +833,14 @@ fn move_between_groups() {
         ],
     );
     let (kit, drums) = (gid(&cp, "kit"), gid(&cp, "drums"));
-    assert_eq!(group(&c, &cp, "kit").members, vec![vid(&cp, "kit.b")]);
+    let ids = vec![vid(&cp, "kit.a"), vid(&cp, "kit.b")];
+    assert_eq!(group(&c, &cp, "kit").members, ids);
     assert_eq!(group(&c, &cp, "drums").members.len(), 2);
-    assert_eq!(vid(&cp, "drums.a"), VoiceId(0));
-    assert!(cp.engine_state.voice_id("kit.a").is_err());
-    // a followed kit, so it follows drums now, with its seq
+    assert_eq!(vid(&cp, "kit.a"), VoiceId(0));
+    let kt = group(&c, &cp, "kit").state.tempo;
+    assert_eq!(voice(&c, &cp, "kit.a").state.tempo, kt);
+    assert_eq!(seq_tempos(&c, &cp, "kit.a"), vec![kt]);
+    // a follows kit, so the one in drums follows drums, with its seq
     assert_eq!(mlink(&cp, "drums.a"), TempoLink::Group(drums));
     let dt = group(&c, &cp, "drums").state.tempo;
     assert_eq!(voice(&c, &cp, "drums.a").state.tempo, dt);
@@ -849,7 +852,7 @@ fn move_between_groups() {
     run(&mut cp, &mut c, "group solo on 60b { b }");
     let solo = group(&c, &cp, "solo");
     assert_eq!(voice(&c, &cp, "solo.b").state.tempo, solo.state.tempo);
-    assert!(group(&c, &cp, "kit").members.is_empty());
+    assert_eq!(group(&c, &cp, "kit").members.len(), 2);
     assert_agree(&cp, &c);
 }
 
@@ -875,7 +878,7 @@ fn join_stopped_group_silences() {
 }
 
 #[test]
-fn ungroup_member_keeps_clock() {
+fn ungroup_member_without_a_clock_goes_to_main() {
     // the group follows main: the member follows main again
     let (mut cp, mut c) = edit_rig();
     run_all(
@@ -903,7 +906,7 @@ fn ungroup_member_keeps_clock() {
     );
     assert_agree(&cp, &c);
 
-    // the group is on a named clock: the member gets `on clk`
+    // the group is on a named clock: the member goes to main all the same
     let (mut cp, mut c) = edit_rig();
     run_all(
         &mut cp,
@@ -915,14 +918,14 @@ fn ungroup_member_keeps_clock() {
             "ungroup g.a",
         ],
     );
-    assert_eq!(mlink(&cp, "a"), TempoLink::Context);
-    assert_eq!(mtempo(&cp, "a"), ctx(&cp, "clk"));
-    assert_eq!(voice(&c, &cp, "a").state.tempo, ctx(&cp, "clk"));
-    assert!(!voice(&c, &cp, "a").state.adopts);
-    assert_eq!(cp.state(Some("a")).unwrap(), "voice a from \"a\" on clk");
+    assert_eq!(mlink(&cp, "a"), TempoLink::Parent);
+    assert_eq!(mtempo(&cp, "a"), ctx(&cp, "main"));
+    assert_eq!(voice(&c, &cp, "a").state.tempo, ctx(&cp, "main"));
+    assert!(voice(&c, &cp, "a").state.adopts);
+    assert_eq!(cp.state(Some("a")).unwrap(), "voice a from \"a\"");
     assert_agree(&cp, &c);
 
-    // the group has a clock of its own: the member stays on it
+    // the group has a clock of its own: nothing keeps the member on it
     let (mut cp, mut c) = edit_rig();
     run_all(
         &mut cp,
@@ -935,16 +938,16 @@ fn ungroup_member_keeps_clock() {
         ],
     );
     let gt = group(&c, &cp, "g").state.tempo;
-    assert_eq!(mtempo(&cp, "a"), gt);
-    assert_eq!(voice(&c, &cp, "a").state.tempo, gt);
-    assert_eq!(mlink(&cp, "a"), TempoLink::Group(gid(&cp, "g")));
+    assert_eq!(mtempo(&cp, "a"), ctx(&cp, "main"));
+    assert_eq!(voice(&c, &cp, "a").state.tempo, ctx(&cp, "main"));
+    assert_eq!(mlink(&cp, "a"), TempoLink::Parent);
     assert_agree(&cp, &c);
-    // when the group goes, that clock is promoted and a is on it
+    // when the group goes, nothing reads that clock and it goes too
     run(&mut cp, &mut c, "ungroup g");
-    assert_eq!(ctx(&cp, "g"), gt);
-    assert_eq!(mlink(&cp, "a"), TempoLink::Context);
-    assert_eq!(mlink(&cp, "b"), TempoLink::Context);
-    assert_eq!(cp.engine_state.tempos[&gt].owner, TempoOwner::Context);
+    assert_eq!(mtempo(&cp, "b"), ctx(&cp, "main"));
+    assert_eq!(mlink(&cp, "b"), TempoLink::Parent);
+    assert!(!cp.engine_state.context_names.contains_key("g"));
+    assert!(!cp.engine_state.tempos.contains_key(&gt));
     assert_agree(&cp, &c);
 }
 
@@ -1013,9 +1016,12 @@ fn dissolve_group() {
     run(&mut cp, &mut c, "ungroup g");
     assert_eq!(ctx(&cp, "g"), gt);
     assert_eq!(cp.engine_state.tempos[&gt].interval, 240.0);
-    for v in ["a", "b", "e"] {
-        assert_eq!(mtempo(&cp, v), gt, "{v}");
-        assert_eq!(mlink(&cp, v), TempoLink::Context, "{v}");
+    assert_eq!(mtempo(&cp, "e"), gt);
+    assert_eq!(mlink(&cp, "e"), TempoLink::Context);
+    // its members had no clock of their own
+    for v in ["a", "b"] {
+        assert_eq!(mtempo(&cp, v), ctx(&cp, "main"), "{v}");
+        assert_eq!(mlink(&cp, v), TempoLink::Parent, "{v}");
     }
     assert_agree(&cp, &c);
     assert_eq!(cp.state(Some("e")).unwrap(), "voice e from \"c\" on g");

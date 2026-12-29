@@ -3,8 +3,13 @@
 //! any `Target`.
 
 use crate::audio_processing::commands::*;
+use crate::audio_processing::engine::arena::Arena;
+use crate::audio_processing::engine::fade::{Fade, fade_frames};
 use crate::audio_processing::engine::glide::Curve;
-use crate::audio_processing::engine::{Conductor, Event, Garbage, ProcSlot, Voice, VoiceParam};
+use crate::audio_processing::engine::group::{inward, voices_in, within};
+use crate::audio_processing::engine::{
+    Conductor, Event, Garbage, Group, ProcSlot, Voice, VoiceParam, group_running, voice_running,
+};
 use crate::audio_processing::processes::Process;
 
 /// Sets a voice's base value for `param`, at once or as a glide of `frames`.
@@ -32,7 +37,7 @@ impl Conductor {
                 self.add_tempo(init, TempoOwner::Voice(args.voice));
                 init.id
             }
-            TempoUse::Shared(id) => id,
+            TempoUse::Shared(id) | TempoUse::Owner(id) => id,
         };
         let voice = match args.source {
             LoadSource::Track(id) => {
@@ -84,7 +89,7 @@ impl Conductor {
                 };
                 voice.state.active = true;
                 let tempo = voice.state.tempo;
-                self.rejoin_grid(v, [TempoOwner::Voice(v); 2]);
+                self.rejoin_grid(v, None);
                 self.warn_if_shared_tempo_inactive(tempo, TempoOwner::Voice(v));
             }
             Target::Group(g) => {
@@ -94,34 +99,7 @@ impl Conductor {
                 };
                 group.state.active = true;
                 let tempo = group.state.tempo;
-                // the group's own seqs on a clock that kept ticking while it
-                // was paused are resynced, and its members wait for the next
-                // step; a seq on the group's own clock froze with it
-                let mut ticked = false;
-                for (_, slot) in self.procs.iter_mut() {
-                    if slot.owner != ProcOwner::Group(g) || !slot.process.fires() {
-                        continue;
-                    }
-                    let owner = self.tempos.get(slot.tempo.index()).map(|t| t.owner);
-                    if owner == Some(TempoOwner::Group(g)) {
-                        continue;
-                    }
-                    slot.process.resync();
-                    ticked = true;
-                }
-                // by index, since rejoin_grid needs the whole Conductor
-                let mut i = 0;
-                while let Some(&m) = self
-                    .groups
-                    .get(g.index())
-                    .and_then(|group| group.members.get(i))
-                {
-                    self.rejoin_grid(m, [TempoOwner::Voice(m), TempoOwner::Group(g)]);
-                    if ticked && let Some(voice) = self.voices.get_mut(m.index()) {
-                        voice.park();
-                    }
-                    i += 1;
-                }
+                self.rejoin_group(g, g, false);
                 self.warn_if_shared_tempo_inactive(tempo, TempoOwner::Group(g));
             }
             Target::Tempo(t) => self.with_tempo(t, |ts| ts.resume()),
@@ -134,6 +112,78 @@ impl Conductor {
             Target::Group(g) => self.stop_group(g),
             Target::Tempo(t) => self.with_tempo(t, |ts| ts.stop()),
         }
+    }
+
+    /// Silences a voice or group that goes on, or lets it be heard again. The
+    /// fade is left out where nothing runs or rings (and where a note starts:
+    /// see the render loop), so that no attack gets through.
+    pub(crate) fn mute(&mut self, args: MuteArgs) {
+        match args.target {
+            Target::Voice(v) => {
+                let running = voice_running(&self.voices, &self.groups, v);
+                if let Some(voice) = self.voices.get_mut(v.index()) {
+                    voice.mute.set(args.on, running || voice.fx.rings());
+                }
+            }
+            Target::Group(g) => {
+                let rings = |m: VoiceId| (self.voices.get(m.index())).is_some_and(|v| v.fx.rings());
+                let heard = group_running(&self.groups, g)
+                    || inward(&self.groups, g).any(|x| x.fx.rings())
+                    || voices_in(&self.groups, g).any(rings);
+                if let Some(group) = self.groups.get_mut(g.index()) {
+                    group.mute.set(args.on, heard);
+                }
+            }
+            Target::Tempo(t) => debug_assert!(false, "mute of a clock {t:?}"),
+        }
+    }
+
+    /// The part of `cut` that `stop` doesn't do: what was last heard fades
+    /// out, and the echoes go.
+    pub(crate) fn cut(&mut self, args: CutArgs) {
+        match args.target {
+            Target::Voice(v) => self.cut_voice(v),
+            Target::Group(g) => self.cut_group(g),
+            Target::Tempo(t) => debug_assert!(false, "cut of a clock {t:?}"),
+        }
+    }
+
+    fn cut_voice(&mut self, v: VoiceId) {
+        let Some(voice) = self.voices.get_mut(v.index()) else {
+            debug_assert!(false, "missing voice {v:?}");
+            return;
+        };
+        let last = std::mem::take(&mut voice.last);
+        voice.fx.clear_lines();
+        let dest = self.fade_of(voice_group(&self.voices, v));
+        self.fades[dest].add(&last, fade_frames());
+    }
+
+    // the group's own last frame counts, not that of what is in it
+    fn cut_group(&mut self, g: GroupId) {
+        let Some(group) = self.groups.get_mut(g.index()) else {
+            debug_assert!(false, "missing group {g:?}");
+            return;
+        };
+        let last = std::mem::take(&mut group.last);
+        let around = group.parent;
+        let out = self.fade_of(around);
+        for m in voices_in(&self.groups, g) {
+            if let Some(voice) = self.voices.get_mut(m.index()) {
+                voice.last = Default::default();
+                voice.fx.clear_lines();
+            }
+        }
+        for i in 0..self.groups.capacity() {
+            if within(&self.groups, Some(GroupId(i as u32)), g)
+                && let Some(group) = self.groups.get_mut(i)
+            {
+                group.last = Default::default();
+                group.fx.clear_lines();
+                self.fades[i] = Fade::default();
+            }
+        }
+        self.fades[out].add(&last, fade_frames());
     }
 
     pub(crate) fn unload(&mut self, args: UnloadArgs) {
@@ -210,6 +260,7 @@ impl Conductor {
         voice.state.active = true;
         // an effect starts from silence, as the voice does
         voice.fx.reset();
+        voice.fx.restart();
         match has_seq {
             true => voice.park(),
             false => voice.hit(),
@@ -254,7 +305,7 @@ impl Conductor {
         let group = self.voices.get(v.index()).and_then(|x| x.group);
         self.procs
             .iter()
-            .any(|(_, slot)| slot.process.fires() && slot_hits(slot, v, group))
+            .any(|(_, slot)| slot.process.fires() && slot_hits(slot, v, group, &self.groups))
     }
 
     // a missing ID is a mirror bug
@@ -278,22 +329,31 @@ impl Conductor {
     /// Brings a resumed voice's seqs back on the grid: the seqs that read a
     /// tempo which kept ticking while the voice was paused are resynced, and
     /// then the voice is parked, so it waits, silent, for the next step.
-    /// Seqs on a tempo in `frozen` (the voice's own, or its group's) froze
-    /// with it and pick up exactly where they left off.
-    pub(super) fn rejoin_grid(&mut self, v: VoiceId, frozen: [TempoOwner; 2]) {
+    /// Seqs on a tempo that froze with it (the voice's own, and with `resumed`,
+    /// the group that goes on, that group's and those of the groups between)
+    /// pick up exactly where they left off.
+    pub(super) fn rejoin_grid(&mut self, v: VoiceId, resumed: Option<GroupId>) {
         let group = self.voices.get(v.index()).and_then(|x| x.group);
+        let groups = &self.groups;
+        let frozen = |o: TempoOwner| match o {
+            TempoOwner::Voice(x) => x == v,
+            TempoOwner::Group(x) => {
+                resumed.is_some_and(|r| within(groups, Some(x), r)) && within(groups, group, x)
+            }
+            TempoOwner::Context => false,
+        };
         let mut ticked = false;
         for (_, slot) in self.procs.iter_mut() {
             let own = slot.owner == ProcOwner::Voice(v);
             // its group's seqs (and any that name it) keep firing for the
             // others, so they aren't resynced here; the voice just waits for
             // their next step
-            let shared = !own && slot_hits(slot, v, group);
+            let shared = !own && slot_hits(slot, v, group, groups);
             if !(own || shared) || !slot.process.fires() {
                 continue;
             }
             let owner = self.tempos.get(slot.tempo.index()).map(|t| t.owner);
-            if owner.is_some_and(|o| frozen.contains(&o)) {
+            if owner.is_some_and(frozen) {
                 continue;
             }
             if own {
@@ -303,6 +363,42 @@ impl Conductor {
         }
         if ticked && let Some(voice) = self.voices.get_mut(v.index()) {
             voice.park();
+        }
+    }
+
+    // Group `g`, which is `resumed` or in it, goes on with it: its own seqs on
+    // a clock that kept ticking while it was paused are resynced, and its
+    // voices wait for the next step; a seq on a clock that froze with it goes
+    // on. (`ticked`: a group around it had such a seq.) One that was paused
+    // by itself stays so.
+    fn rejoin_group(&mut self, g: GroupId, resumed: GroupId, mut ticked: bool) {
+        for (_, slot) in self.procs.iter_mut() {
+            if slot.owner != ProcOwner::Group(g) || !slot.process.fires() {
+                continue;
+            }
+            let owner = self.tempos.get(slot.tempo.index()).map(|t| t.owner);
+            if let Some(TempoOwner::Group(x)) = owner
+                && within(&self.groups, Some(g), x)
+                && within(&self.groups, Some(x), resumed)
+            {
+                continue;
+            }
+            slot.process.resync();
+            ticked = true;
+        }
+        // by index, since rejoin_grid needs the whole Conductor
+        let mut i = 0;
+        while let Some(&m) = (self.groups.get(g.index())).and_then(|x| x.members.get(i)) {
+            self.rejoin_grid(m, Some(resumed));
+            if ticked && let Some(voice) = self.voices.get_mut(m.index()) {
+                voice.park();
+            }
+            i += 1;
+        }
+        for i in 0..self.groups.capacity() {
+            if (self.groups.get(i)).is_some_and(|x| x.parent == Some(g) && x.state.active) {
+                self.rejoin_group(GroupId(i as u32), resumed, ticked);
+            }
         }
     }
 
@@ -337,10 +433,16 @@ impl Conductor {
     }
 }
 
+fn voice_group(voices: &Arena<Voice>, v: VoiceId) -> Option<GroupId> {
+    voices.get(v.index()).and_then(|v| v.group)
+}
+
 // Whether the process in `slot` hits voice `v` (in `group`): it is the
-// voice's seq, its group's, or one whose receivers name the voice or the group.
-fn slot_hits(slot: &ProcSlot, v: VoiceId, group: Option<GroupId>) -> bool {
+// voice's seq, that of a group it is in, or one whose receivers name the voice
+// or such a group.
+fn slot_hits(slot: &ProcSlot, v: VoiceId, group: Option<GroupId>, groups: &Arena<Group>) -> bool {
+    let inside = |g: GroupId| within(groups, group, g);
     slot.owner == ProcOwner::Voice(v)
-        || group.is_some_and(|g| slot.owner == ProcOwner::Group(g))
-        || slot.process.targets(v, group)
+        || matches!(slot.owner, ProcOwner::Group(g) if inside(g))
+        || slot.process.targets(v, inside)
 }

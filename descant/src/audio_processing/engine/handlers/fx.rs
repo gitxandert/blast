@@ -10,19 +10,28 @@ impl Conductor {
     pub(crate) fn fx(&mut self, args: FxArgs) {
         let (chain, active) = match args.owner {
             FxOwner::Voice(v) => match self.voices.get_mut(v.index()) {
-                Some(voice) => (&mut voice.fx, voice.state.active),
-                None => {
-                    debug_assert!(false, "effect command for a missing voice {v:?}");
-                    return;
+                Some(voice) => {
+                    let active = voice.state.active || voice.fx.rings();
+                    (&mut voice.fx, active)
                 }
+                None => return self.fx_without_owner(args),
             },
-            FxOwner::Group(g) => match self.groups.get_mut(g.index()) {
-                Some(group) => (&mut group.fx, group.state.active),
-                None => {
-                    debug_assert!(false, "effect command for a missing group {g:?}");
-                    return;
+            FxOwner::Group(g) => {
+                // a ringing owner's glides go on
+                let voices = &self.voices;
+                match self.groups.get_mut(g.index()) {
+                    Some(group) => {
+                        let active = group.state.active
+                            || group.fx.rings()
+                            || group
+                                .members
+                                .iter()
+                                .any(|m| voices.get(m.index()).is_some_and(|v| v.fx.rings()));
+                        (&mut group.fx, active)
+                    }
+                    None => return self.fx_without_owner(args),
                 }
-            },
+            }
         };
         let id = args.id;
         match args.op {
@@ -45,9 +54,27 @@ impl Conductor {
             }
             FxOp::Bypass { on, clear } => chain.bypass(id, on, clear),
             FxOp::Remove => {
-                chain.remove(id);
+                let (line, space) = chain.remove(id);
+                if let Some(line) = line {
+                    self.retire(Garbage::FxLine(line));
+                }
+                if let Some(space) = space {
+                    self.retire(Garbage::FxSpace(space));
+                }
                 self.recount_keys();
             }
+            FxOp::Line { line } => {
+                if let Some(old) = chain.set_line(id, line) {
+                    self.retire(Garbage::FxLine(old));
+                }
+            }
+            FxOp::Space { convolver, .. } => {
+                if let Some(old) = chain.set_space(id, convolver) {
+                    self.retire(Garbage::FxSpace(old));
+                }
+            }
+            FxOp::Kernel { kernel, .. } => chain.set_kernel(id, kernel),
+            FxOp::Flag { which, on } => chain.set_flag(id, which, on),
             FxOp::SetRef { which, target } => {
                 chain.set_ref(id, which, target);
                 self.recount_keys();
@@ -57,5 +84,15 @@ impl Conductor {
                 self.recount_keys();
             }
         }
+    }
+
+    // the mirror prevents it; a line must still not be freed here
+    fn fx_without_owner(&mut self, args: FxArgs) {
+        match args.op {
+            FxOp::Line { line } => return self.retire(Garbage::FxLine(line)),
+            FxOp::Space { convolver, .. } => return self.retire(Garbage::FxSpace(convolver)),
+            _ => {}
+        }
+        debug_assert!(false, "effect command for a missing owner {:?}", args.owner);
     }
 }

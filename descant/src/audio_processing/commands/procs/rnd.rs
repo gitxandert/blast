@@ -40,7 +40,7 @@ pub struct RndArgs {
     pub over: Option<RangeOver>,
 }
 
-/// Arguments for `Command::RndEdit`: a restated `rand(…) over D` changes the
+/// Arguments for `Command::RndEdit`: a restated `(roll(…) every …) over D` changes the
 /// random value in place, keeping its ID and rng.
 pub struct RndEditArgs {
     pub id: ProcId,
@@ -54,6 +54,17 @@ pub struct RndEditArgs {
     pub curve: Curve,
     /// How the range gets there.
     pub over: RangeOver,
+    /// It draws from this list instead of a range.
+    pub pick: Option<Box<Draw<f32>>>,
+}
+
+/// Arguments for `Command::RndDraw`: a value that draws on a clock draws one
+/// now as well (`reroll`), and goes on in its own time.
+pub struct RndDrawArgs {
+    pub id: ProcId,
+    pub owner: ProcOwner,
+    /// Frames it glides over to the new value, if it has no `over` of its own.
+    pub glide: u32,
 }
 
 /// What the mirror keeps of a random parameter.
@@ -64,7 +75,7 @@ pub struct RndRepr {
     pub(crate) target: LfoTarget,
     /// Where it prints: `pan`, `lo.cutoff`.
     pub(crate) param: String,
-    /// The setting as written: `(rand(0.5, 2) every 4b over 1b)`.
+    /// The setting as written: `(roll(0.5, 2) every 4b over 1b)`.
     pub(crate) text: String,
     /// The clock it counts on.
     pub(crate) tempo: TempoId,
@@ -199,10 +210,11 @@ impl CmdProcessor {
                 by: new.by,
             },
         );
+        let along = self.engine_state.staging && !new.by;
         Ok(Command::Rnd(RndArgs {
             proc,
             owner: new.owner,
-            tempo: TempoUse::Shared(new.tempo),
+            tempo: TempoUse::Shared(new.tempo).for_proc(along),
             target: new.target,
             draw: Box::new(new.draw),
             every: new.every,

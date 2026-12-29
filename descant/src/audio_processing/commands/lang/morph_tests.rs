@@ -332,11 +332,14 @@ fn morph_lengths_are_no_settings_of_a_vis_or_a_voice() {
 fn morph_leaves_the_every_and_over_of_rand_alone() {
     let pics = Pics::new("morph-rand");
     let mut r = Rig::new(&pics, &[]);
-    r.say("kick pitch=(rand(1, 4) every 4b over 1b)");
+    r.say("kick pitch=(roll(1, 4) every 4b over 1b)");
     let text = r.state();
-    assert!(text.contains("(rand(1, 4) every 4b over 1b)"), "{text}");
+    assert!(text.contains("(roll(1, 4) every 4b over 1b)"), "{text}");
     assert_eq!(replayed(&text).state(), text);
-    code(&mut r, "kick pitch=(rand(1, 4) every=4b over=1b)");
+    code(
+        &mut r,
+        "kick pitch=((roll(1, 4) every note) every=4b over=1b)",
+    );
 }
 
 #[test]

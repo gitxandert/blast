@@ -5,6 +5,7 @@
 //! this process makes the later ones.
 
 use crate::audio_processing::engine::glide::Curve;
+use crate::audio_processing::engine::group::voices_in;
 use crate::audio_processing::{
     commands::{GroupId, ProcOwner, RecvSpec, RndArgs, RndEditArgs, SeqEditArgs, SeqVecs, VoiceId},
     dsc_rand::X128P,
@@ -70,14 +71,23 @@ impl Rnd {
 
     /// Takes a new range in place (`Command::RndEdit`), keeping the rng.
     /// While `running`, it glides there from where it is now; else it lands.
-    /// `every`, the clock and the inner glide change at once.
-    pub(crate) fn retarget(&mut self, a: &RndEditArgs, running: bool) {
-        let new = Draw::Range {
-            lo: a.lo,
-            hi: a.hi,
-            step: a.step,
+    /// `every`, the clock and the inner glide change at once. Answers the box
+    /// of a list that came with it, which must not be freed here.
+    pub(crate) fn retarget(
+        &mut self,
+        a: &mut RndEditArgs,
+        running: bool,
+    ) -> Option<Box<Draw<f32>>> {
+        let list = a.pick.take();
+        let new = match &list {
+            Some(list) => **list,
+            None => Draw::Range {
+                lo: a.lo,
+                hi: a.hi,
+                step: a.step,
+            },
         };
-        if running && a.over.frames > 0 {
+        if running && a.over.frames > 0 && list.is_none() {
             let from = self.range.start_ends(&self.draw, a.step.unwrap_or(0.0));
             self.range.start(from, a.over);
         } else {
@@ -91,19 +101,27 @@ impl Rnd {
         }
         self.glide = a.glide;
         self.curve = a.curve;
+        list
     }
 
-    /// Draws a value and writes it, outside any roll: a range that lands on
-    /// an owner that isn't playing.
+    /// Draws a value and writes it, outside any roll. `glide` is the frames it
+    /// takes if it has no glide of its own, `None` on an owner that isn't
+    /// playing.
     pub(crate) fn draw_now(
         &mut self,
         voices: &mut Arena<Voice>,
         groups: &mut Arena<Group>,
         owner: ProcOwner,
+        glide: Option<u32>,
     ) {
         let x = self.range.draw(&self.draw, &mut self.rng);
-        // at once: nothing would move the inner glide
-        self.write(voices, groups, owner, x, 0);
+        let frames = match glide {
+            // nothing would move a glide
+            None => 0,
+            Some(_) if self.glide > 0 => self.glide,
+            Some(frames) => frames,
+        };
+        self.write(voices, groups, owner, x, frames);
     }
 
     /// The parameter it writes.
@@ -116,14 +134,12 @@ impl Rnd {
         (&self.draw, self.target, self.every, self.glide)
     }
 
-    // the sum of the trigger counts of the owner (its members, for a group)
+    // the sum of the trigger counts of the owner (of all voices in it, for a group)
     fn count(voices: &Arena<Voice>, groups: &Arena<Group>, owner: ProcOwner) -> Option<u32> {
         match owner {
             ProcOwner::Voice(v) => voices.get(v.index()).map(|v| v.state.trigger_count()),
-            ProcOwner::Group(g) => groups.get(g.index()).map(|group| {
-                group
-                    .members
-                    .iter()
+            ProcOwner::Group(g) => groups.get(g.index()).map(|_| {
+                voices_in(groups, g)
                     .filter_map(|m| voices.get(m.index()))
                     .fold(0u32, |sum, v| sum.wrapping_add(v.state.trigger_count()))
             }),
@@ -277,7 +293,7 @@ impl Rnd {
         recv
     }
 
-    pub(super) fn targets(&self, _v: VoiceId, _group: Option<GroupId>) -> bool {
+    pub(super) fn targets(&self, _v: VoiceId, _inside: impl Fn(GroupId) -> bool) -> bool {
         false
     }
 

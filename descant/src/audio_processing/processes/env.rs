@@ -5,6 +5,7 @@
 use super::draw::{Draw, Ends, RangeGlide, RangeOver};
 use super::lfo::LfoTarget;
 use crate::audio_processing::commands::procs::env::EnvSet;
+use crate::audio_processing::engine::group::voices_in;
 use crate::audio_processing::{
     commands::{EnvArgs, EnvEditArgs, GroupId, ProcOwner, RecvSpec, SeqEditArgs, SeqVecs, VoiceId},
     dsc_rand::X128P,
@@ -24,7 +25,7 @@ pub enum EnvCurve {
 }
 
 /// The stages of an envelope, in frames, each of which may be drawn at
-/// random (`rand(…)`, `pick(…)`) on every hit.
+/// random (`(roll(…) every note)`) on every note.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EnvShape {
     pub attack: Draw<u32>,
@@ -313,14 +314,12 @@ impl Env {
         Some(self.level)
     }
 
-    // the sum of the trigger counts of the owner (its members, for a group)
+    // the sum of the trigger counts of the owner (of all voices in it, for a group)
     fn count(voices: &Arena<Voice>, groups: &Arena<Group>, owner: ProcOwner) -> Option<u32> {
         match owner {
             ProcOwner::Voice(v) => voices.get(v.index()).map(|v| v.state.trigger_count()),
-            ProcOwner::Group(g) => groups.get(g.index()).map(|group| {
-                group
-                    .members
-                    .iter()
+            ProcOwner::Group(g) => groups.get(g.index()).map(|_| {
+                voices_in(groups, g)
                     .filter_map(|m| voices.get(m.index()))
                     .fold(0u32, |sum, v| sum.wrapping_add(v.state.trigger_count()))
             }),
@@ -363,10 +362,7 @@ impl Env {
                 }
             }
             (ProcOwner::Group(g), LfoTarget::Voice(_)) => {
-                let Some(group) = groups.get(g.index()) else {
-                    return;
-                };
-                for &m in &group.members {
+                for m in voices_in(groups, g) {
                     if let Some(voice) = voices.get_mut(m.index())
                         && voice_is_running(voice, groups)
                     {
@@ -540,7 +536,7 @@ impl Env {
         recv
     }
 
-    pub(super) fn targets(&self, _v: VoiceId, _group: Option<GroupId>) -> bool {
+    pub(super) fn targets(&self, _v: VoiceId, _inside: impl Fn(GroupId) -> bool) -> bool {
         false
     }
 

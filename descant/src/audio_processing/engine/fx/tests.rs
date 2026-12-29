@@ -322,10 +322,6 @@ fn glide_reaches_target_exactly() {
 
 #[test]
 fn insert_with_room_moves_without_allocating() {
-    fn is_copy<T: Copy>() {}
-    // a slot owns no heap, so moving or dropping one never frees
-    is_copy::<FxSlot>();
-
     let mut chain = FxChain::new();
     assert_eq!(chain.capacity(), 0);
     assert!(

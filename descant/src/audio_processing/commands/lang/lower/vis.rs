@@ -10,7 +10,8 @@ use descant_vis::show::{Dur, Timing};
 pub(super) fn vis_act(word: ActionWord) -> Option<VisAct> {
     Some(match word {
         ActionWord::Start => VisAct::Start,
-        ActionWord::Stop => VisAct::Stop,
+        // (`cut` arrives as `stop`)
+        ActionWord::Stop | ActionWord::Cut => VisAct::Stop,
         ActionWord::Pause => VisAct::Pause,
         ActionWord::Resume => VisAct::Resume,
         _ => return None,

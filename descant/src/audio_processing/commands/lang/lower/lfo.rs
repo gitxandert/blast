@@ -7,7 +7,7 @@ use super::random::{lower_draw, value_text};
 use super::*;
 use crate::audio_processing::commands::procs::lfo::{LfoChange, NewLfo};
 use crate::audio_processing::engine::WaveParam;
-use crate::audio_processing::engine::fx::{own_settings, param_of};
+use crate::audio_processing::engine::fx::{FxType, own_settings, param_of, spec};
 use crate::audio_processing::processes::{Draw, LfoDraws, LfoRate, LfoShape, LfoTarget, RangeOver};
 
 /// The speed an lfo statement asked for: the rate, and the text `state`
@@ -38,7 +38,7 @@ fn shape_of(word: &str) -> LfoShape {
     }
 }
 
-pub(super) fn unit_text(unit: DurUnit) -> &'static str {
+pub(in crate::audio_processing::commands::lang) fn unit_text(unit: DurUnit) -> &'static str {
     match unit {
         DurUnit::Ticks => "b",
         DurUnit::S => "s",
@@ -63,9 +63,10 @@ pub(super) fn periods_of(text: &str) -> Option<f64> {
     text.parse().ok()
 }
 
-/// A random speed written in bare periods (`pick(1, 2)`, `rand(0.5, 2, 0.5)`),
+/// A random speed written in bare periods (`(pick(1, 2) every note)`),
 /// drawn over cycle lengths of `period` ticks each; `None` for any other.
 pub(super) fn random_periods(text: &str, period: u32) -> Option<Draw<f32>> {
+    let text = text.strip_prefix('(')?.strip_suffix(" every note)")?;
     let (word, rest) = text.split_once('(')?;
     let nums: Option<Vec<f64>> = rest
         .strip_suffix(')')?
@@ -78,12 +79,12 @@ pub(super) fn random_periods(text: &str, period: u32) -> Option<Draw<f32>> {
         .collect();
     match (word, ticks.as_slice()) {
         ("pick", v) => Draw::pick(v),
-        ("rand", [a, b]) => Some(Draw::Range {
+        ("roll", [a, b]) => Some(Draw::Range {
             lo: a.min(*b),
             hi: a.max(*b),
             step: None,
         }),
-        ("rand", [a, b, step]) => Some(Draw::Range {
+        ("roll", [a, b, step]) => Some(Draw::Range {
             lo: a.min(*b),
             hi: a.max(*b),
             step: Some(*step),
@@ -95,6 +96,11 @@ pub(super) fn random_periods(text: &str, period: u32) -> Option<Draw<f32>> {
 // the value a restated setting changes to, if it differs from `now`
 fn changed(new: Option<f32>, now: f32) -> Option<f32> {
     new.filter(|v| *v != now)
+}
+
+// a delay's `length` isn't a parameter anything can move
+fn is_length(ty: FxType, setting: &str) -> bool {
+    spec(ty).memory.is_some_and(|m| m.length == Some(setting))
 }
 
 impl CmdProcessor {
@@ -122,6 +128,19 @@ impl CmdProcessor {
             }
         }
         names.join(", ")
+    }
+
+    // whether `text` is `NAME.time` of a delay on `owner`
+    pub(super) fn is_delay_time(&self, owner: ProcOwner, text: Option<&str>) -> bool {
+        let (Some(fx), Some((name, "time"))) =
+            (fx_owner(owner), text.and_then(|t| t.split_once('.')))
+        else {
+            return false;
+        };
+        self.engine_state
+            .fx_list(fx)
+            .iter()
+            .any(|f| f.name == name && param_of(f.kind.ty, "time").is_some())
     }
 
     /// Where `text` (`pan`, `lo.cutoff`) points, on `owner`. `who` is the
@@ -180,9 +199,16 @@ impl CmdProcessor {
                         .with_suggestion(fx_name, names)
                         .into());
                 };
+                if f.space.is_some() && fx::FIXED.contains(setting) {
+                    return Err(wrong_type(at, fx::fixed_text(setting)).into());
+                }
                 let kind = fx_language_kind(f.kind);
                 let settings: Vec<&str> = own_settings(f.kind.ty).iter().map(|s| s.name).collect();
-                match param_of(f.kind.ty, setting) {
+                let settings: Vec<&str> = settings
+                    .into_iter()
+                    .filter(|s| !is_length(f.kind.ty, s))
+                    .collect();
+                match param_of(f.kind.ty, setting).filter(|_| !is_length(f.kind.ty, setting)) {
                     Some(param) => Ok(LfoTarget::Fx {
                         id: f.id,
                         param: param as u8,
@@ -213,7 +239,7 @@ impl CmdProcessor {
         };
         // a step is a difference in the number the lfo holds (hz, or ticks),
         // which a time length isn't
-        if let RandomKind::Rand {
+        if let RandomKind::Roll {
             lo,
             hi,
             step: Some(step),
@@ -230,7 +256,7 @@ impl CmdProcessor {
         {
             return Err(wrong_type(
                 r.span,
-                "a stepped rand on freq is in hz, beats or bare periods, not a time",
+                "a stepped roll on freq is in hz, beats or bare periods, not a time",
             )
             .into());
         }
@@ -242,7 +268,7 @@ impl CmdProcessor {
                 return Err(LangErr::new(
                     Code::WrongType,
                     r.span,
-                    "freq can't mix a rate (hz, ms, …) and a cycle length (periods, b) in one rand/pick",
+                    "freq can't mix a rate (hz, ms, …) and a cycle length (periods, b) in one roll/pick",
                 )
                 .into());
             }
@@ -380,7 +406,7 @@ impl CmdProcessor {
         let checked = check_items(schema(Kind::Lfo), &name.name, &o.items, creating, o.span)?;
 
         // the settings that were written; depth and offset may be
-        // `rand(…)`/`pick(…)` (the text of a random one is kept, for `state`)
+        // `(roll(…) every note)` (the text of a random one is kept, for `state`)
         let plain = |v: &Value| -> Res<f32> {
             Ok(match v {
                 Value::Num(n) => eval_num(n)? as f32,
@@ -388,6 +414,9 @@ impl CmdProcessor {
                 Value::Pitch(n, unit) => {
                     pitch_semitones(eval_num(n)?, *unit).map_or(0.0, |v| v as f32)
                 }
+                // a depth on a delay's time, in ms
+                Value::Duration(n, DurUnit::S) => (eval_num(n)? * 1000.0) as f32,
+                Value::Duration(n, _) => eval_num(n)? as f32,
                 _ => 0.0,
             })
         };
@@ -395,7 +424,9 @@ impl CmdProcessor {
             let Some(c) = checked.setting(s) else {
                 return Ok(None);
             };
-            if !matches!(c.value, Value::Random(_) | Value::Num(_) | Value::Pitch(..)) {
+            if !matches!(c.value, Value::Random(_) | Value::Num(_) | Value::Pitch(..))
+                && !(s == "depth" && matches!(c.value, Value::Duration(..)))
+            {
                 return Ok(None);
             }
             let draw = lower_draw(c.value, &mut |v| plain(v))?;
@@ -430,11 +461,9 @@ impl CmdProcessor {
             let procs = &self.engine_state.procs[&id];
             procs.lfo.as_ref().map(|r| r.target_text.clone())
         });
-        check_depth_unit(
-            &checked,
-            target.as_ref().map(|t| t.1.as_str()),
-            now_text.as_deref(),
-        )?;
+        let aimed = target.as_ref().map(|t| t.1.as_str());
+        let timed_ok = self.is_delay_time(owner, aimed.or(now_text.as_deref()));
+        check_depth_unit(&checked, aimed, now_text.as_deref(), timed_ok)?;
         let speed = match checked.setting("freq") {
             Some(s) => Some(self.lfo_speed(s.value, owner, s.span)?),
             None => None,

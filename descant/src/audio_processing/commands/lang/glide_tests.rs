@@ -214,7 +214,7 @@ fn curve_strength_errors() {
 #[test]
 fn random_timing_over_takes_a_curve() {
     let mut cp = session();
-    let cmds = flat(lok(&mut cp, "v gain=(rand(0.1, 0.9) every 4b over 2b exp)"));
+    let cmds = flat(lok(&mut cp, "v gain=(roll(0.1, 0.9) every 4b over 2b exp)"));
     let rnd = cmds
         .iter()
         .find_map(|c| match c {
@@ -231,12 +231,12 @@ fn random_timing_over_takes_a_curve() {
     });
     assert_eq!(first, Some(Curve::Exp(4.0)));
     // without a curve it is a line, with a strength it is kept
-    let cmds = flat(lok(&mut cp, "v pan=(rand(-1, 1) every 4b over 2b)"));
+    let cmds = flat(lok(&mut cp, "v pan=(roll(-1, 1) every 4b over 2b)"));
     assert!(
         cmds.iter()
             .any(|c| matches!(c, Command::Rnd(a) if a.curve == Curve::Lin))
     );
-    let cmds = flat(lok(&mut cp, "v pan=(rand(-1, 1) every 4b over 2b out(2))"));
+    let cmds = flat(lok(&mut cp, "v pan=(roll(-1, 1) every 4b over 2b out(2))"));
     assert!(
         cmds.iter()
             .any(|c| matches!(c, Command::Rnd(a) if a.curve == Curve::Out(2.0)))
@@ -244,16 +244,16 @@ fn random_timing_over_takes_a_curve() {
     // state prints it back, and a new curve is a change
     let text = cp.state(None).unwrap();
     assert!(
-        text.contains("pan=(rand(-1, 1) every 4b over 2b out(2))"),
+        text.contains("pan=(roll(-1, 1) every 4b over 2b out(2))"),
         "{text}"
     );
-    let cmds = flat(lok(&mut cp, "v pan=(rand(-1, 1) every 4b over 2b in)"));
+    let cmds = flat(lok(&mut cp, "v pan=(roll(-1, 1) every 4b over 2b in)"));
     assert!(cmds.iter().any(|c| matches!(c, Command::Rnd(_))));
     // a bad curve in it is the same error
-    let e = &lerr(&mut cp, "v pan=(rand(-1, 1) every 4b over 2b sine(2))")[0];
+    let e = &lerr(&mut cp, "v pan=(roll(-1, 1) every 4b over 2b sine(2))")[0];
     assert_eq!(e.code, Code::WrongType);
     // `every` after `over` is still the old error
-    let e = &lerr(&mut cp, "v pan=(rand(-1, 1) over 1b every 1b)")[0];
+    let e = &lerr(&mut cp, "v pan=(roll(-1, 1) every note over 1b every 1b)")[0];
     assert_eq!(e.code, Code::Unexpected);
 }
 
@@ -383,11 +383,11 @@ fn inside(draws: &[(f32, f32)], from: (f32, f32), to: (f32, f32)) {
 
 #[test]
 fn range_glide_draws_inside_the_moving_ends() {
-    let (mut cp, mut c) = playing(&["v gain=(rand(0.1, 0.2) every 1b)"]);
+    let (mut cp, mut c) = playing(&["v gain=(roll(0.1, 0.2) every 1b)"]);
     run(
         &mut cp,
         &mut c,
-        "v gain=(rand(0.7, 0.8) every 1b) over 1000f",
+        "v gain=(roll(0.7, 0.8) every 1b) over 1000f",
     );
     let draws = per_tick(&mut c, &cp, 14);
     inside(&draws, (0.1, 0.2), (0.7, 0.8));
@@ -396,10 +396,14 @@ fn range_glide_draws_inside_the_moving_ends() {
 
 #[test]
 fn restating_with_over_draws_nothing() {
-    let (mut cp, mut c) = playing(&["v gain=rand(0.1, 0.2)"]);
+    let (mut cp, mut c) = playing(&["v gain=(roll(0.1, 0.2) every note)"]);
     render(&mut c, 1, 20);
     let was = gain(&c, &cp);
-    run(&mut cp, &mut c, "v gain=rand(0.7, 0.8) over 1000f");
+    run(
+        &mut cp,
+        &mut c,
+        "v gain=(roll(0.7, 0.8) every note) over 1000f",
+    );
     render(&mut c, 1, 30);
     assert_eq!(gain(&c, &cp), was, "the line itself draws nothing");
     // the next hit does
@@ -407,7 +411,11 @@ fn restating_with_over_draws_nothing() {
     assert_ne!(gain(&c, &cp), was);
     // the same from a plain value
     let (mut cp, mut c) = playing(&["v gain=0.4"]);
-    run(&mut cp, &mut c, "v gain=rand(0.7, 0.8) over 1000f");
+    run(
+        &mut cp,
+        &mut c,
+        "v gain=(roll(0.7, 0.8) every note) over 1000f",
+    );
     render(&mut c, 1, 30);
     assert_eq!(gain(&c, &cp), 0.4);
 }
@@ -415,10 +423,18 @@ fn restating_with_over_draws_nothing() {
 #[test]
 fn range_glide_on_a_stopped_voice_lands_and_draws() {
     let (mut cp, mut c) = rig(&["voice v from \"dc\" on 100f"]);
-    run(&mut cp, &mut c, "v gain=rand(0.2, 0.3) over 1000f");
+    run(
+        &mut cp,
+        &mut c,
+        "v gain=(roll(0.2, 0.3) every note) over 1000f",
+    );
     within(gain(&c, &cp), 0.2, 0.3, "landed");
     // and again, from a random value
-    run(&mut cp, &mut c, "v gain=rand(0.6, 0.7) over 1000f");
+    run(
+        &mut cp,
+        &mut c,
+        "v gain=(roll(0.6, 0.7) every note) over 1000f",
+    );
     within(gain(&c, &cp), 0.6, 0.7, "landed again");
     run(&mut cp, &mut c, "start v");
     let out = render(&mut c, 1, 50);
@@ -427,7 +443,7 @@ fn range_glide_on_a_stopped_voice_lands_and_draws() {
     run(
         &mut cp,
         &mut c,
-        "voice u from \"dc\" on 100f gain=rand(0.1, 0.2) over 4b",
+        "voice u from \"dc\" on 100f gain=(roll(0.1, 0.2) every note) over 4b",
     );
     within(
         base(&c, &cp, "u", VoiceParam::Gain),
@@ -443,7 +459,7 @@ fn range_glide_from_a_fixed_value_opens_out() {
     run(
         &mut cp,
         &mut c,
-        "v gain=(rand(0.1, 0.9) every 1b) over 1000f",
+        "v gain=(roll(0.1, 0.9) every 1b) over 1000f",
     );
     inside(&per_tick(&mut c, &cp, 10), (0.5, 0.5), (0.1, 0.9));
     // a plain glide on it stops where it is
@@ -454,7 +470,7 @@ fn range_glide_from_a_fixed_value_opens_out() {
     run(
         &mut cp,
         &mut c,
-        "v gain=(rand(0.1, 0.2) every 1b) over 1000f",
+        "v gain=(roll(0.1, 0.2) every 1b) over 1000f",
     );
     render(&mut c, 1, 5);
     within(gain(&c, &cp), now, now, "the plain glide stopped");
@@ -467,7 +483,7 @@ fn range_glide_from_a_pick() {
     run(
         &mut cp,
         &mut c,
-        "v gain=(rand(0.8, 0.9) every 1b) over 1000f",
+        "v gain=(roll(0.8, 0.9) every 1b) over 1000f",
     );
     inside(&per_tick(&mut c, &cp, 10), (0.2, 0.6), (0.8, 0.9));
 }
@@ -476,39 +492,42 @@ fn range_glide_from_a_pick() {
 fn range_glide_from_hold_retrigger_is_refused() {
     let mut cp = session();
     lok(&mut cp, "v { env a decay=4f }");
-    for line in ["v.a hold=rand(1b, 2b) over 4b", "v.a hold=1b over 4b"] {
+    for line in [
+        "v.a hold=(roll(1b, 2b) every note) over 4b",
+        "v.a hold=1b over 4b",
+    ] {
         let e = &lerr(&mut cp, line)[0];
         assert_eq!(e.code, Code::WrongType, "{line}");
         assert_eq!(e.suggestion.as_deref(), Some("set a hold length first"));
     }
     lok(&mut cp, "v.a hold=1b");
-    lok(&mut cp, "v.a hold=rand(1b, 2b) over 4b");
+    lok(&mut cp, "v.a hold=(roll(1b, 2b) every note) over 4b");
 }
 
 #[test]
 fn range_glide_during_a_range_glide_starts_where_it_is() {
-    let (mut cp, mut c) = playing(&["v gain=(rand(0.0, 0.1) every 1b)"]);
+    let (mut cp, mut c) = playing(&["v gain=(roll(0.0, 0.1) every 1b)"]);
     run(
         &mut cp,
         &mut c,
-        "v gain=(rand(0.8, 0.9) every 1b) over 1000f",
+        "v gain=(roll(0.8, 0.9) every 1b) over 1000f",
     );
     render(&mut c, 1, 500);
     run(
         &mut cp,
         &mut c,
-        "v gain=(rand(0.0, 0.1) every 1b) over 1000f",
+        "v gain=(roll(0.0, 0.1) every 1b) over 1000f",
     );
     inside(&per_tick(&mut c, &cp, 10), (0.4, 0.5), (0.0, 0.1));
 }
 
 #[test]
 fn same_step_stays_on_the_grid() {
-    let (mut cp, mut c) = playing(&["v gain=(rand(0.0, 0.2, 0.1) every 1b)"]);
+    let (mut cp, mut c) = playing(&["v gain=(roll(0.0, 0.2, 0.1) every 1b)"]);
     run(
         &mut cp,
         &mut c,
-        "v gain=(rand(0.6, 1.0, 0.1) every 1b) over 1000f",
+        "v gain=(roll(0.6, 1.0, 0.1) every 1b) over 1000f",
     );
     for (at, x) in per_tick(&mut c, &cp, 12) {
         let k = (x - 0.6) / 0.1;
@@ -518,11 +537,11 @@ fn same_step_stays_on_the_grid() {
 
 #[test]
 fn every_and_inner_over_change_at_once() {
-    let (mut cp, mut c) = playing(&["v gain=(rand(0.1, 0.2) every 1b)"]);
+    let (mut cp, mut c) = playing(&["v gain=(roll(0.1, 0.2) every 1b)"]);
     run(
         &mut cp,
         &mut c,
-        "v gain=(rand(0.5, 0.6) every 2b over 50f) over 100000f",
+        "v gain=(roll(0.5, 0.6) every 2b over 50f) over 100000f",
     );
     render(&mut c, 1, 1);
     let spec = c
@@ -552,11 +571,15 @@ fn env_setting_range_glides_at_triggers() {
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
         "v { seq s 1 2 3 4 }",
-        "v { env a sustain=rand(0.1, 0.2) }",
+        "v { env a sustain=(roll(0.1, 0.2) every note) }",
         "start v",
     ]);
     render(&mut c, 1, 10);
-    run(&mut cp, &mut c, "v.a sustain=rand(0.8, 0.9) over 1000f");
+    run(
+        &mut cp,
+        &mut c,
+        "v.a sustain=(roll(0.8, 0.9) every note) over 1000f",
+    );
     // the source is 0.5 and the env's level is the sustain it drew
     for (at, x) in levels(&mut c, 14) {
         let t: f32 = (at / 1000.0).min(1.0);
@@ -589,11 +612,15 @@ fn lfo_setting_range_glides_at_cycles() {
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
         "v gain=0.5",
-        "v { lfo wob to=gain shape=square depth=rand(0.0, 0.1) }",
+        "v { lfo wob to=gain shape=square depth=(roll(0.0, 0.1) every note) }",
         "start v",
     ]);
     render(&mut c, 1, 10);
-    run(&mut cp, &mut c, "v.wob depth=rand(0.4, 0.5) over 4000f");
+    run(
+        &mut cp,
+        &mut c,
+        "v.wob depth=(roll(0.4, 0.5) every note) over 4000f",
+    );
     render(&mut c, 1, 390);
     for k in 1..=12 {
         let out = render(&mut c, 1, 400);
@@ -625,7 +652,7 @@ fn then_waits_for_a_range_glide() {
     run(
         &mut cp,
         &mut c,
-        "v gain=rand(0.2, 0.3) over 1000f then w gain=1",
+        "v gain=(roll(0.2, 0.3) every note) over 1000f then w gain=1",
     );
     render(&mut c, 1, 990);
     assert_eq!(base(&c, &cp, "w", VoiceParam::Gain), 0.1);
@@ -636,7 +663,7 @@ fn then_waits_for_a_range_glide() {
     run(
         &mut cp,
         &mut c,
-        "v gain=rand(0.2, 0.3) over 1000f then w gain=0.3",
+        "v gain=(roll(0.2, 0.3) every note) over 1000f then w gain=0.3",
     );
     render(&mut c, 1, 2);
     assert_eq!(base(&c, &cp, "w", VoiceParam::Gain), 0.3);
@@ -663,9 +690,9 @@ fn chain(setup: &[&str], line: &str, after: &[&str]) -> (Vec<String>, bool) {
     (texts, ran)
 }
 
-const RANGE: &str = "v gain=rand(0.2, 0.3) over 1000f";
-const ENV: &str = "v.a attack=rand(1f, 4f) over 1000f";
-const LFO: &str = "v.wob depth=rand(0.2, 0.3) over 1000f";
+const RANGE: &str = "v gain=(roll(0.2, 0.3) every note) over 1000f";
+const ENV: &str = "v.a attack=(roll(1f, 4f) every note) over 1000f";
+const LFO: &str = "v.wob depth=(roll(0.2, 0.3) every note) over 1000f";
 const SEQ: &str = "v.s chance=50 over 1000f";
 const PROCS: &[&str] = &[
     "v { env a attack=2f decay=2f to=pan depth=0.1 }",
@@ -678,7 +705,7 @@ fn thenif_survives_rolls() {
         let (warned, ran) = chain(PROCS, line, &[]);
         assert!(ran && warned.is_empty(), "{line}: {warned:?}");
     }
-    let every = "v gain=(rand(0.2, 0.3) every 1b over 20f) over 1000f";
+    let every = "v gain=(roll(0.2, 0.3) every 1b over 20f) over 1000f";
     let (warned, ran) = chain(&[], every, &[]);
     assert!(ran && warned.is_empty(), "{warned:?}");
 }
@@ -699,10 +726,10 @@ fn cut(setup: &[&str], line: &str, after: &str, what: &str) {
 fn thenif_sees_a_range_glide_replaced() {
     // another range, a plain value, a plain glide, a rand without over
     for after in [
-        "v gain=rand(0.5, 0.6) over 100f",
+        "v gain=(roll(0.5, 0.6) every note) over 100f",
         "v gain=0.5",
         "v gain=0.5 over 100f",
-        "v gain=rand(0.5, 0.6)",
+        "v gain=(roll(0.5, 0.6) every note)",
     ] {
         cut(&[], RANGE, after, "v.gain");
     }
@@ -715,7 +742,7 @@ fn w105_names_the_setting() {
     cut(PROCS, SEQ, "v.s chance=70", "v.s.chance");
     cut(
         &["v { filter lo }"],
-        "v.lo cutoff=rand(800, 3000) over 1000f",
+        "v.lo cutoff=(roll(800, 3000) every note) over 1000f",
         "v.lo cutoff=500",
         "v.lo.cutoff",
     );
@@ -742,14 +769,18 @@ fn thenif_on_a_removed_owner_is_silent() {
 
 #[test]
 fn a_new_period_lands_an_lfo_freq_range_glide() {
-    let (mut cp, mut c) = playing(&["v { lfo wob to=pan depth=1 freq=rand(1, 2) }"]);
+    let (mut cp, mut c) = playing(&["v { lfo wob to=pan depth=1 freq=(roll(1, 2) every note) }"]);
     let gliding = |c: &Conductor| {
         c.procs.iter().any(|(_, s)| match &s.process {
             Process::Lfo(l) => l.freq_gliding(),
             _ => false,
         })
     };
-    run(&mut cp, &mut c, "v.wob freq=rand(3, 4) over 100000f");
+    run(
+        &mut cp,
+        &mut c,
+        "v.wob freq=(roll(3, 4) every note) over 100000f",
+    );
     render(&mut c, 1, 100);
     assert!(gliding(&c));
     run(&mut cp, &mut c, "v in 8");
@@ -763,25 +794,28 @@ fn pick_over_is_refused() {
     lok(&mut cp, "v { lfo wob to=pan depth=0.1 }");
     lok(&mut cp, "v { env a decay=4f }");
     for line in [
-        "v gain=pick(0.2, 0.3) over 1b",
+        "v gain=(pick(0.2, 0.3) every note) over 1b",
         "v gain=(pick(0.2, 0.3) every 1b) over 1b",
-        "v.wob depth=pick(0.2, 0.3) over 1b",
-        "v.a decay=pick(1b, 2b) over 1b",
+        "v.wob depth=(pick(0.2, 0.3) every note) over 1b",
+        "v.a decay=(pick(1b, 2b) every note) over 1b",
     ] {
         let e = &lerr(&mut cp, line)[0];
         assert_eq!(e.code, Code::WrongType, "{line}");
-        assert_eq!(e.suggestion.as_deref(), Some("only rand ranges glide"));
+        assert_eq!(
+            e.suggestion.as_deref(),
+            Some("only the range of a roll glides")
+        );
     }
 }
 
 #[test]
 fn waiting_line_cant_retarget() {
     let mut cp = session();
-    lok(&mut cp, "v gain=rand(0.2, 0.3)");
+    lok(&mut cp, "v gain=(roll(0.2, 0.3) every note)");
     for line in [
-        "v gain=rand(0.5, 0.6) over 1b at 4",
-        "v gain=rand(0.5, 0.6) over 1b after 4",
-        "v pan=1 over 1b then v gain=rand(0.5, 0.6) over 1b",
+        "v gain=(roll(0.5, 0.6) every note) over 1b at 4",
+        "v gain=(roll(0.5, 0.6) every note) over 1b after 4",
+        "v pan=1 over 1b then v gain=(roll(0.5, 0.6) every note) over 1b",
     ] {
         assert_eq!(lerr(&mut cp, line)[0].code, Code::CannotWait, "{line}");
     }
@@ -789,13 +823,20 @@ fn waiting_line_cant_retarget() {
 
 #[test]
 fn state_prints_the_new_range_and_restating_changes_nothing() {
-    let (mut cp, mut c) = playing(&["v gain=rand(0.1, 0.2)"]);
-    run(&mut cp, &mut c, "v gain=rand(0.7, 0.8) over 1000f log");
+    let (mut cp, mut c) = playing(&["v gain=(roll(0.1, 0.2) every note)"]);
+    run(
+        &mut cp,
+        &mut c,
+        "v gain=(roll(0.7, 0.8) every note) over 1000f log",
+    );
     let state = cp.state(None).unwrap();
-    assert!(state.contains("gain=rand(0.7, 0.8)"), "{state}");
+    assert!(
+        state.contains("gain=(roll(0.7, 0.8) every note)"),
+        "{state}"
+    );
     assert!(!state.contains("over 1000f"), "{state}");
     assert!(matches!(
-        cp.parse("v gain=rand(0.7, 0.8) over 1000f log"),
+        cp.parse("v gain=(roll(0.7, 0.8) every note) over 1000f log"),
         Ok(Parsed::Local(_))
     ));
 }
@@ -808,12 +849,12 @@ fn fx_and_group_range_glides_start_from_the_value_now() {
     run(
         &mut cp,
         &mut c,
-        "v.lo cutoff=(rand(1000, 1100) every 100f) over 1000f",
+        "v.lo cutoff=(roll(1000, 1100) every 100f) over 1000f",
     );
     run(
         &mut cp,
         &mut c,
-        "g gain=(rand(0.1, 0.2) every 100f) over 1000f",
+        "g gain=(roll(0.1, 0.2) every 100f) over 1000f",
     );
     render(&mut c, 1, 5);
     assert_eq!((cutoff(&c), group(&c)), (400.0, 1.0));
@@ -832,7 +873,7 @@ fn removing_the_owner_drops_a_thenif_on_its_range_glide() {
     run(
         &mut cp,
         &mut c,
-        "v gain=rand(0.2, 0.4) over 1000f thenif w gain=0.3",
+        "v gain=(roll(0.2, 0.4) every note) over 1000f thenif w gain=0.3",
     );
     assert_eq!(c.schedule.waiting(), 1);
     // the mirror warns (W103) as it takes the removal
@@ -872,9 +913,9 @@ fn a_range_with_an_inner_over_lands_on_a_stopped_owner() {
     ];
     for (setup, what) in cases {
         // a random value made with `over`, and one retargeted
-        for first in ["300", "(rand(300, 310) every 400b)"] {
+        for first in ["300", "(roll(300, 310) every 400b)"] {
             let set = format!("{what}={first}");
-            let range = format!("{what}=(rand(5000, 6000) every 400b over 1000f) over 2000f");
+            let range = format!("{what}=(roll(5000, 6000) every 400b over 1000f) over 2000f");
             let mut lines = setup.to_vec();
             lines.extend([set.as_str(), range.as_str()]);
             let got = bases(&lines);
@@ -919,7 +960,11 @@ fn a_depth_drawn_off_gains_scale_is_clamped() {
     ]);
     render(&mut c, 1, 10);
     // while the range is narrow, no grid value lies inside: -0.2 is nearest
-    run(&mut cp, &mut c, "v.a depth=rand(0.4, 1, 0.6) over 5000f");
+    run(
+        &mut cp,
+        &mut c,
+        "v.a depth=(roll(0.4, 1, 0.6) every note) over 5000f",
+    );
     for x in render(&mut c, 1, 1000) {
         assert!(x.abs() <= 0.5001, "{x}");
     }
@@ -931,7 +976,7 @@ fn a_range_never_takes_a_groups_gain_below_zero() {
     run(
         &mut cp,
         &mut c,
-        "g gain=(rand(0.4, 1, 0.6) every 100f) over 5000f",
+        "g gain=(roll(0.4, 1, 0.6) every 100f) over 5000f",
     );
     for _ in 0..20 {
         render(&mut c, 1, 100);
@@ -946,17 +991,125 @@ fn a_range_glide_ended_on_its_own_line_is_not_watched() {
     let plain = chain(&[], "v gain=1 over 1000f and v gain=0.5", &[]);
     assert_eq!(plain, (vec![], true));
     for line in [
-        "v gain=rand(0.2, 0.3) over 1000f and v gain=0.5",
-        "v gain=rand(0.2, 0.3) over 1000f and v gain=rand(0.6, 0.7)",
+        "v gain=(roll(0.2, 0.3) every note) over 1000f and v gain=0.5",
+        "v gain=(roll(0.2, 0.3) every note) over 1000f and v gain=(roll(0.6, 0.7) every note)",
     ] {
-        for after in [&[][..], &["v pan=rand(0, 0.1)"][..]] {
+        for after in [&[][..], &["v pan=(roll(0, 0.1) every note)"][..]] {
             assert_eq!(chain(&[], line, after), plain, "{line} {after:?}");
         }
     }
     // ended and started again: the later one is watched
-    let again =
-        "v gain=rand(0.2, 0.3) over 1000f and v gain=0.5 and v gain=rand(0.6, 0.7) over 1000f";
+    let again = "v gain=(roll(0.2, 0.3) every note) over 1000f and v gain=0.5 and v gain=(roll(0.6, 0.7) every note) over 1000f";
     let (warns, ran) = chain(&[], again, &["v gain=1"]);
     assert!(!ran && warns.len() == 1, "{warns:?}");
     assert!(warns[0].contains("v.gain"), "{warns:?}");
+}
+
+// ---- NAMES: one glide for several names ----
+
+// `playing`, with a third voice `x`
+const THIRD: &[&str] = &["voice x from \"dc\" on 100f", "start x"];
+
+#[test]
+fn several_names_glide_together() {
+    let (mut cp, mut c) = playing(THIRD);
+    let gains = |c: &Conductor, cp: &CmdProcessor| {
+        ["v", "w", "x"].map(|n| base(c, cp, n, VoiceParam::Gain))
+    };
+    assert_eq!(gains(&c, &cp), [1.0, 0.1, 1.0]);
+    run(&mut cp, &mut c, "v w gain=0 over 10b");
+    render(&mut c, 1, 500);
+    let [v, w, x] = gains(&c, &cp);
+    within(v, 0.49, 0.51, "v halfway");
+    within(w, 0.049, 0.051, "w halfway");
+    assert_eq!(x, 1.0);
+    render(&mut c, 1, 510);
+    assert_eq!(gains(&c, &cp), [0.0, 0.0, 1.0]);
+
+    // a wrong second name: the first one is left alone too
+    assert!(cp.parse("v nope gain=0.7").is_err());
+    render(&mut c, 1, 200);
+    assert_eq!(gains(&c, &cp), [0.0, 0.0, 1.0]);
+    // and the mirror didn't take it: the same value is still a change
+    run(&mut cp, &mut c, "v w gain=0.7");
+    render(&mut c, 1, 10);
+    assert_eq!(gains(&c, &cp), [0.7, 0.7, 1.0]);
+}
+
+#[test]
+fn thenif_after_several_names_sees_a_cut_of_either() {
+    // (what is typed halfway, the glide W105 names)
+    for (after, what) in [
+        (None, None),
+        (Some("v gain=0.5"), Some("v.gain")),
+        (Some("w gain=0.5"), Some("w.gain")),
+        (Some("x pan=0.5"), None),
+    ] {
+        let (mut cp, mut c) = playing(THIRD);
+        let mut rx = rx(&mut c);
+        run(&mut cp, &mut c, "v w gain=0 over 1000f thenif x gain=0.3");
+        render(&mut c, 1, 500);
+        if let Some(line) = after {
+            run(&mut cp, &mut c, line);
+        }
+        assert_eq!(base(&c, &cp, "x", VoiceParam::Gain), 1.0, "{after:?}");
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            render(&mut c, 1, 100);
+            texts.extend(printed(&mut cp, &mut rx));
+        }
+        texts.retain(|t| t.contains("W105"));
+        let ran = base(&c, &cp, "x", VoiceParam::Gain) == 0.3;
+        assert_eq!(ran, what.is_none(), "{after:?}");
+        match what {
+            Some(what) => {
+                assert_eq!(texts.len(), 1, "{after:?}: {texts:?}");
+                assert!(
+                    texts[0].contains(&format!("the glide on {what} was cut short")),
+                    "{}",
+                    texts[0]
+                );
+            }
+            None => assert!(texts.is_empty(), "{after:?}: {texts:?}"),
+        }
+    }
+}
+
+#[test]
+fn each_of_several_names_draws_its_own_value() {
+    // the same seed, so the written-out line draws the same two values
+    let drawn = |line: &str| {
+        let (mut cp, mut c) = playing(&["w { seq s 1 2 3 4 }"]);
+        run(&mut cp, &mut c, line);
+        render(&mut c, 1, 200);
+        ["v", "w"].map(|n| base(&c, &cp, n, VoiceParam::Gain))
+    };
+    let both = drawn("v w gain=(roll(0.2, 0.9) every note)");
+    assert_eq!(
+        both,
+        drawn("v gain=(roll(0.2, 0.9) every note) and w gain=(roll(0.2, 0.9) every note)")
+    );
+    assert_ne!(both[0], both[1]);
+    for g in both {
+        within(g, 0.2, 0.9, "a draw");
+    }
+}
+
+#[test]
+fn removing_one_of_several_names_does_what_it_does_to_the_and_form() {
+    // an `after` line goes as a whole; after a `then` only the statement
+    // that names what is gone does
+    for (wait, line, w) in [("", " after 5 by d", 0.1), ("wait 5b by d then ", "", 0.3)] {
+        for set in ["v w gain=0.3", "v gain=0.3 and w gain=0.3"] {
+            let line = format!("{wait}{set}{line}");
+            let (mut cp, mut c) = playing(&["clock d 100f", "start d"]);
+            run(&mut cp, &mut c, &line);
+            render(&mut c, 1, 100);
+            run(&mut cp, &mut c, "remove v");
+            assert_eq!(base(&c, &cp, "w", VoiceParam::Gain), 0.1, "{line}");
+            render(&mut c, 1, 600);
+            assert_eq!(base(&c, &cp, "w", VoiceParam::Gain), w, "{line}");
+            assert_eq!(c.schedule.waiting(), 0, "{line}");
+        }
+    }
 }

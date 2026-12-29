@@ -31,8 +31,8 @@ use super::super::ast::Join;
 
 /// A part of a chain after its statements were lowered.
 pub(super) enum Lowered {
-    /// The commands of each statement.
-    Stmts(Vec<Vec<Command>>),
+    /// The commands of each statement, and how many filed ones they are.
+    Stmts(Vec<(Vec<Command>, u64)>),
     /// Does nothing; done after `ticks` of `tempo`.
     Wait { tempo: TempoId, ticks: f64 },
 }
@@ -108,7 +108,7 @@ impl Chain {
                         crate::audio_processing::commands::MarkGlidesArgs {},
                     ));
                 }
-                out.extend(each.into_iter().flatten());
+                out.extend(each.into_iter().flat_map(|(cmds, _)| cmds));
                 if more {
                     out.extend(self.follow(i + 1, Timing::Glides));
                 }
@@ -161,9 +161,8 @@ impl Chain {
                 0,
             ));
         }
-        for cmds in each.into_iter().filter(|c| !c.is_empty()) {
-            // (each statement with commands was filed, if this part waits)
-            out.push(Self::entry(timing, cmds, 1));
+        for (cmds, filed) in each.into_iter().filter(|(c, _)| !c.is_empty()) {
+            out.push(Self::entry(timing, cmds, filed));
         }
         if more {
             let rest = self.follow(i + 1, Timing::Glides);
@@ -236,6 +235,7 @@ fn random_ids(cmd: &Command, out: &mut Vec<AnyId>) {
     match cmd {
         Command::Rnd(a) => out.push(AnyId::Proc(a.proc)),
         Command::RndEdit(a) => out.push(AnyId::Proc(a.id)),
+        Command::RndDraw(a) => out.push(AnyId::Proc(a.id)),
         Command::Batch(a) => a.cmds.iter().for_each(|c| random_ids(c, out)),
         _ => {}
     }
@@ -259,6 +259,7 @@ fn acted_clocks(cmd: &Command, out: &mut Vec<TempoId>) {
         Command::Pause(a) => a.target,
         Command::Resume(a) => a.target,
         Command::Stop(a) => a.target,
+        Command::Cut(a) => a.target,
         Command::Batch(a) => return a.cmds.iter().for_each(|c| acted_clocks(c, out)),
         _ => return,
     };

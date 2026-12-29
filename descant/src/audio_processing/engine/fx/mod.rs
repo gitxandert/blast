@@ -8,13 +8,20 @@
 //! only knows the registry.
 
 pub mod kinds;
+pub mod space;
 
-pub use kinds::{FxMem, FxType, defaults, from_word, own_settings, param_of, ref_settings, spec};
+use std::sync::Arc;
+
+use crate::audio_processing::engine::buffer::NoMemory;
+pub use kinds::{
+    FxMem, FxType, defaults, from_word, own_count, own_settings, param_of, ref_settings, spec,
+};
 
 use crate::audio_processing::dsc_time::sample_rate;
 use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::param::Param;
 use crate::audio_processing::engine::voice::{MAX_VOICE_CHANNELS, ModOp, ModSlot};
+use space::{Convolver, Kernel};
 
 /// Parameters per effect: the most settings an effect has besides `type`
 /// (its own, then mix and gain).
@@ -43,6 +50,30 @@ pub fn key_index(r: KeyRef, pre: bool, voices: usize, total: usize) -> Option<us
     (index < half).then(|| index + if pre { half } else { 0 })
 }
 
+/// A setting of an effect that is a word, not a parameter, held by its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FxFlag {
+    /// `pingpong=`.
+    PingPong,
+    /// The `time` setting is in beats, not milliseconds.
+    Beats,
+}
+
+// what a time in beats is clamped to: anything above 0
+const BEATS_RANGE: (f32, f32) = (1e-6, 1e9);
+
+/// An effect's memory for `samples` samples, zeroed; its pages are written
+/// here, so belongs on the command thread.
+pub fn alloc_line(samples: usize) -> Result<Box<[f32]>, NoMemory> {
+    let bytes = (samples as u128) * 4;
+    let mut line = Vec::new();
+    line.try_reserve_exact(samples)
+        .map_err(|_| NoMemory { bytes })?;
+    // `black_box` keeps this from becoming untouched zero pages
+    line.resize_with(samples, || std::hint::black_box(0.0));
+    Ok(line.into_boxed_slice())
+}
+
 /// What an effect may read besides its own frame: the sample rate, and the
 /// previous frame's mono key of every voice and group (the conductor's
 /// `keys`). `FxSlot` narrows `key` to the slot's own `sidechain`.
@@ -52,6 +83,12 @@ pub struct FxCtx<'a> {
     keys: &'a [f32],
     voices: usize,
     key: Option<usize>,
+    /// Frames per beat of the owner's clock, as it is on this frame.
+    pub frames_per_beat: f32,
+    // the slot's own flags, and what modulation adds to its time (ms)
+    pub beats: bool,
+    pub pingpong: bool,
+    pub time_mod: f32,
 }
 
 impl<'a> FxCtx<'a> {
@@ -63,6 +100,18 @@ impl<'a> FxCtx<'a> {
             keys,
             voices,
             key: None,
+            frames_per_beat: sr * 0.5,
+            beats: false,
+            pingpong: false,
+            time_mod: 0.0,
+        }
+    }
+
+    /// The same, on a clock whose beat is `frames` long (if it is one).
+    pub(crate) fn at_beat(self, frames: Option<f32>) -> Self {
+        Self {
+            frames_per_beat: frames.unwrap_or(self.frames_per_beat),
+            ..self
         }
     }
 
@@ -102,7 +151,7 @@ impl FxKind {
 
 /// One effect: kind, parameters with their glides, its memory, its own
 /// modulation bank (cleared each frame), and its bypass state.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct FxSlot {
     id: u16,
     kind: FxKind,
@@ -122,16 +171,32 @@ pub struct FxSlot {
     // each parameter's clamp range, and (as bits) which ones move in octaves
     ranges: [(f32, f32); FX_PARAMS],
     octaves: u8,
+    // long memory (a delay's), made on the command thread
+    line: Option<Box<[f32]>>,
+    // a reverb made from a recording: it runs instead of the effect
+    space: Option<Box<Convolver>>,
+    // the modulation of the last frame the owner ran, for when it rings
+    held: [ModSlot; FX_PARAMS],
+    // the parameter that may be in beats, or `FX_PARAMS` for none
+    time: u8,
+    beats: bool,
+    pingpong: bool,
 }
 
 impl FxSlot {
     fn new(id: u16, kind: FxKind, values: [f32; FX_PARAMS]) -> Self {
         let own = own_settings(kind.ty);
-        let n = own.len() - 2;
+        let n = own_count(kind.ty);
         let mut ranges = [(0.0, 1.0); FX_PARAMS];
         let mut octaves = 0u8;
+        let mut time = FX_PARAMS;
         for (i, s) in own.iter().enumerate() {
             ranges[i] = kinds::range_of(s);
+            if s.beats {
+                // a new effect's time is in beats
+                time = i;
+                ranges[i] = BEATS_RANGE;
+            }
             if spec(kind.ty).octaves.contains(&s.name) {
                 octaves |= 1 << i;
             }
@@ -150,6 +215,12 @@ impl FxSlot {
             gain: n as u8 + 1,
             ranges,
             octaves,
+            line: None,
+            space: None,
+            held: [ModSlot::IDENTITY; FX_PARAMS],
+            time: time as u8,
+            beats: time < FX_PARAMS,
+            pingpong: false,
         };
         slot.load(values);
         slot
@@ -179,11 +250,38 @@ impl FxSlot {
 
     fn clear_state(&mut self) {
         self.mem = FxMem::new(self.kind.ty);
+        if let Some(space) = &mut self.space {
+            space.clear();
+        }
+    }
+
+    // whether its long memory holds a sound, heard or not
+    fn holds(&self) -> bool {
+        match &self.space {
+            Some(space) => space.ringing(),
+            None => self.line.is_some() && self.mem.ringing(),
+        }
+    }
+
+    // how many parameters it has
+    fn count(&self) -> usize {
+        usize::from(self.n) + if spec(self.kind.ty).bare { 0 } else { 2 }
+    }
+
+    // whether its memory still has something to say (a bypassed one is
+    // silent whatever it holds)
+    fn rings(&self) -> bool {
+        !self.bypass && self.holds()
     }
 
     /// Runs the effect over one frame in place: the effect makes the wet
     /// frame, the chain blends it with the dry one and applies the gain.
     fn run(&mut self, frame: &mut [f32], ctx: &FxCtx) {
+        // a send only works out its level
+        if self.kind.ty == FxType::Send {
+            let level = self.effective(0);
+            return self.mem.run(0, &[level], &mut [], ctx);
+        }
         let mix = self.effective(usize::from(self.mix));
         let gain = self.effective(usize::from(self.gain));
         let mut dry = [0.0; MAX_VOICE_CHANNELS];
@@ -194,13 +292,36 @@ impl FxSlot {
         for (i, v) in p[..n].iter_mut().enumerate() {
             *v = self.effective(i);
         }
+        // a time is modulated in ms after the effect's smoothing, so it
+        // gets the two apart
+        let mut time_mod = 0.0;
+        let time = usize::from(self.time);
+        if time < n {
+            p[time] = self.params[time].base;
+            time_mod = self.mods[time].add;
+        }
         // the key this slot names; a reference outside the table is silence
         let key = match self.refs[0] {
             KeyRef::None => None,
             r => Some(key_index(r, self.pre, ctx.voices, ctx.keys.len()).unwrap_or(usize::MAX)),
         };
-        let ctx = FxCtx { key, ..*ctx };
-        self.mem.run(self.kind.variant, &p[..n], frame, &ctx);
+        let ctx = FxCtx {
+            key,
+            beats: self.beats,
+            pingpong: self.pingpong,
+            time_mod,
+            ..*ctx
+        };
+        match (&mut self.space, &mut self.line) {
+            // (`tone` and `pre`, by their places among the reverb's settings)
+            (Some(space), _) => space.run(p[2], p[4], frame, &ctx),
+            (_, Some(line)) => self
+                .mem
+                .run_line(self.kind.variant, &p[..n], frame, &ctx, line),
+            _ => self
+                .mem
+                .run_line(self.kind.variant, &p[..n], frame, &ctx, &mut []),
+        }
         for (s, d) in frame.iter_mut().zip(dry) {
             *s = gain * ((1.0 - mix) * d + mix * *s);
         }
@@ -214,6 +335,22 @@ pub struct FxChain {
     // clear; keeps the per-frame work off an idle chain
     ramping: bool,
     mods_dirty: bool,
+    // whether `held` differs from the identity
+    held_dirty: bool,
+    // whether any effect holds a line, so chains without cost one test
+    lines: bool,
+    // the same for sends
+    sends: bool,
+}
+
+/// Where a voice also goes on this frame, and how loud.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SendTo {
+    /// The group, by arena index.
+    pub group: usize,
+    /// The voice before its chain, not after it.
+    pub pre: bool,
+    pub level: f32,
 }
 
 impl FxChain {
@@ -223,6 +360,9 @@ impl FxChain {
             fx: Vec::new(),
             ramping: false,
             mods_dirty: false,
+            held_dirty: false,
+            lines: false,
+            sends: false,
         }
     }
 
@@ -275,6 +415,7 @@ impl FxChain {
             debug_assert!(false, "effect {id} is taken");
         } else if self.fx.len() < self.fx.capacity() {
             self.fx.push(FxSlot::new(id, kind, params));
+            self.sends |= kind.ty == FxType::Send;
         } else {
             debug_assert!(false, "the effect chain is full");
         }
@@ -294,7 +435,7 @@ impl FxChain {
         let Some(slot) = self.slot(id) else {
             return 0;
         };
-        if i >= usize::from(slot.n) + 2 {
+        if i >= slot.count() {
             return 0;
         }
         let (lo, hi) = slot.ranges[i];
@@ -354,11 +495,128 @@ impl FxChain {
         }
     }
 
-    /// Every reference the chain holds that names something, with whether
-    /// it reads the pre key.
+    /// Sets a flag of effect `id`. An unknown effect is ignored.
+    pub fn set_flag(&mut self, id: u16, which: FxFlag, on: bool) {
+        let Some(slot) = self.slot(id) else {
+            return;
+        };
+        match which {
+            FxFlag::PingPong => slot.pingpong = on,
+            FxFlag::Beats => {
+                let time = usize::from(slot.time);
+                if time >= FX_PARAMS {
+                    return;
+                }
+                slot.beats = on;
+                slot.ranges[time] = match on {
+                    true => BEATS_RANGE,
+                    false => kinds::range_of(&own_settings(slot.kind.ty)[time]),
+                };
+            }
+        }
+    }
+
+    /// Gives effect `id` its memory, empty. What it replaces comes back, to
+    /// leave as garbage; so does `line` if there is no such effect.
+    pub fn set_line(&mut self, id: u16, line: Box<[f32]>) -> Option<Box<[f32]>> {
+        let Some(slot) = self.slot(id) else {
+            return Some(line);
+        };
+        slot.clear_state();
+        let old = slot.line.replace(line);
+        self.lines = true;
+        old
+    }
+
+    /// Makes effect `id` a recorded reverb. What it replaces comes back, to
+    /// leave as garbage; so does `space` if there is no such effect.
+    pub fn set_space(&mut self, id: u16, space: Box<Convolver>) -> Option<Box<Convolver>> {
+        let Some(slot) = self.slot(id) else {
+            return Some(space);
+        };
+        let old = slot.space.replace(space);
+        self.lines = true;
+        old
+    }
+
+    /// Another recording for the recorded reverb `id`. An unknown one is
+    /// ignored (the command thread frees kernels, never the audio thread).
+    pub fn set_kernel(&mut self, id: u16, kernel: Arc<Kernel>) {
+        if let Some(space) = self.slot(id).and_then(|s| s.space.as_mut()) {
+            space.set_kernel(kernel);
+        }
+    }
+
+    /// Whether the chain has a send.
+    pub fn has_sends(&self) -> bool {
+        self.sends
+    }
+
+    /// The voice starts a note: every send lands on its level (a random one is
+    /// drawn for each note, and the old level must not get into its attack).
+    pub fn note(&mut self) {
+        if self.sends {
+            for slot in self.fx.iter_mut().filter(|s| s.kind.ty == FxType::Send) {
+                slot.clear_state();
+            }
+        }
+    }
+
+    /// Where the frame that `process` or `ring` just ran also goes.
+    pub fn sends(&self) -> impl Iterator<Item = SendTo> + '_ {
+        let all = if self.sends { &self.fx[..] } else { &[] };
+        all.iter().filter_map(|s| match (&s.mem, s.refs[0]) {
+            (FxMem::Send(send), KeyRef::Group { index }) if !s.bypass => Some(SendTo {
+                group: index as usize,
+                pre: s.pre,
+                level: send.level(),
+            }),
+            _ => None,
+        })
+    }
+
+    /// Whether any effect holds a line.
+    pub fn has_line(&self) -> bool {
+        self.lines
+    }
+
+    /// Whether the echoes of any effect haven't gone quiet.
+    pub fn rings(&self) -> bool {
+        self.lines && self.fx.iter().any(FxSlot::rings)
+    }
+
+    /// The owner starts: every delay that rings is told, so that what
+    /// modulates its time (which starts over) doesn't make it jump.
+    pub fn restart(&mut self) {
+        if !self.lines {
+            return;
+        }
+        for slot in &mut self.fx {
+            if slot.rings() {
+                slot.mem.restart();
+            }
+        }
+    }
+
+    /// Forgets what every line holds. Takes the same time however long they
+    /// are.
+    pub fn clear_lines(&mut self) {
+        if !self.lines {
+            return;
+        }
+        for slot in &mut self.fx {
+            if slot.line.is_some() || slot.space.is_some() {
+                slot.clear_state();
+            }
+        }
+    }
+
+    /// Every reference the chain listens to, with whether it reads the pre
+    /// key. (A send names a group, but doesn't listen to it.)
     pub fn refs(&self) -> impl Iterator<Item = (KeyRef, bool)> + '_ {
         self.fx
             .iter()
+            .filter(|s| s.kind.ty != FxType::Send)
             .flat_map(|s| s.refs.into_iter().map(|r| (r, s.pre)))
             .filter(|(r, _)| *r != KeyRef::None)
     }
@@ -380,11 +638,16 @@ impl FxChain {
         self.fx.iter().any(|s| s.id == id)
     }
 
-    /// Takes an effect out; the ones after it move up. Never allocates.
-    pub fn remove(&mut self, id: u16) {
-        if let Some(pos) = self.fx.iter().position(|s| s.id == id) {
-            self.fx.remove(pos);
-        }
+    /// Takes an effect out; the ones after it move up. Never allocates, nor
+    /// frees: its memory comes back, to leave as garbage.
+    pub fn remove(&mut self, id: u16) -> (Option<Box<[f32]>>, Option<Box<Convolver>>) {
+        let Some(pos) = self.fx.iter().position(|s| s.id == id) else {
+            return (None, None);
+        };
+        let gone = self.fx.remove(pos);
+        self.lines = (self.fx.iter()).any(|s| s.line.is_some() || s.space.is_some());
+        self.sends = self.fx.iter().any(|s| s.kind.ty == FxType::Send);
+        (gone.line, gone.space)
     }
 
     /// Bypasses an effect or brings it back; `clear` also clears its memory
@@ -394,7 +657,8 @@ impl FxChain {
             return;
         };
         slot.bypass = on;
-        if clear {
+        // (a send comes back on the level it has then)
+        if clear || slot.kind.ty == FxType::Send {
             slot.clear_state();
         }
     }
@@ -410,7 +674,7 @@ impl FxChain {
         let Some(slot) = self.slot(id) else {
             return;
         };
-        if i >= usize::from(slot.n) + 2 {
+        if i >= slot.count() {
             return;
         }
         match op {
@@ -420,10 +684,16 @@ impl FxChain {
         self.mods_dirty = true;
     }
 
-    /// Clears every effect's memory (a voice that starts over).
+    /// Clears every effect's memory (a voice that starts over), but for the
+    /// echoes: a delay that holds some keeps them, and so does everything
+    /// after one that rings, which carries them.
     pub fn reset(&mut self) {
+        let mut carrying = false;
         for slot in &mut self.fx {
-            slot.clear_state();
+            carrying |= slot.rings();
+            if !(carrying || slot.holds()) {
+                slot.clear_state();
+            }
         }
     }
 
@@ -442,20 +712,43 @@ impl FxChain {
     }
 
     /// Runs the chain over one interleaved frame in place, then clears the
-    /// modulation. A bypassed effect is skipped. Channels past
-    /// `MAX_VOICE_CHANNELS` pass through unprocessed.
+    /// modulation (kept for `ring`). A bypassed effect is skipped. Channels
+    /// past `MAX_VOICE_CHANNELS` pass through unprocessed.
     pub fn process(&mut self, frame: &mut [f32], ctx: &FxCtx) {
+        self.run(frame, ctx);
+        if self.mods_dirty || self.held_dirty {
+            for slot in &mut self.fx {
+                slot.held = slot.mods;
+                slot.mods = [ModSlot::IDENTITY; FX_PARAMS];
+            }
+            self.held_dirty = self.mods_dirty;
+            self.mods_dirty = false;
+        }
+    }
+
+    /// `process` for an owner that isn't running: the modulation of the last
+    /// frame it ran on holds, so nothing jumps.
+    pub fn ring(&mut self, frame: &mut [f32], ctx: &FxCtx) {
+        if self.held_dirty {
+            for slot in &mut self.fx {
+                slot.mods = slot.held;
+            }
+        }
+        self.run(frame, ctx);
+        if self.held_dirty || self.mods_dirty {
+            for slot in &mut self.fx {
+                slot.mods = [ModSlot::IDENTITY; FX_PARAMS];
+            }
+            self.mods_dirty = false;
+        }
+    }
+
+    fn run(&mut self, frame: &mut [f32], ctx: &FxCtx) {
         let n = frame.len().min(MAX_VOICE_CHANNELS);
         for slot in &mut self.fx {
             if !slot.bypass {
                 slot.run(&mut frame[..n], ctx);
             }
-        }
-        if self.mods_dirty {
-            for slot in &mut self.fx {
-                slot.mods = [ModSlot::IDENTITY; FX_PARAMS];
-            }
-            self.mods_dirty = false;
         }
     }
 }
@@ -468,5 +761,15 @@ impl Default for FxChain {
 
 #[cfg(test)]
 mod comp_tests;
+#[cfg(test)]
+mod delay_tests;
+#[cfg(test)]
+mod reverb_tests;
+#[cfg(test)]
+mod send_tests;
+#[cfg(test)]
+mod space_tests;
+#[cfg(test)]
+mod tail_tests;
 #[cfg(test)]
 mod tests;

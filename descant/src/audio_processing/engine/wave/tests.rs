@@ -1475,3 +1475,204 @@ fn removing_a_modulator_does_not_click() {
         );
     }
 }
+
+// ---- a square swings around 0 (SMALL27) ----
+
+fn square(freq: f32, pw: f32) -> Waves {
+    let mut w = one(WaveShape::Square, freq);
+    w.set(0, WaveParam::Pw.index() as u8, pw, 0, Curve::Lin);
+    w
+}
+
+fn mean_of(x: &[f32]) -> f32 {
+    x.iter().sum::<f32>() / x.len() as f32
+}
+
+// one cycle of a 100 Hz square (480 frames) that starts at phase 0: the
+// middle of its high part and of its low part
+fn assert_centred_cycle(x: &[f32], pw: f32, what: &str) {
+    let high = x[(240.0 * pw) as usize];
+    let low = x[(240.0 * (1.0 + pw)) as usize];
+    assert!(
+        (high - (2.0 - 2.0 * pw)).abs() < 0.05,
+        "{what}: high {high}"
+    );
+    assert!((low + 2.0 * pw).abs() < 0.05, "{what}: low {low}");
+}
+
+#[test]
+fn a_square_has_no_mean_at_any_width() {
+    for pw in [0.01, 0.1, 0.25, 0.5, 0.8, 0.99] {
+        // whole cycles of 480, 128 and 32 frames, once the onset has gone
+        for freq in [100.0, 375.0, 1500.0] {
+            let mut w = square(freq, pw);
+            let x = render(&mut w, 2 * 9600, 1.0);
+            let mean = mean_of(&x[9600..]);
+            assert!(mean.abs() < 2e-3, "pw {pw} at {freq} Hz: mean {mean}");
+        }
+    }
+}
+
+#[test]
+fn a_narrow_square_is_centred_from_its_first_cycle() {
+    // no thump at the start of a note: the first cycle is where every other is
+    for pw in [0.1, 0.25, 0.8] {
+        let mut w = square(100.0, pw);
+        let x = render(&mut w, 4 * 480 + 100, 1.0);
+        assert_centred_cycle(&x, pw, &format!("pw {pw}, first"));
+        assert_centred_cycle(&x[3 * 480..], pw, &format!("pw {pw}, fourth"));
+        // a hit while it sounds
+        w.hit(0);
+        let x = render(&mut w, 480, 1.0);
+        assert_centred_cycle(&x, pw, &format!("pw {pw}, hit again"));
+    }
+
+    // the width was changed while the wave was silent: the next note doesn't
+    // begin with the middle of the last one
+    let mut w = square(100.0, 0.5);
+    render(&mut w, 1000, 1.0);
+    w.set(0, WaveParam::Pw.index() as u8, 0.1, 0, Curve::Lin);
+    w.now += 10_000;
+    w.hit(0);
+    assert_centred_cycle(&render(&mut w, 480, 1.0), 0.1, "after a silence");
+}
+
+#[test]
+fn every_choir_copy_of_a_narrow_square_is_centred() {
+    // the second copy starts later than the first, at its own frequency
+    // (100 and 150 Hz: 480 and 320 frames a cycle)
+    let mut w = square(100.0, 0.1);
+    let mut x = [Vec::new(), Vec::new()];
+    for i in 0..9600 {
+        w.now += 1;
+        x[0].push(w.render(0, 1.0, SR, test_table()));
+        if i >= 1000 {
+            x[1].push(w.render(1, 1.5, SR, test_table()));
+        }
+        w.advance_ramps();
+    }
+    assert_centred_cycle(&x[0], 0.1, "first copy");
+    for (i, (x, cycle)) in x.iter().zip([480, 320]).enumerate() {
+        // from the first cycle on, not only once it has settled
+        for (n, c) in x.chunks_exact(cycle).enumerate().take(20) {
+            let mean = mean_of(c);
+            assert!(mean.abs() < 0.02, "copy {i}, cycle {n}: mean {mean}");
+        }
+    }
+}
+
+#[test]
+fn an_envelope_on_a_narrow_square_leaves_no_thump() {
+    // a decay of 50 ms over a 400 Hz square, against the same decay over a
+    // drawn square that is centred by definition: what is under the note
+    let (pw, n) = (0.1, 9600);
+    let env = |i: usize| (-(i as f32) / 2400.0).exp();
+    let mut w = square(400.0, pw);
+    let got: Vec<f32> = render(&mut w, n, 1.0);
+    let got: Vec<f32> = got.iter().enumerate().map(|(i, v)| v * env(i)).collect();
+    let drawn: Vec<f32> = (0..n)
+        .map(|i| match (i % 120) < 12 {
+            true => (2.0 - 2.0 * pw) * env(i),
+            false => -2.0 * pw * env(i),
+        })
+        .collect();
+    // bins of 5 Hz, no window (both start at once): 0 to 200 Hz, against the
+    // fundamental's
+    let dft = |x: &[f32], k: usize| {
+        let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+            let a = std::f64::consts::TAU * (k * i % n) as f64 / n as f64;
+            (re + f64::from(*v) * a.cos(), im - f64::from(*v) * a.sin())
+        });
+        f64::hypot(re, im)
+    };
+    let note = dft(&drawn, 80);
+    for k in 0..=40 {
+        let (got, drawn) = (dft(&got, k) / note, dft(&drawn, k) / note);
+        assert!(
+            got < drawn + 0.01,
+            "{} Hz: {got} of the note, {drawn} drawn",
+            5 * k
+        );
+    }
+}
+
+#[test]
+fn a_sudden_change_of_width_moves_the_middle_smoothly() {
+    // 20 Hz: 2400 frames a cycle, low from 1200 (240 at the narrow width) to
+    // 2400. The width changes at 1500, where the wave is low before and after
+    for (from, to) in [(0.5, 0.1), (0.1, 0.5)] {
+        let mut w = square(20.0, from);
+        let mut x = render(&mut w, 1500, 1.0);
+        w.set(0, WaveParam::Pw.index() as u8, to, 0, Curve::Lin);
+        x.extend(render(&mut w, 900, 1.0));
+        let (was, is) = (-2.0 * from, -2.0 * to);
+        assert!((x[1499] - was).abs() < 0.02, "{from} to {to}: {}", x[1499]);
+        // no step near the 0.8 the middle moves by
+        let step = biggest_step(&x[1490..2350]);
+        assert!(step < 0.05, "{from} to {to}: a step of {step}");
+        // most of the way after 5 ms, there after 20
+        let part = (x[1740] - was) / (is - was);
+        assert!(
+            (0.6..1.05).contains(&part),
+            "{from} to {to}: {part} at 5 ms"
+        );
+        assert!((x[2340] - is).abs() < 0.03, "{from} to {to}: {}", x[2340]);
+    }
+}
+
+#[test]
+fn a_moving_width_keeps_the_square_centred() {
+    // 1000 Hz, a glide over half a second, and an lfo of 2 Hz: the middle
+    // moves by at most 8.8 a second, so 5 ms behind is under 0.05. Ten cycles
+    // at a time, as an edge may fall a sample early or late while pw moves
+    let pw = WaveParam::Pw.index() as u8;
+    for lfo in [false, true] {
+        let mut w = square(1000.0, 0.5);
+        if !lfo {
+            w.set(0, pw, 0.1, 24_000, Curve::Lin);
+        }
+        let x: Vec<f32> = (0..24_000)
+            .flat_map(|i| {
+                if lfo {
+                    let t = std::f32::consts::TAU * 2.0 * i as f32 / SR as f32;
+                    w.modulate(0, pw, ModOp::Add(0.35 * t.sin()));
+                }
+                render(&mut w, 1, 1.0)
+            })
+            .collect();
+        for (n, c) in x.as_chunks::<480>().0.iter().enumerate() {
+            let mean = mean_of(c);
+            assert!(mean.abs() < 0.06, "lfo {lfo}, 10 ms no. {n}: mean {mean}");
+        }
+    }
+}
+
+#[test]
+fn an_even_square_and_the_other_shapes_are_as_before() {
+    // samples of 1507.3 Hz from the code before SMALL27, from the onset on
+    let mut w = square(1507.3, 0.5);
+    let x = render(&mut w, 1000, 1.0);
+    let before = [
+        (1, 0.007567203),
+        (2, 0.12757456),
+        (3, 0.600886),
+        (10, 1.0599293),
+        (16, 0.97026724),
+        (31, -1.0663798),
+        (500, -0.8363261),
+        (501, -1.2102077),
+        (777, 1.0627999),
+        (999, 1.0175871),
+    ];
+    for (i, want) in before {
+        assert!((x[i] - want).abs() < 1e-5, "{i}: {} was {want}", x[i]);
+    }
+    // no other shape has a width
+    for shape in [WaveShape::Sine, WaveShape::Tri, WaveShape::Saw] {
+        let mut plain = one(shape, 1507.3);
+        let mut wide = one(shape, 1507.3);
+        wide.set(0, WaveParam::Pw.index() as u8, 0.1, 0, Curve::Lin);
+        let (a, b) = (render(&mut plain, 1000, 1.0), render(&mut wide, 1000, 1.0));
+        assert!(a == b, "{shape:?} moved with pw");
+    }
+}

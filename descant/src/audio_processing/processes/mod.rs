@@ -57,12 +57,12 @@ macro_rules! processes {
                 }
             }
 
-            /// Whether it hits voice `v` (in group `group`) other than as
-            /// its owner.
-            pub fn targets(&self, v: VoiceId, group: Option<GroupId>) -> bool {
+            /// Whether it hits voice `v` (`inside`: whether it is in a group)
+            /// other than as its owner.
+            pub fn targets(&self, v: VoiceId, inside: impl Fn(GroupId) -> bool) -> bool {
                 match self {
                     $(
-                        Process::$variant(inner) => inner.targets(v, group),
+                        Process::$variant(inner) => inner.targets(v, inside),
                     )*
                 }
             }

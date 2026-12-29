@@ -463,10 +463,7 @@ impl CmdProcessor {
         // names are unique per owner (and a group's seq can't share a
         // member's name, since `group.name` has to mean one of them)
         let member = match owner {
-            ProcOwner::Group(g) => es
-                .groups
-                .get(&g)
-                .is_some_and(|g| g.member_names.contains_key(name)),
+            ProcOwner::Group(g) => es.has_member(g, name),
             ProcOwner::Voice(_) | ProcOwner::Session => false,
         };
         if procs
@@ -525,11 +522,12 @@ impl CmdProcessor {
             procs.insert(name.to_string(), proc);
         }
 
+        let along = es.staging && link.by_owner(owner);
         let (steps, chance, jit, pend, mask) = vectors(&new.steps);
         Ok(Command::Seq(SeqArgs {
             proc,
             owner,
-            tempo,
+            tempo: tempo.for_proc(along),
             period: new.period as usize,
             steps,
             chance,

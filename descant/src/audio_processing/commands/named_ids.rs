@@ -49,6 +49,8 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
         Command::Pause(a) => target(a.target, f),
         Command::Resume(a) => target(a.target, f),
         Command::Stop(a) => target(a.target, f),
+        Command::Cut(a) => target(a.target, f),
+        Command::Mute(a) => target(a.target, f),
         Command::Unload(a) => f(AnyId::Voice(a.voice)),
         Command::SetParam(a) => f(AnyId::Voice(a.voice)),
         Command::SetMode(a) => f(AnyId::Voice(a.voice)),
@@ -75,7 +77,8 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
                 GroupOp::Join { voice, .. }
                 | GroupOp::Leave { voice, .. }
                 | GroupOp::Move(voice) => f(AnyId::Voice(voice)),
-                GroupOp::Remove { .. } => {}
+                GroupOp::Nest(inner) | GroupOp::Unnest(inner) => f(AnyId::Group(inner)),
+                GroupOp::Run | GroupOp::Remove { .. } => {}
             }
         }
         Command::GroupGain(a) => f(AnyId::Group(a.group)),
@@ -138,6 +141,10 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
             f(AnyId::Proc(a.id));
             owner(a.owner, f);
         }
+        Command::RndDraw(a) => {
+            f(AnyId::Proc(a.id));
+            owner(a.owner, f);
+        }
         Command::SeqRecv(a) => {
             f(AnyId::Proc(a.id));
             recv(&a.recv, f);
@@ -155,6 +162,10 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
                 owner: a.owner,
                 id: a.id,
             });
+            // the sound a reverb is made from
+            if let FxOp::Space { track: Some(t), .. } | FxOp::Kernel { track: Some(t), .. } = a.op {
+                f(AnyId::Track(t));
+            }
             // a comp's key: the line is dropped if it is removed first
             if let FxOp::SetRef { target, .. } = a.op {
                 match target {
@@ -211,7 +222,7 @@ pub fn visit_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
             }
             visit_ids(&a.cmd, f);
         }
-        Command::MarkGlides(_) | Command::CancelScript(_) => {}
+        Command::MarkGlides(_) | Command::Unschedule(_) | Command::CancelScript(_) => {}
         Command::SetMark(a) => f(AnyId::Tempo(a.tempo)),
         Command::Batch(a) => {
             for c in &a.cmds {
@@ -367,6 +378,8 @@ pub fn glide_refs(cmd: &Command, out: &mut Vec<GlideRef>) {
         | Command::Pause(_)
         | Command::Resume(_)
         | Command::Stop(_)
+        | Command::Cut(_)
+        | Command::Mute(_)
         | Command::Unload(_)
         | Command::SetParam(_)
         | Command::SetMode(_)
@@ -393,8 +406,10 @@ pub fn glide_refs(cmd: &Command, out: &mut Vec<GlideRef>) {
         | Command::SetSource(_)
         | Command::Schedule(_)
         | Command::MarkGlides(_)
+        | Command::Unschedule(_)
         | Command::SetMark(_)
         | Command::CancelScript(_)
+        | Command::RndDraw(_)
         | Command::Quit(_) => {}
     }
 }
@@ -406,6 +421,7 @@ pub fn glide_refs(cmd: &Command, out: &mut Vec<GlideRef>) {
 pub fn holds_no_statement(cmd: &Command) -> bool {
     match cmd {
         Command::MarkGlides(_)
+        | Command::Unschedule(_)
         | Command::SetMark(_)
         | Command::CancelScript(_)
         | Command::Schedule(_) => true,
@@ -440,7 +456,7 @@ fn target(t: Target, f: &mut impl FnMut(AnyId)) {
 fn tempo_use(t: &TempoUse, f: &mut impl FnMut(AnyId)) {
     match t {
         TempoUse::Own(init) => f(AnyId::Tempo(init.id)),
-        TempoUse::Shared(id) => f(AnyId::Tempo(*id)),
+        TempoUse::Shared(id) | TempoUse::Owner(id) => f(AnyId::Tempo(*id)),
     }
 }
 
@@ -489,7 +505,7 @@ pub fn creates_or_removes(cmd: &Command) -> bool {
         Command::Tuning(a) => matches!(a.op, TuningOp::Insert { .. } | TuningOp::Remove),
         // what waits inside it may create or remove
         Command::Schedule(a) => creates_or_removes(&a.cmd),
-        Command::MarkGlides(_) | Command::SetMark(_) | Command::CancelScript(_) => false,
+        Command::MarkGlides(_) | Command::Unschedule(_) | Command::SetMark(_) | Command::CancelScript(_) => false,
         // a move onto a clock of its own makes one
         Command::TempoAssign(a) => matches!(a.tempo, TempoUse::Own(_)),
         Command::GroupEdit(a) => matches!(a.op, GroupOp::Remove { .. }),
@@ -505,6 +521,8 @@ pub fn creates_or_removes(cmd: &Command) -> bool {
         | Command::Pause(_)
         | Command::Resume(_)
         | Command::Stop(_)
+        | Command::Cut(_)
+        | Command::Mute(_)
         | Command::SetParam(_)
         | Command::SetMode(_)
         | Command::SetTrack(_)
@@ -516,6 +534,7 @@ pub fn creates_or_removes(cmd: &Command) -> bool {
         | Command::LfoEdit(_)
         | Command::EnvEdit(_)
         | Command::RndEdit(_)
+        | Command::RndDraw(_)
         | Command::SetTaps(_)
         | Command::SetSource(_)
         | Command::Quit(_) => false,
@@ -593,6 +612,8 @@ pub fn created_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
         | Command::Pause(_)
         | Command::Resume(_)
         | Command::Stop(_)
+        | Command::Cut(_)
+        | Command::Mute(_)
         | Command::Unload(_)
         | Command::SetParam(_)
         | Command::SetMode(_)
@@ -608,11 +629,13 @@ pub fn created_ids(cmd: &Command, f: &mut impl FnMut(AnyId)) {
         | Command::LfoEdit(_)
         | Command::EnvEdit(_)
         | Command::RndEdit(_)
+        | Command::RndDraw(_)
         | Command::ProcEdit(_)
         | Command::BufferEdit(_)
         | Command::SetTaps(_)
         | Command::SetSource(_)
         | Command::MarkGlides(_)
+        | Command::Unschedule(_)
         | Command::SetMark(_)
         | Command::CancelScript(_)
         | Command::Quit(_) => {}
@@ -644,6 +667,8 @@ pub fn cannot_stage(cmd: &Command) -> bool {
         | Command::Pause(_)
         | Command::Resume(_)
         | Command::Stop(_)
+        | Command::Cut(_)
+        | Command::Mute(_)
         | Command::Unload(_)
         | Command::SetParam(_)
         | Command::SetMode(_)
@@ -665,10 +690,12 @@ pub fn cannot_stage(cmd: &Command) -> bool {
         | Command::Rnd(_)
         | Command::EnvEdit(_)
         | Command::RndEdit(_)
+        | Command::RndDraw(_)
         | Command::ProcEdit(_)
         | Command::SetTaps(_)
         | Command::SetSource(_)
         | Command::MarkGlides(_)
+        | Command::Unschedule(_)
         | Command::SetMark(_)
         | Command::CancelScript(_)
         | Command::Quit(_) => false,

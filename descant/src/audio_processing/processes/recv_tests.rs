@@ -709,12 +709,12 @@ fn a_voice_that_rejoins_a_gliding_tuning_does_not_jump() {
     // 2 of 8 beats into 600 c -> 300 c
     near(pitch_of(&c, l), 5.25, 0.01);
     // it moves to an untuned group: the pitch stays
-    run(&mut cp, &mut c, "h { lead }");
+    run(&mut cp, &mut c, "ungroup g.lead and h { lead }");
     render_i16(&mut c, 1, 2 * STEP);
     let held = pitch_of(&c, l);
     near(held, 5.25, 0.01);
     // and back to the gliding tuning: still no jump, and no movement after
-    run(&mut cp, &mut c, "g { lead }");
+    run(&mut cp, &mut c, "ungroup h.lead and g { lead }");
     assert_eq!(pitch_of(&c, l), held);
     render_i16(&mut c, 1, 4 * STEP);
     assert_eq!(pitch_of(&c, l), held);

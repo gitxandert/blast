@@ -3,10 +3,14 @@
 //! decides the ids and when an insert must carry a bigger `Vec` (`room`);
 //! the engine applies what arrives.
 
+use std::sync::Arc;
+
 use super::errors::{CmdErr, CmdResult};
-use super::reprs::{EngineState, GroupId, ProcOwner, VoiceId};
+use super::reprs::{EngineState, GroupId, ProcOwner, TrackId, VoiceId};
+use super::space::SpaceRepr;
 use super::{CmdProcessor, Command};
-use crate::audio_processing::engine::fx::KeyRef;
+use crate::audio_processing::engine::fx::space::{Convolver, Kernel};
+use crate::audio_processing::engine::fx::{FxFlag, FxType, KeyRef, own_settings, param_of};
 use crate::audio_processing::engine::glide::Curve;
 use crate::audio_processing::engine::{FX_PARAMS, FxKind, FxSlot};
 use crate::audio_processing::processes::LfoTarget;
@@ -48,6 +52,28 @@ pub enum FxOp {
         clear: bool,
     },
     Remove,
+    /// Gives a delay its memory: after its `Insert`, and when `length`
+    /// changes. Its echoes start empty.
+    Line {
+        line: Box<[f32]>,
+    },
+    /// Makes a reverb a recorded one, right after its `Insert`.
+    Space {
+        /// The sound it is made from, if it isn't a packaged one.
+        track: Option<TrackId>,
+        convolver: Box<Convolver>,
+    },
+    /// Another recording for a recorded reverb: it crossfades.
+    Kernel {
+        /// As for `Space`.
+        track: Option<TrackId>,
+        kernel: Arc<Kernel>,
+    },
+    /// Sets `pingpong`, or whether the time is in beats. No parameter.
+    Flag {
+        which: FxFlag,
+        on: bool,
+    },
     /// Points reference `which` of the effect (a `comp`'s `sidechain=`) at an
     /// object, or at none. The engine counts which objects are keys again.
     SetRef {
@@ -105,9 +131,11 @@ pub struct FxRepr {
     /// target), whether or not the kind uses it.
     pub(crate) params: [f32; FX_PARAMS],
     pub(crate) bypass: Option<Bypass>,
-    /// What its `sidechain=` names (a comp), if anything.
+    /// The recording a reverb is made `from`.
+    pub(crate) space: Option<SpaceRepr>,
+    /// What its `sidechain=` (a comp) or `to=` (a send) names, if anything.
     pub(crate) sidechain: Option<KeyTarget>,
-    /// Its `tap=pre`; kept with no sidechain too, for when one is set.
+    /// Its `tap=pre`, or a send's `pre=yes`; kept with no sidechain too, for when one is set.
     pub(crate) tap_pre: bool,
     /// What the engine's reference names right now. `sidechain` is what the
     /// mirror says, which a line that waits has already changed; this is set
@@ -120,10 +148,75 @@ pub struct FxRepr {
     pub(crate) held_unknown: bool,
 }
 
+// An effect's flags are kept in the last two parameters of the mirror, which
+// no effect with flags uses, so they follow every rule a parameter does (a
+// waiting line's, a rollback's). A delay's time is in beats until one says ms.
+const MS_SLOT: usize = FX_PARAMS - 2;
+const PINGPONG_SLOT: usize = FX_PARAMS - 1;
+
+impl FxRepr {
+    /// Whether its time setting, if it has one that may be, is in beats.
+    pub(crate) fn beats(&self) -> bool {
+        self.params[MS_SLOT] == 0.0
+    }
+
+    /// After the parameters of an edit from `old` to `new` were merged: if
+    /// it changed a time that may be in beats, or its unit, takes both.
+    pub(crate) fn merge_time(&mut self, old: &Self, new: &Self) {
+        let Some(time) = own_settings(self.kind.ty).iter().position(|s| s.beats) else {
+            return;
+        };
+        if old.params[time] != new.params[time] || old.params[MS_SLOT] != new.params[MS_SLOT] {
+            self.params[time] = new.params[time];
+            self.params[MS_SLOT] = new.params[MS_SLOT];
+        }
+    }
+
+    /// Its `pingpong=yes`.
+    pub(crate) fn pingpong(&self) -> bool {
+        self.kind.ty == FxType::Delay && self.params[PINGPONG_SLOT] != 0.0
+    }
+}
+
+/// The most sends a voice can have.
+pub(crate) const MAX_SENDS: usize = 4;
+
 /// The most effects a voice can have: ids are 16 bits.
 const MAX_FX: u32 = u16::MAX as u32 + 1;
 
+/// What a reverb made from a recording starts on, where that isn't what an
+/// artificial one does: a recording has its own highs and its own gap.
+pub(crate) fn recorded_defaults(params: &mut [f32; FX_PARAMS]) {
+    for (setting, value) in [("tone", 20_000.0), ("pre", 0.0)] {
+        if let Some(p) = param_of(FxType::Reverb, setting) {
+            params[p] = value;
+        }
+    }
+}
+
 impl EngineState {
+    /// The reverbs made from the track called `name`, as `pads.r`.
+    pub(crate) fn reverbs_using_track(&self, name: &str) -> Vec<String> {
+        let made = |f: &&FxRepr| {
+            f.space
+                .as_ref()
+                .is_some_and(|s| s.track.is_some() && s.name == name)
+        };
+        let voices = self.voices.values().flat_map(|r| {
+            let owner = self.display_name(r.id).unwrap_or_default();
+            let fx = r.fx.iter().filter(made);
+            fx.map(move |f| format!("{owner}.{}", f.name))
+        });
+        let groups = self.groups.iter().flat_map(|(g, r)| {
+            let owner = self.name_of(super::AnyId::Group(*g));
+            let fx = r.fx.iter().filter(made);
+            fx.map(move |f| format!("{owner}.{}", f.name))
+        });
+        let mut out: Vec<String> = voices.chain(groups).collect();
+        out.sort();
+        out
+    }
+
     /// Whether `owner` has an effect called `name`.
     pub(crate) fn has_fx(&self, owner: ProcOwner, name: &str) -> bool {
         match owner {
@@ -137,6 +230,23 @@ impl EngineState {
                 .is_some_and(|r| r.fx.iter().any(|f| f.name == name)),
             ProcOwner::Session => false,
         }
+    }
+}
+
+impl EngineState {
+    /// Whether nothing is in `g`, no voice and no group.
+    pub(crate) fn is_empty_group(&self, g: GroupId) -> bool {
+        self.groups.get(&g).is_some_and(|r| r.members.is_empty())
+            && !self.groups.values().any(|r| r.parent == Some(g))
+    }
+
+    /// Whether `g` is a return: nothing is in it, and a voice sends to it.
+    pub(crate) fn is_return(&self, g: GroupId) -> bool {
+        self.is_empty_group(g)
+            && self.voices.values().any(|v| {
+                v.fx.iter()
+                    .any(|f| f.kind.ty == FxType::Send && f.sidechain == Some(KeyTarget::Group(g)))
+            })
     }
 }
 
@@ -156,7 +266,7 @@ impl EngineState {
         for owner in owners {
             let owner_name = match owner {
                 FxOwner::Voice(v) => self.display_name(v),
-                FxOwner::Group(g) => self.groups.get(&g).map(|r| r.name.clone()),
+                FxOwner::Group(g) => self.group_path(g),
             }
             .unwrap_or_default();
             if let Some((list, _)) = self.fx_list_mut(owner) {
@@ -164,13 +274,14 @@ impl EngineState {
                     // W110 is for what the engine held; a name only a waiting
                     // line gave it (not run yet) is forgotten quietly
                     if f.held == Some(gone) && !f.held_unknown {
+                        let now = match f.kind.ty {
+                            FxType::Send => "it goes nowhere until you give it another to=",
+                            _ => "it listens to its own input",
+                        };
                         said.push((
                             owner,
                             f.id,
-                            format!(
-                                "{owner_name}.{}: {name} is gone; it listens to its own input",
-                                f.name
-                            ),
+                            format!("{owner_name}.{}: {name} is gone; {now}", f.name),
                         ));
                         f.held = None;
                     }
@@ -260,6 +371,13 @@ impl CmdProcessor {
                     name: g.0.to_string(),
                 },
             })?;
+        let sends = list.iter().filter(|f| f.kind.ty == FxType::Send).count();
+        if kind.ty == FxType::Send && sends >= MAX_SENDS {
+            return Err(CmdErr::LimitReached {
+                kind: "sends in one voice",
+                limit: MAX_SENDS as u32,
+            });
+        }
         let id = (0..=u16::MAX)
             .find(|id| !list.iter().any(|f| f.id == *id))
             .ok_or(CmdErr::LimitReached {
@@ -284,6 +402,7 @@ impl CmdProcessor {
             kind,
             params,
             bypass: None,
+            space: None,
             sidechain: None,
             tap_pre: false,
             held: None,
@@ -347,6 +466,45 @@ impl CmdProcessor {
                 frames,
                 curve,
             },
+        })
+    }
+
+    /// The command that gives effect `id` its memory, empty.
+    pub(crate) fn line_fx(&self, owner: FxOwner, id: u16, line: Box<[f32]>) -> Command {
+        Command::Fx(FxArgs {
+            owner,
+            id,
+            op: FxOp::Line { line },
+        })
+    }
+
+    /// Gives a reverb a recording in the mirror, and returns the command.
+    pub(crate) fn space_fx(
+        &mut self,
+        owner: FxOwner,
+        id: u16,
+        space: SpaceRepr,
+        op: FxOp,
+    ) -> Command {
+        if let Some(r) = self.fx_repr_mut(owner, id) {
+            r.space = Some(space);
+        }
+        Command::Fx(FxArgs { owner, id, op })
+    }
+
+    /// Sets `pingpong`, or whether the time is in beats, in the mirror, and
+    /// returns the command.
+    pub(crate) fn flag_fx(&mut self, owner: FxOwner, id: u16, which: FxFlag, on: bool) -> Command {
+        if let Some(r) = self.fx_repr_mut(owner, id) {
+            match which {
+                FxFlag::PingPong => r.params[PINGPONG_SLOT] = f32::from(u8::from(on)),
+                FxFlag::Beats => r.params[MS_SLOT] = f32::from(u8::from(!on)),
+            }
+        }
+        Command::Fx(FxArgs {
+            owner,
+            id,
+            op: FxOp::Flag { which, on },
         })
     }
 

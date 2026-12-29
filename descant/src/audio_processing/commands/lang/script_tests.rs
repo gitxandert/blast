@@ -11,17 +11,17 @@ use crate::audio_processing::engine::VoiceParam;
 use std::path::{Path, PathBuf};
 
 /// A temp directory removed when dropped.
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("dsc-langd-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
     }
 
-    fn write(&self, rel: &str, text: &str) -> PathBuf {
+    pub(super) fn write(&self, rel: &str, text: &str) -> PathBuf {
         let path = self.0.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, text).unwrap();
@@ -102,7 +102,9 @@ fn let_and_vars() {
     assert_eq!(codes(&lerr(&mut cp, "let h = (1 / 0)")), [Code::OutOfRange]);
     local(&mut cp, "let c = 93b");
     assert_eq!(codes(&lerr(&mut cp, "kick rate=$c")), [Code::WrongType]);
-    assert_eq!(codes(&lerr(&mut cp, "let s = \"x\"")), [Code::WrongType]);
+    // a text too
+    local(&mut cp, "let s = \"x\"");
+    assert_eq!(codes(&lerr(&mut cp, "kick rate=$s")), [Code::WrongType]);
 }
 
 // ---- scripts ----
@@ -1038,4 +1040,290 @@ fn shifters_from_apply_lines() {
     cp.run_script(&f, &mut tx).unwrap();
     let n: usize = drain(&mut rx).iter().map(|c| shifted(c).len()).sum();
     assert_eq!(n, 1);
+}
+
+// ---- NAMES: several names in a script, and W113 ----
+
+#[test]
+fn several_names_in_a_script() {
+    let dir = TempDir::new("several");
+    let path = dir.write(
+        "s.dsc",
+        "voice kick from \"kick\"\nvoice hat from \"hat\"\nkick hat rate=2 in 8\n",
+    );
+    let mut cp = lang_processor();
+    let (mut tx, mut rx) = cmd_queue(16);
+    cp.run_script(&path, &mut tx).unwrap();
+    for n in ["kick", "hat"] {
+        let v = &cp.engine_state.voices[&vid(&cp, n)];
+        assert_eq!(v.params[VoiceParam::Rate.index()], 2.0, "{n}");
+        assert_eq!(v.period, 8, "{n}");
+    }
+    // one line is one batch
+    assert_eq!(drain(&mut rx).len(), 3);
+
+    // a wrong name is reported where it is, and nothing of the script runs
+    let path = dir.write(
+        "bad.dsc",
+        "voice snare from \"snare\"\nkick snare nope rate=3\n",
+    );
+    let errs = lang_errs(cp.run_script(&path, &mut tx).unwrap_err());
+    assert_eq!(codes(&errs), [Code::UnknownName]);
+    assert!(errs[0].to_string().contains("bad.dsc:2:12:"), "{}", errs[0]);
+    assert!(drain(&mut rx).is_empty());
+    assert_eq!(cp.engine_state.voices.len(), 2);
+}
+
+mod silent_start {
+    use super::*;
+
+    // `kick` and `hat` in the stopped group `drums`; `snare` in no group
+    fn session() -> CmdProcessor {
+        let mut cp = lang_processor();
+        for line in [
+            "clock slow 93b",
+            "voice kick from \"kick\"",
+            "voice hat from \"hat\"",
+            "voice snare from \"snare\"",
+            "group drums { kick; hat }",
+            "hat { seq pat 1 2 3 4 }",
+        ] {
+            ok(&mut cp, line);
+        }
+        cp
+    }
+
+    // what the prompt prints for `line`, and what it sends
+    fn say(cp: &mut CmdProcessor, line: &str) -> (String, Vec<Command>) {
+        let (mut tx, mut rx) = cmd_queue(16);
+        let text = cp
+            .submit(line, &mut tx)
+            .unwrap_or_else(|e| panic!("'{line}' failed: {e}"));
+        (text.unwrap_or_default(), drain(&mut rx))
+    }
+
+    // `text` warns once for each of `voices` (of the group `group`) and
+    // about nothing else
+    fn assert_warns(text: &str, voices: &[&str], group: &str, what: &str) {
+        for v in voices {
+            let want = format!("W113 '{v}' is silent until its group plays: start {group}");
+            assert_eq!(text.matches(&want).count(), 1, "{what}: '{text}'");
+        }
+        assert_eq!(
+            text.matches("W113").count(),
+            voices.len(),
+            "{what}: '{text}'"
+        );
+    }
+
+    #[test]
+    fn w113_when_the_group_is_stopped_or_paused() {
+        for before in [
+            &[][..],
+            &["start drums", "stop drums"],
+            &["start drums", "pause drums"],
+            &["start drums", "cut drums"],
+            &["start all", "stop all"],
+            // a new group under a used ID and name is stopped again
+            &["start drums", "ungroup drums", "group drums { hat }"],
+        ] {
+            for word in ["start", "resume"] {
+                let mut cp = session();
+                for line in before {
+                    say(&mut cp, line);
+                }
+                let line = format!("{word} hat");
+                let (text, cmds) = say(&mut cp, &line);
+                assert_warns(&text, &["hat"], "drums", &format!("{before:?}, {line}"));
+                // it still does what it did
+                let hat = Target::Voice(vid(&cp, "drums.hat"));
+                assert_eq!(cmds.len(), 1, "{line}");
+                assert!(
+                    match &cmds[0] {
+                        Command::Start(a) => word == "start" && a.target == hat,
+                        Command::Resume(a) => word == "resume" && a.target == hat,
+                        _ => false,
+                    },
+                    "{before:?}, {line}"
+                );
+            }
+        }
+        // each voice for itself, by the name of its group
+        let (text, _) = say(&mut session(), "start kick hat snare");
+        assert_warns(&text, &["kick", "hat"], "drums", "several voices");
+        let mut cp = session();
+        ok(&mut cp, "group kit { voice low from \"bass\" }");
+        assert_warns(&say(&mut cp, "start low").0, &["low"], "kit", "start low");
+        // named twice, it is said once
+        let (text, _) = say(&mut session(), "start hat and resume hat");
+        assert_warns(&text, &["hat"], "drums", "twice");
+    }
+
+    #[test]
+    fn w113_is_judged_at_the_end_of_what_was_entered() {
+        for (line, warns) in [
+            ("start hat and start drums", false),
+            ("start drums and start hat", false),
+            ("start hat drums", false),
+            ("start hat; start drums", false),
+            ("start hat\nstart drums", false),
+            ("start hat and ungroup drums.hat", false),
+            ("start hat and ungroup drums", false),
+            ("start hat and remove hat", false),
+            ("start hat and kick gain=0.5", true),
+            ("start hat\nkick gain=0.5", true),
+        ] {
+            let voices: &[&str] = if warns { &["hat"] } else { &[] };
+            assert_warns(&say(&mut session(), line).0, voices, "drums", line);
+        }
+    }
+
+    #[test]
+    fn no_w113_when_the_group_plays_or_nothing_was_started_by_name() {
+        for (before, line) in [
+            (&["start drums"][..], "start hat"),
+            (&["start drums", "stop hat"], "resume hat"),
+            (&["start drums", "pause drums", "resume drums"], "start hat"),
+            (&["start all"], "start hat"),
+            // the group follows main
+            (&["start main"], "start hat"),
+            (&["ungroup drums"], "start hat"),
+            (&[], "start snare"),
+            (&[], "stop hat"),
+            (&[], "pause hat"),
+            (&[], "start drums"),
+            // `all`, a clock and a seq name no voice, whatever plays after
+            (&[], "start all"),
+            (&[], "start all and stop drums"),
+            (&["hat on slow"], "start slow"),
+            (&[], "start main and stop drums"),
+            (&[], "start hat.pat"),
+            (&[], "resume hat.pat"),
+            // the group may start before a line that waits runs
+            (&[], "start hat at 4 by main"),
+            (&[], "start hat after 2 by main"),
+            (&[], "start hat then kick gain=0.5"),
+            (&[], "kick gain=0.5 then start hat"),
+            (&[], "start hat thenif kick gain=0.5"),
+            (&[], "wait 1 then start hat"),
+        ] {
+            let mut cp = session();
+            for l in before {
+                say(&mut cp, l);
+            }
+            let what = format!("{before:?}, {line}");
+            assert_warns(&say(&mut cp, line).0, &[], "drums", &what);
+        }
+    }
+
+    #[test]
+    fn w113_goes_by_what_was_really_done() {
+        // a line that failed started nothing
+        let mut cp = session();
+        lerr(&mut cp, "start drums and start nobody");
+        assert_warns(&say(&mut cp, "start hat").0, &["hat"], "drums", "failed");
+        // and a script that was only checked didn't either
+        let dir = TempDir::new("w113-checked");
+        let f = dir.write("f.dsc", "start drums\n");
+        let mut cp = session();
+        say(&mut cp, &format!("check \"{}\"", f.display()));
+        assert_warns(&say(&mut cp, "start hat").0, &["hat"], "drums", "checked");
+    }
+
+    // every way to run or check a script says W113 once for each of `voices`
+    // (`test` names the test's own folder)
+    fn script_warns(test: &str, script: &str, voices: &[&str]) {
+        let dir = TempDir::new(&format!("w113-{test}"));
+        dir.write("inner.dsc", "start hat\n");
+        let path = dir.write("t.dsc", script);
+        let fresh = || {
+            let mut cp = session();
+            cp.set_sources_dir(dir.0.clone());
+            cp
+        };
+        let list = |warns: Vec<LangErr>| {
+            let shown: Vec<String> = warns.iter().map(ToString::to_string).collect();
+            shown.join("\n")
+        };
+        let (mut tx, _rx) = cmd_queue(64);
+
+        // `--script` and `--export`
+        let text = fresh().run_script_text(&path, &mut tx).unwrap();
+        assert_warns(&text, voices, "drums", &format!("--script {script:?}"));
+        for word in ["source", "check"] {
+            let line = format!("{word} \"{}\"", path.display());
+            let (text, _) = say(&mut fresh(), &line);
+            assert_warns(&text, voices, "drums", &format!("{word} {script:?}"));
+        }
+        let warns = fresh().check_script(&path).unwrap();
+        assert_warns(&list(warns), voices, "drums", &format!("check {script:?}"));
+        // an agent gets the warnings beside the output
+        let (_, warns) = fresh().run_text("t", script, &mut tx).unwrap();
+        assert_warns(&list(warns), voices, "drums", &format!("agent {script:?}"));
+    }
+
+    #[test]
+    fn w113_in_an_untimed_script_is_judged_at_its_end() {
+        for script in [
+            "start hat\n",
+            "resume hat\n",
+            "start hat\nkick gain=0.5\n",
+            "start hat\nstart hat\nresume hat\n",
+            // it played only before the start
+            "start drums\nstop drums\nstart hat\n",
+            "source \"inner.dsc\"\nkick gain=0.5\n",
+        ] {
+            script_warns("untimed", script, &["hat"]);
+        }
+        script_warns(
+            "untimed",
+            "start hat\nstart kick\nstart snare\n",
+            &["hat", "kick"],
+        );
+        for script in [
+            "start hat\nstart drums\n",
+            "start hat\nkick gain=0.5\nstart drums\nkick gain=1\n",
+            "start hat and start drums\nstop all\n",
+            // on the line of the start it plays, whatever stops it later
+            "start drums\nstart hat\nstop drums\n",
+            "start hat\nstart drums\nstop all\n",
+            "start hat\nungroup drums.hat\n",
+            "start hat\nremove hat\n",
+            "source \"inner.dsc\"\nstart drums\n",
+            "start all\nstop drums\n",
+            "start hat.pat\n",
+            "start hat at 4 by main\n",
+            "start hat then kick gain=0.5\n",
+        ] {
+            script_warns("untimed", script, &[]);
+        }
+    }
+
+    #[test]
+    fn w113_in_a_timed_script_is_judged_at_its_end() {
+        for script in [
+            "start hat\nwait 1\nkick gain=0.5\n",
+            // after a wait a plain line counts like any other
+            "wait 1\nstart hat\n",
+            "start hat\nwait 1\nstart hat\n",
+            "start drums\nwait 1\nstop drums\nwait 1\nstart hat\n",
+            // further on than the segments sent at once
+            "wait 1\nkick gain=0.5\nwait 1\nkick gain=1\nwait 1\nkick gain=0.5\nwait 1\nstart hat\n",
+        ] {
+            script_warns("timed", script, &["hat"]);
+        }
+        for script in [
+            "start hat\nwait 1\nstart drums\n",
+            "wait 1\nstart hat\nwait 1\nstart drums\n",
+            "start hat\nwait 1\nkick gain=0.5\nwait 1\nkick gain=1\nwait 1\nkick gain=0.5\nwait 1\nstart drums\n",
+            "start hat\nwait 1\nstart drums\nwait 1\nstop all\n",
+            "start hat\nwait 1\nstart drums\nwait 4\nend\n",
+            "start hat\nwait 1\nungroup drums.hat\n",
+            "start hat\nwait 1\nremove hat\n",
+            "wait 1\nstart hat after 2\n",
+            "wait 1\nstart hat then kick gain=0.5\n",
+        ] {
+            script_warns("timed", script, &[]);
+        }
+    }
 }

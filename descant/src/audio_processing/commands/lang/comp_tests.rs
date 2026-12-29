@@ -107,7 +107,7 @@ fn a_sidechain_is_a_name_and_nothing_else() {
     let mut cp = session();
     lok(&mut cp, "pad { comp c }");
     for line in [
-        "pad.c sidechain=pick(kick, hat)",
+        "pad.c sidechain=(pick(kick, hat) every note)",
         "pad.c sidechain=3",
         "pad.c sidechain=kick over 2b",
         "pad.c sidechain=kick+hat",
@@ -349,15 +349,15 @@ fn a_comp_that_goes_in_the_same_removal_says_nothing() {
 #[test]
 fn a_comp_and_an_attack_take_random_values() {
     let mut cp = session();
-    lok(&mut cp, "pad { comp c ratio=rand(2, 4) }");
-    lok(&mut cp, "pad.c attack=rand(1ms, 5ms)");
-    lok(&mut cp, "pad.c release=pick(100ms, 0.2s)");
+    lok(&mut cp, "pad { comp c ratio=(roll(2, 4) every note) }");
+    lok(&mut cp, "pad.c attack=(roll(1ms, 5ms) every note)");
+    lok(&mut cp, "pad.c release=(pick(100ms, 0.2s) every note)");
     // a plain number of ms, and a wave's ratio is still a mode
-    lok(&mut cp, "pad.c attack=pick(1, 5)");
+    lok(&mut cp, "pad.c attack=(pick(1, 5) every note)");
     lok(&mut cp, "voice w { wave a freq=220 }");
-    assert!(!lerr(&mut cp, "w.a ratio=rand(1, 2)").is_empty());
+    assert!(!lerr(&mut cp, "w.a ratio=(roll(1, 2) every note)").is_empty());
     // the arguments are checked as the setting would be
-    assert!(!lerr(&mut cp, "pad.c attack=rand(1ms, 500ms)").is_empty());
+    assert!(!lerr(&mut cp, "pad.c attack=(roll(1ms, 500ms) every note)").is_empty());
 }
 
 #[test]

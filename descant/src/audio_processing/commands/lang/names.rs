@@ -101,39 +101,298 @@ fn proc_named(es: &EngineState, p: ProcId) -> Named {
     }
 }
 
-// A line typed now sees a voice whose removal waits under its old name,
-// before any other; a line that waits sees it gone (PKb3).
-fn voice_named(es: &EngineState, name: &str) -> Option<VoiceId> {
+// The voice `name` in `group` (`None`: in no group). A line typed now sees one
+// whose removal waits under its old name, before any other; a line that waits
+// sees it gone (PKb3).
+fn voice_in(es: &EngineState, group: Option<GroupId>, name: &str) -> Option<VoiceId> {
     if !es.staging
-        && let Some(v) = es.limbo_voice(name, None)
+        && let Some(v) = es.limbo_voice(name, Some(group))
     {
         return Some(v);
     }
-    es.voice_names.get(name).copied().or_else(|| {
-        // grouped voices keep their names (G1)
-        es.groups
-            .iter()
-            .filter(|(g, _)| !es.hides_group(**g))
-            .find_map(|(_, g)| g.member_names.get(name).copied())
-    })
+    let v = match group {
+        Some(g) => *es.groups.get(&g)?.member_names.get(name)?,
+        None => *es.voice_names.get(name)?,
+    };
+    // what a waiting line makes doesn't hide what is there
+    if !es.staging
+        && es.is_pending(AnyId::Voice(v))
+        && let Some(there) = es.playing_voice(name, Some(group))
+    {
+        return Some(there);
+    }
+    Some(v)
 }
 
-fn group_named(es: &EngineState, name: &str) -> Option<GroupId> {
-    if !es.staging
-        && let Some(g) = es.limbo_group(name)
+/// The voices called `name`: the one in no group, or else one per group that
+/// plays it (GROUPS), in the order of the groups. (Both are there only while
+/// a line that puts one in a group is lowered: then it means that one.)
+pub fn voices_named(es: &EngineState, name: &str) -> Vec<VoiceId> {
+    let pending = |v: &VoiceId| !es.staging && es.is_pending(AnyId::Voice(*v));
+    let top = voice_in(es, None, name);
+    if let Some(v) = top
+        && !pending(&v)
     {
-        return Some(g);
+        return vec![v];
     }
-    es.group_names.get(name).copied()
+    let mut all: Vec<VoiceId> = (es.groups.keys())
+        .filter(|g| !es.hides_group(**g))
+        .filter_map(|g| voice_in(es, Some(*g), name))
+        .collect();
+    if all.iter().any(|v| !pending(v)) {
+        all.retain(|v| !pending(v));
+    } else if let Some(v) = top {
+        return vec![v];
+    }
+    // one whose group went, but whose own removal waits still
+    if all.is_empty() && !es.staging {
+        all.extend(es.limbo_voice(name, None));
+    }
+    all
 }
 
-fn member_named(es: &EngineState, group: GroupId, name: &str) -> Option<VoiceId> {
-    if !es.staging
-        && let Some(v) = es.limbo_voice(name, Some(Some(group)))
-    {
-        return Some(v);
+/// The one voice called `name`; an error if several groups have one.
+fn voice_named(es: &EngineState, id: &Ident) -> Result<Option<VoiceId>, LangErr> {
+    match voices_named(es, &id.name).as_slice() {
+        [] => Ok(None),
+        [v] => Ok(Some(*v)),
+        several => {
+            if !es.staging && es.is_pending(AnyId::Voice(several[0])) {
+                return Err(not_yet(&id.name, id.span));
+            }
+            Err(ambiguous(es, id, several))
+        }
     }
-    es.groups.get(&group)?.member_names.get(name).copied()
+}
+
+fn listed(names: Vec<String>, last: &str) -> String {
+    match names.split_last() {
+        Some((end, rest)) if !rest.is_empty() => format!("{} {last} {end}", rest.join(", ")),
+        _ => names.concat(),
+    }
+}
+
+// E304: only one can be meant, and `several` have the name
+fn ambiguous(es: &EngineState, id: &Ident, several: &[VoiceId]) -> LangErr {
+    let group = |v: &VoiceId| es.group_path(es.voices.get(v)?.group?);
+    let groups = several.iter().filter_map(group);
+    let paths = several.iter().filter_map(|v| es.display_name(*v));
+    LangErr::new(
+        Code::AmbiguousPath,
+        id.span,
+        format!(
+            "'{}' is in {}: say {}",
+            id.name,
+            listed(groups.collect(), "and"),
+            listed(paths.collect(), "or")
+        ),
+    )
+}
+
+// the same for a group, with what `path` says after it
+fn ambiguous_group(es: &EngineState, id: &Ident, several: &[GroupId], rest: &[Ident]) -> LangErr {
+    let around = |g: &GroupId| es.group_path(es.groups.get(g)?.parent?);
+    let rest: String = rest.iter().map(|i| format!(".{}", i.name)).collect();
+    let paths = several.iter().filter_map(|g| es.group_path(*g));
+    let paths: Vec<String> = paths.map(|p| format!("{p}{rest}")).collect();
+    LangErr::new(
+        Code::AmbiguousPath,
+        id.span,
+        format!(
+            "'{}' is in {}: say {}",
+            id.name,
+            listed(several.iter().filter_map(around).collect(), "and"),
+            listed(paths, "or")
+        ),
+    )
+}
+
+// those of `ids` that the line being lowered sees: what a waiting line makes
+// doesn't hide what is there
+fn there(es: &EngineState, ids: impl Iterator<Item = GroupId>) -> Vec<GroupId> {
+    let mut all: Vec<GroupId> = ids.collect();
+    if es.staging || all.iter().any(|g| es.sees_group(*g)) {
+        all.retain(|g| es.sees_group(*g));
+    }
+    all
+}
+
+/// The groups called `name`: the one in no group, or else one per group that
+/// has it, in the order they were made. `verse.drums`, in one word, is what the
+/// path of one of several is made into (`EngineState::group_path`).
+pub fn groups_named(es: &EngineState, name: &str) -> Vec<GroupId> {
+    if let Some((outer, name)) = name.rsplit_once('.') {
+        let outer = groups_named(es, outer);
+        let inside = |p: Option<GroupId>| p.is_some_and(|p| outer.contains(&p));
+        let all = (es.groups.values()).filter(|r| r.name == name && inside(r.parent));
+        return there(es, all.map(|r| r.id));
+    }
+    let all = es.groups.values().filter(|r| r.name == name);
+    let all = there(es, all.map(|r| r.id));
+    let alone = |g: &&GroupId| es.groups.get(g).is_some_and(|r| r.parent.is_none());
+    match all.iter().find(alone) {
+        Some(g) => vec![*g],
+        None => all,
+    }
+}
+
+// The groups that the first words of `path` name, and how many words those are:
+// all of `harmony.stabs`, two of `harmony.stabs.s1`.
+fn groups_at(es: &EngineState, path: &[Ident]) -> (Vec<GroupId>, usize) {
+    let Some(first) = path.first() else {
+        return (Vec::new(), 0);
+    };
+    let mut at = groups_named(es, &first.name);
+    if at.is_empty() {
+        return (at, 0);
+    }
+    let mut n = 1;
+    while let Some(next) = path.get(n) {
+        // (a voice or a process of the group comes first)
+        let own = |g: GroupId| {
+            voice_in(es, Some(g), &next.name).is_some()
+                || es.proc_named(ProcOwner::Group(g), &next.name).is_some()
+        };
+        let inside = |p: Option<GroupId>| p.is_some_and(|p| at.contains(&p) && !own(p));
+        let inner = (es.groups.values()).filter(|r| r.name == next.name && inside(r.parent));
+        let inner = there(es, inner.map(|r| r.id));
+        if inner.is_empty() {
+            break;
+        }
+        at = inner;
+        n += 1;
+    }
+    (at, n)
+}
+
+fn group_word(es: &EngineState, g: GroupId, span: Span) -> Ident {
+    let name = es.group_path(g).unwrap_or_default();
+    Ident { name, span }
+}
+
+/// `path` without the groups in front that aren't needed: `stabs.s1` for
+/// `harmony.stabs.s1`, if `stabs` is only in `harmony`. If there are others,
+/// `harmony.stabs` becomes one word. Of a path that names a group
+/// (`harmony.stabs`) it leaves that.
+pub fn shorten(es: &EngineState, path: &[Ident]) -> Vec<Ident> {
+    let (at, n) = groups_at(es, path);
+    let [g] = at.as_slice() else {
+        return path.to_vec();
+    };
+    let group = group_word(es, *g, path[n - 1].span);
+    std::iter::once(group)
+        .chain(path[n..].iter().cloned())
+        .collect()
+}
+
+/// `path`, or if it names a voice or a group that several groups have, one for
+/// each: `drums.stab.lo` and `dub.stab.lo` for `stab.lo`. Those that have no
+/// `lo` are left out, unless none has.
+pub fn spread(es: &EngineState, path: &[Ident]) -> Vec<Vec<Ident>> {
+    let those_with = |all: Vec<Vec<Ident>>| {
+        let has = |p: &&Vec<Ident>| groups_at(es, p).0.len() < 2 && lookup(es, p).is_ok();
+        let some: Vec<Vec<Ident>> = all.iter().filter(has).cloned().collect();
+        if some.is_empty() { all } else { some }
+    };
+    let (groups, n) = groups_at(es, path);
+    if groups.len() > 1 {
+        let (at, rest) = (path[n - 1].span, &path[n..]);
+        let one = |g: &GroupId| {
+            // (`verse.drums` stays two words: `ungroup` takes it out of `verse`)
+            let outer = es
+                .groups
+                .get(g)
+                .and_then(|r| Some((r.parent?, r.name.clone())));
+            let head = match outer {
+                Some((p, name)) if n > 1 && rest.is_empty() => {
+                    vec![group_word(es, p, at), Ident { name, span: at }]
+                }
+                _ => vec![group_word(es, *g, at)],
+            };
+            head.into_iter().chain(rest.iter().cloned()).collect()
+        };
+        let all: Vec<Vec<Ident>> = groups.iter().map(one).collect();
+        return if rest.is_empty() {
+            all
+        } else {
+            those_with(all)
+        };
+    }
+    // (so does `harmony.stabs`)
+    let short = shorten(es, path);
+    let path = if short.len() > 1 { &short } else { path };
+    let alone = || vec![path.to_vec()];
+    let (first, more) = match path {
+        [one] => (one, false),
+        [first, _] => (first, true),
+        _ => return alone(),
+    };
+    if clock_named(es, &first.name).is_some()
+        || more && (!groups.is_empty() || es.vis_named(&first.name).is_some())
+    {
+        return alone();
+    }
+    let voices = voices_named(es, &first.name);
+    if voices.len() < 2 {
+        return alone();
+    }
+    let all: Vec<Vec<Ident>> = (voices.iter())
+        .filter_map(|v| es.voices.get(v)?.group)
+        .map(|g| {
+            let group = group_word(es, g, first.span);
+            std::iter::once(group).chain(path.iter().cloned()).collect()
+        })
+        .collect();
+    if more { those_with(all) } else { all }
+}
+
+/// `lookup` for a name in what `owner` holds (a pipe, a sidechain): there its
+/// own name is itself, and one of a group's members is that member.
+pub fn lookup_from(es: &EngineState, owner: ProcOwner, path: &[Ident]) -> Result<Named, LangErr> {
+    if let [one] = path
+        && clock_named(es, &one.name).is_none()
+    {
+        if let Some(v) = own_voice(es, owner, &one.name) {
+            return Ok(Named::Voice(v));
+        }
+        if let ProcOwner::Group(g) = owner
+            && es.groups.get(&g).is_some_and(|r| r.name == one.name)
+        {
+            return Ok(Named::Group(g));
+        }
+    }
+    lookup(es, path)
+}
+
+/// The voice that `name` means in what `owner` holds before any other.
+pub fn own_voice(es: &EngineState, owner: ProcOwner, name: &str) -> Option<VoiceId> {
+    match owner {
+        ProcOwner::Voice(v) => (es.voices.get(&v)?.name == name).then_some(v),
+        ProcOwner::Group(g) => {
+            voice_in(es, Some(g), name).filter(|v| es.staging || !es.is_pending(AnyId::Voice(*v)))
+        }
+        ProcOwner::Session => None,
+    }
+}
+
+/// The member `name` of `group`.
+pub fn member_named(es: &EngineState, group: GroupId, name: &str) -> Option<VoiceId> {
+    voice_in(es, Some(group), name)
+}
+
+/// The one group that `id` names, with what the path says after it; an error if
+/// several groups have one.
+fn group_named(es: &EngineState, id: &Ident, rest: &[Ident]) -> Result<Option<GroupId>, LangErr> {
+    match groups_named(es, &id.name).as_slice() {
+        [] => Ok(None),
+        [g] => Ok(Some(*g)),
+        several => {
+            if !es.staging && es.is_pending(AnyId::Group(several[0])) {
+                return Err(not_yet(&id.name, id.span));
+            }
+            Err(ambiguous_group(es, id, several, rest))
+        }
+    }
 }
 
 fn clock_named(es: &EngineState, name: &str) -> Option<TempoId> {
@@ -165,13 +424,35 @@ pub fn all_names(es: &EngineState) -> Vec<&str> {
             .map(|p| p.name.as_str()),
     );
     names.sort_unstable();
+    names.dedup();
     names
 }
 
 /// What `path` names: one segment searches clocks, voices and groups; two
 /// segments are `group.voice` (which must agree with the voice's group,
 /// E304), `group.process` or `voice.process`; three are `group.voice.process`.
+/// The groups around the first may be written in front (`shorten`).
 pub fn lookup(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
+    let path = &shorten(es, path)[..];
+    // of several groups the one that has it
+    let (groups, n) = groups_at(es, path);
+    if groups.len() > 1 && n < path.len() {
+        let found = spread(es, path);
+        let single = |p: &Vec<Ident>| groups_at(es, p).0.len() < 2;
+        return match found.as_slice() {
+            [one] if single(one) => lookup(es, one),
+            [first, ..] => {
+                if single(first) {
+                    lookup(es, first)?;
+                }
+                Err(ambiguous_group(es, &path[n - 1], &groups, &path[n..]))
+            }
+            [] => Err(unknown(es, &path[0])),
+        };
+    }
+    if groups.len() > 1 && n > 1 {
+        return Err(ambiguous_group(es, &path[n - 1], &groups, &[]));
+    }
     let named = lookup_any(es, path)?;
     // a line that waits may name what another waiting line makes; one typed
     // now may not
@@ -185,7 +466,7 @@ pub fn lookup(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
         // a voice that plays may have the name still
         let there = match path {
             [one] => es.playing_voice(&one.name, None),
-            [first, second] => (es.group_names.get(&first.name))
+            [first, second] => (groups_named(es, &first.name).first())
                 .and_then(|g| es.playing_voice(&second.name, Some(Some(*g)))),
             _ => None,
         };
@@ -253,9 +534,9 @@ fn lookup_any(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
             let name = one.name.as_str();
             if let Some(t) = clock_named(es, name) {
                 Ok(Named::Clock(t))
-            } else if let Some(v) = voice_named(es, name) {
+            } else if let Some(v) = voice_named(es, one)? {
                 Ok(Named::Voice(v))
-            } else if let Some(g) = group_named(es, name) {
+            } else if let Some(g) = group_named(es, one, &[])? {
                 Ok(Named::Group(g))
             } else if let Some(b) = es.buffers.get(name) {
                 Ok(Named::Buffer(b.id))
@@ -289,7 +570,7 @@ fn lookup_any(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
             })
         }
         [first, second] => {
-            let Some(g) = group_named(es, &first.name) else {
+            let Some(g) = group_named(es, first, std::slice::from_ref(second))? else {
                 if clock_named(es, &first.name).is_some() {
                     return Err(LangErr::new(
                         Code::AmbiguousPath,
@@ -297,17 +578,19 @@ fn lookup_any(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
                         format!("'{}' is a clock, not a group", first.name),
                     ));
                 }
-                if let Some(v) = voice_named(es, &first.name) {
+                if !voices_named(es, &first.name).is_empty() {
                     // `voice.name` is a process path, unless the second part
                     // is a voice
-                    if voice_named(es, &second.name).is_some() {
+                    if !voices_named(es, &second.name).is_empty() {
                         return Err(LangErr::new(
                             Code::AmbiguousPath,
                             first.span,
                             format!("'{}' is a voice, not a group", first.name),
                         ));
                     }
-                    return process_of(es, v, first, second);
+                    if let Some(v) = voice_named(es, first)? {
+                        return process_of(es, v, first, second);
+                    }
                 }
                 let groups = es.group_names.keys().map(String::as_str);
                 return Err(LangErr::new(
@@ -336,7 +619,7 @@ fn lookup_any(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
                     kind: fx_language_kind(f.kind),
                 });
             }
-            if voice_named(es, &second.name).is_some() {
+            if !voices_named(es, &second.name).is_empty() {
                 return Err(LangErr::new(
                     Code::AmbiguousPath,
                     second.span,
@@ -371,7 +654,7 @@ fn lookup_any(es: &EngineState, path: &[Ident]) -> Result<Named, LangErr> {
             Err(LangErr::new(
                 Code::WrongType,
                 span,
-                "a path is at most group.voice.name",
+                "a path is at most group.voice.name (and the groups around the first)",
             ))
         }
     }
@@ -443,11 +726,21 @@ pub fn check_new(es: &EngineState, id: &Ident) -> Result<(), LangErr> {
             format!("'{}' is reserved", id.name),
         ));
     }
-    match lookup(es, std::slice::from_ref(id)) {
-        Ok(n) => Err(LangErr::new(
+    let found = match lookup(es, std::slice::from_ref(id)) {
+        // (a voice or a group in several groups)
+        Err(e) if e.code == Code::AmbiguousPath => {
+            Ok(match voices_named(es, &id.name).is_empty() {
+                true => Kind::Group,
+                false => Kind::Voice,
+            })
+        }
+        found => found.map(Named::kind),
+    };
+    match found {
+        Ok(kind) => Err(LangErr::new(
             Code::KindClash,
             id.span,
-            format!("'{}' is already {}", id.name, article(n.kind())),
+            format!("'{}' is already {}", id.name, article(kind)),
         )),
         Err(_) => Ok(()),
     }

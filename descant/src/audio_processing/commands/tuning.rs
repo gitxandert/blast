@@ -318,13 +318,13 @@ impl EngineState {
     }
 
     /// The tuning voice `v` sounds its melo degrees in: its own, else its
-    /// group's (what the engine works out for itself; tests compare).
+    /// group's, else that of the next group out (what the engine works out for itself; tests compare).
     #[cfg(test)]
     pub(crate) fn effective_tuning(&self, v: VoiceId) -> Option<TuningId> {
         let repr = self.voices.get(&v)?;
         let id = repr
             .tuning
-            .or_else(|| self.groups.get(&repr.group?)?.tuning)?;
+            .or_else(|| self.outward(repr.group).find_map(|g| g.tuning))?;
         self.tuning_by_id(id).map(|t| t.id)
     }
 

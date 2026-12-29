@@ -201,10 +201,13 @@ fn refs_are_not_parameters() {
     assert_eq!(param_of(FxType::Drive, "amount"), Some(0));
     assert_eq!(param_of(FxType::Crush, "bits"), Some(0));
     assert_eq!(param_of(FxType::Loud, "phon"), Some(0));
+    // a comp's `sidechain` and `tap`, a send's `to` and `pre`, and no others
     for &t in FxType::ALL {
-        if t != ty {
-            assert_eq!(spec(t).refs, 0);
-        }
+        let refs = match spec(t).word {
+            "comp" | "send" => 2,
+            _ => 0,
+        };
+        assert_eq!(spec(t).refs, refs, "{}", spec(t).word);
     }
 }
 

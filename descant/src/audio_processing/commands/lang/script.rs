@@ -208,13 +208,16 @@ impl CmdProcessor {
             engine_state: self.engine_state.clone(),
             pending: String::new(),
             vars: self.vars.clone(),
+            rerolling: false,
             src_stack: self.src_stack.clone(),
             outbox: String::new(),
             clear_requested: false,
             history_out: Vec::new(),
             sources_dir: self.sources_dir.clone(),
             checking: true,
+            spaces: self.spaces.clone(),
             runner: self.runner.fork(),
+            silent: Default::default(),
         }
     }
 
@@ -232,14 +235,21 @@ impl CmdProcessor {
         path: &Path,
         queue: &mut CmdSender,
     ) -> Result<String, CmdErr> {
-        self.check_script(path)?;
+        let warns = self.check_script(path)?;
+        // the one warning of the check that is about the whole script
+        let mut texts: Vec<String> = warns
+            .iter()
+            .filter(|w| w.code == Code::SilentStart)
+            .map(ToString::to_string)
+            .collect();
         let name = shown(path);
         if let Some(flat) = self.flatten_file(path, Span::default())
             && is_timed(&flat)
         {
-            return self.run_timed(&script_name(path), flat, queue);
+            let ran = self.run_timed(&script_name(path), flat, queue)?;
+            texts.extend((!ran.is_empty()).then_some(ran));
+            return Ok(texts.join("\n"));
         }
-        let mut texts = Vec::new();
         let done = self.with_file(path, Span::default(), |me, script, name| {
             me.apply_lines(script, name, queue, &mut texts)
         });
@@ -286,6 +296,7 @@ impl CmdProcessor {
         if let Err(e) = done {
             errs.extend(tag(e, name));
         }
+        warns.extend(me.silent_warnings());
         if errs.is_empty() {
             Ok(warns)
         } else {
@@ -309,6 +320,7 @@ impl CmdProcessor {
         if let Err(e) = done {
             errs.extend(tag(e, &name));
         }
+        warns.extend(me.silent_warnings());
         if errs.is_empty() {
             Ok(warns)
         } else {
@@ -352,7 +364,11 @@ impl CmdProcessor {
         {
             let warns = self.check_written(&s.path)?;
             out.warns.extend(warns);
-            return self.start_timed(&script_name(&path), flat, out);
+            // (the check has judged the whole script)
+            let silent = self.silent.clone();
+            let done = self.start_timed(&script_name(&path), flat, out);
+            self.silent = silent;
+            return done;
         }
         let done = self.with_file(&path, s.span, |me, script, name| {
             for line in &script.lines {

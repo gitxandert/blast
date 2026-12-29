@@ -3,7 +3,7 @@
 //! Command that uses it is queued.
 
 use super::buffer::{BufSaves, BufferRepr};
-use super::edits::Edits;
+use super::edits::{Edits, Side};
 use super::errors::{CmdErr, CmdResult};
 use super::group::GroupRepr;
 use super::lang::Code;
@@ -11,6 +11,7 @@ use super::places::{PlaceOp, place_ops};
 use super::process::ProcRepr;
 use super::procs::packet::PacketRepr;
 use super::procs::rnd::RndRepr;
+use super::recipes::Recipes;
 use super::tempo::TempoRepr;
 use super::track::TrackRepr;
 use super::tuning::TuningRepr;
@@ -255,6 +256,15 @@ impl TempoLink {
         )
     }
 
+    /// True if a process of `owner` with this link is on that one's clock.
+    pub(crate) fn by_owner(self, owner: ProcOwner) -> bool {
+        match (self, owner) {
+            (TempoLink::Voice, _) => true,
+            (TempoLink::Group(g), ProcOwner::Group(o)) => g == o,
+            _ => false,
+        }
+    }
+
     /// True if a process of voice `v` with this link is on `v`'s clock,
     /// whichever that is.
     pub(crate) fn goes_along(self, v: VoiceId) -> bool {
@@ -306,8 +316,16 @@ pub struct EngineState {
     pub(crate) voices: BTreeMap<VoiceId, VoiceRepr>,
     /// Top-level voices only; grouped ones are in their group's `member_names`.
     pub(crate) voice_names: HashMap<String, VoiceId>,
+    /// The voice that is written by its name alone though it is in a group:
+    /// one that is being copied (`copy_lines`).
+    pub(crate) bare: Option<VoiceId>,
     pub(crate) groups: BTreeMap<GroupId, GroupRepr>,
+    /// A group of each name. There may be others, in other groups
+    /// (`lang::names::groups_named`).
     pub(crate) group_names: HashMap<String, GroupId>,
+    /// The group that is being copied, and the path of the copy: what is in the
+    /// group is written as if it were in the copy (`copy_group_lines`).
+    pub(crate) copying: Option<(GroupId, String)>,
     /// Every live tempo.
     pub(crate) tempos: BTreeMap<TempoId, TempoRepr>,
     pub(crate) context_names: HashMap<String, TempoId>,
@@ -359,6 +377,16 @@ pub struct EngineState {
     /// before that changed), from which clock to which: `settle_clocks` puts
     /// it back.
     pub(crate) dragged: Vec<(super::TempoTarget, TempoId, TempoId)>,
+    /// The voices that lines that ran put in a group and on its clock: the
+    /// engine may have them on another (`settle_clocks` says it again).
+    pub(crate) joined: Vec<VoiceId>,
+    /// Clocks that were somebody's private one: `settle_follow` lets them go.
+    pub(crate) left_clocks: Vec<TempoId>,
+    /// What a removal that waited took along or changed, which the line may not
+    /// have known of: the engine is told once it has run (`told_removals`).
+    took: Vec<Took>,
+    /// What the engine is told the clock of once more (`settle_clocks`).
+    pub(crate) unsure: Vec<super::TempoTarget>,
     /// The removals the statement being staged marked.
     stage_marks: Vec<AnyId>,
     /// While a later segment of a running script is lowered: the entries
@@ -374,6 +402,21 @@ pub struct EngineState {
     pub(crate) audio_dirs: Vec<PathBuf>,
     pub(crate) images_dir: Option<PathBuf>,
     pub(crate) vis: VisWorld,
+    /// How rolled values were made.
+    pub(crate) recipes: Recipes,
+    /// What lines that ran did besides, for the processor to take.
+    pub(crate) sides: Vec<Side>,
+    /// The session as each `state` that waited found it, for `settle_sides`.
+    pub(crate) shots: Vec<EngineState>,
+    /// The same of the statement being staged.
+    pub(crate) side_log: Vec<Side>,
+    /// The entries whose end the timers want to know, and whether they ran,
+    /// once they are over.
+    pub(crate) timer_seqs: Vec<(u64, Option<bool>)>,
+    /// A waiting line that isn't a timer's ran since `pump` last looked.
+    pub(crate) others_ran: bool,
+    /// Entries whose values were set since: the engine is to drop them.
+    pub(crate) unschedule: Vec<u64>,
 }
 
 /// A scheduled entry in the mirror: its number (the place it has in the
@@ -397,6 +440,8 @@ pub struct WaitingLine {
     /// The `SetRef`s the entry carries (effect, what it will point at): the
     /// engine holds them once it has run (`FxRepr::held`).
     pub(crate) keys: Vec<(FxOwner, u16, Option<KeyTarget>)>,
+    /// It is a timer's (`reroll … every`), or nested in one.
+    pub(crate) timer: bool,
 }
 
 // every `SetRef` in `cmd`
@@ -428,11 +473,14 @@ pub(crate) struct StageRec {
     /// The voices, groups, seqs, lfos, envs, clocks and tunings whose removal
     /// the statement marked (PKb3): they stay in the mirror, nameable by a line
     /// typed now, until it runs.
-    marked: Vec<AnyId>,
+    pub(crate) marked: Vec<AnyId>,
     /// What it does to groups, clocks and what runs (REQ-160).
     pub(crate) ops: Vec<PlaceOp>,
     /// What it changes in the objects that were there.
     pub(crate) edits: Edits,
+    /// What a `reroll … over D` changes when its glide ends: a plain set typed
+    /// meanwhile takes its place.
+    pub(crate) late: bool,
 }
 
 /// A voice or group whose removal waits (PKb3): its name, and the group it
@@ -497,6 +545,24 @@ fn no_item(ty: &str, name: &str) -> CmdErr {
     }
 }
 
+// see `EngineState::took`
+#[derive(Clone, Copy, Debug)]
+enum Took {
+    Proc(ProcId),
+    Recv(ProcId),
+    Clock(TempoId),
+}
+
+fn took_along(cmd: &Command, out: &mut Vec<Took>) {
+    match cmd {
+        Command::Batch(b) => b.cmds.iter().for_each(|c| took_along(c, out)),
+        Command::ProcEdit(a) if a.op == super::ProcOp::Remove => out.push(Took::Proc(a.id)),
+        Command::SeqRecv(a) => out.push(Took::Recv(a.id)),
+        Command::TempoFree(a) => out.push(Took::Clock(a.id)),
+        _ => {}
+    }
+}
+
 impl EngineState {
     /// Tracks sorted by name, so `TrackId`s agree with `Conductor::prepare`;
     /// `Limits::default()`.
@@ -534,8 +600,10 @@ impl EngineState {
             saves: BufSaves::default(),
             voices: BTreeMap::new(),
             voice_names: HashMap::new(),
+            bare: None,
             groups: BTreeMap::new(),
             group_names: HashMap::new(),
+            copying: None,
             tempos: BTreeMap::new(),
             context_names: HashMap::new(),
             procs: BTreeMap::new(),
@@ -556,6 +624,10 @@ impl EngineState {
             limbo: Vec::new(),
             line_ran: false,
             dragged: Vec::new(),
+            joined: Vec::new(),
+            left_clocks: Vec::new(),
+            took: Vec::new(),
+            unsure: Vec::new(),
             stage_marks: Vec::new(),
             script_seqs: Vec::new(),
             notes: Vec::new(),
@@ -564,6 +636,13 @@ impl EngineState {
             audio_dirs: Vec::new(),
             images_dir: None,
             vis: VisWorld::default(),
+            recipes: Recipes::default(),
+            sides: Vec::new(),
+            shots: Vec::new(),
+            side_log: Vec::new(),
+            timer_seqs: Vec::new(),
+            others_ran: false,
+            unschedule: Vec::new(),
         }
     }
 
@@ -601,10 +680,16 @@ impl EngineState {
         // report of it was lost. Those lines ran before the one reported (the
         // queue drops the newest report), so the engine holds theirs first.
         let lost = self.scheduled_pending() == 0;
+        for (seq, ran) in &mut self.timer_seqs {
+            if *seq == seq_no || (lost && ran.is_none()) {
+                *ran = Some(applied || *seq != seq_no);
+            }
+        }
         let mut reported = Vec::new();
         if let Some(rec) = rec {
             if applied {
                 reported = rec.keys;
+                self.others_ran |= !rec.timer && !rec.staged.is_empty();
                 for s in rec.staged {
                     self.finish_staged(&s);
                 }
@@ -695,7 +780,7 @@ impl EngineState {
         std::mem::take(&mut self.notes)
     }
 
-    fn push_note(&mut self, text: String) {
+    pub(super) fn push_note(&mut self, text: String) {
         if !self.notes.contains(&text) {
             self.notes.push(text);
         }
@@ -703,6 +788,13 @@ impl EngineState {
 
     // a line the engine dropped, already out of `waiting`
     fn drop_record(&mut self, rec: WaitingLine) {
+        // (a timer draws its round again, or says that it is over)
+        if rec.timer {
+            for s in rec.staged.into_iter().rev() {
+                self.undo(s);
+            }
+            return;
+        }
         let held: Vec<&str> = rec
             .ids
             .iter()
@@ -877,7 +969,9 @@ impl EngineState {
             packets,
             marked,
             ops,
-            edits: self.edits_since(&plan).and_vis(self.take_vis_log()),
+            edits: (self.edits_since(&plan))
+                .and(self.take_vis_log(), std::mem::take(&mut self.side_log)),
+            late: false,
         };
         // (`g in 3` changes the mirror only)
         let filed = !cmds.is_empty() || rec.edits.iter().next().is_some();
@@ -908,6 +1002,9 @@ impl EngineState {
         }
         self.replay_places(rec);
         self.merge_values(&rec.edits);
+        if !rec.late {
+            self.settle_late(rec);
+        }
         self.line_ran = true;
         for id in &rec.marked {
             self.apply_removal(*id);
@@ -1051,9 +1148,7 @@ impl EngineState {
             AnyId::Group(g) => match self.groups.remove(&g) {
                 None => false,
                 Some(repr) => {
-                    if self.group_names.get(&repr.name) == Some(&g) {
-                        self.group_names.remove(&repr.name);
-                    }
+                    self.drop_group_name(&repr.name, g);
                     for p in repr.procs.values() {
                         if self.procs.remove(p).is_some() {
                             self.ids.procs.free(*p);
@@ -1118,9 +1213,9 @@ impl EngineState {
     /// that doesn't dissolve). Always false for a line typed now.
     pub(crate) fn gone_here(&self, voice: &VoiceRepr) -> bool {
         self.marked_here(AnyId::Voice(voice.id))
-            || voice
-                .group
-                .is_some_and(|g| self.marked_here(AnyId::Group(g)) && self.hides_group(g))
+            || self
+                .outward(voice.group)
+                .any(|g| self.marked_here(AnyId::Group(g.id)) && self.hides_group(g.id))
     }
 
     /// The same for a process or random value's owner.
@@ -1141,6 +1236,32 @@ impl EngineState {
                 .any(|l| l.id == AnyId::Group(g) && !l.dissolve)
     }
 
+    /// Whether the line being lowered can name group `g`: one that waits not if an
+    /// earlier line removes or dissolves it, one typed now not if it isn't made yet.
+    pub(crate) fn sees_group(&self, g: GroupId) -> bool {
+        match self.staging {
+            true => !self.in_limbo(AnyId::Group(g)),
+            false => !self.is_pending(AnyId::Group(g)),
+        }
+    }
+
+    /// The outermost groups there are for the line being lowered: what a waiting
+    /// line will make isn't there for one typed now.
+    pub(crate) fn outermost_groups(&self) -> Vec<GroupId> {
+        // (one whose outer group dissolves by then is one of them)
+        let out = |r: &&GroupRepr| {
+            let mut around = self.outward(r.parent);
+            self.has_group(r.id) && !around.any(|o| self.sees_group(o.id))
+        };
+        self.groups.values().filter(out).map(|r| r.id).collect()
+    }
+
+    /// Whether group `g` is there for the line being lowered: it isn't if a group
+    /// around it is removed by then.
+    pub(crate) fn has_group(&self, g: GroupId) -> bool {
+        self.sees_group(g) && !self.outward(Some(g)).any(|o| self.hides_group(o.id))
+    }
+
     /// Whether a line that waits can see `voice`: its removal, and its
     /// group's, are not waiting. A line typed now sees every voice.
     pub(crate) fn sees_voice(&self, voice: &VoiceRepr) -> bool {
@@ -1158,15 +1279,6 @@ impl EngineState {
     ) -> Option<VoiceId> {
         self.limbo.iter().find_map(|l| match l.id {
             AnyId::Voice(v) if l.name == name && group.is_none_or(|g| g == l.group) => Some(v),
-            _ => None,
-        })
-    }
-
-    /// The group called `name` whose removal waits.
-    /// The seq, lfo or env `name` of `owner` whose removal waits.
-    pub(crate) fn limbo_proc(&self, owner: ProcOwner, name: &str) -> Option<ProcId> {
-        self.limbo.iter().find_map(|l| match l.id {
-            AnyId::Proc(p) if l.name == name && l.owner == Some(owner) => Some(p),
             _ => None,
         })
     }
@@ -1234,10 +1346,10 @@ impl EngineState {
         }
     }
 
-    /// The group called `name` whose removal waits.
-    pub(crate) fn limbo_group(&self, name: &str) -> Option<GroupId> {
+    /// The seq, lfo or env `name` of `owner` whose removal waits.
+    pub(crate) fn limbo_proc(&self, owner: ProcOwner, name: &str) -> Option<ProcId> {
         self.limbo.iter().find_map(|l| match l.id {
-            AnyId::Group(g) if l.name == name => Some(g),
+            AnyId::Proc(p) if l.name == name && l.owner == Some(owner) => Some(p),
             _ => None,
         })
     }
@@ -1287,9 +1399,7 @@ impl EngineState {
                     return;
                 };
                 let name = repr.name.clone();
-                if self.group_names.get(&name) == Some(&g) {
-                    self.group_names.remove(&name);
-                }
+                self.drop_group_name(&name, g);
                 (name, None)
             }
             AnyId::Proc(p) => {
@@ -1388,8 +1498,18 @@ impl EngineState {
                 if !self.groups.contains_key(&g) {
                     return false;
                 }
-                let name = self.free_name(&l.name, None);
-                self.group_names.insert(name.clone(), g);
+                // (another group may have the name, in another group)
+                let parent = self.groups[&g].parent;
+                let other = self.group_names.get(&l.name).copied();
+                let apart = |o: GroupId| {
+                    let there = self.groups.get(&o).and_then(|r| r.parent);
+                    there.is_some() && parent.is_some() && there != parent
+                };
+                let name = match other.is_some_and(apart) {
+                    true => l.name.clone(),
+                    false => self.free_name(&l.name, None),
+                };
+                self.group_names.entry(name.clone()).or_insert(g);
                 if let Some(r) = self.groups.get_mut(&g) {
                     r.name = name;
                 }
@@ -1449,22 +1569,54 @@ impl EngineState {
 
     // The waiting removal of `id` ran in the engine: it goes from the mirror
     // too. Its warnings were said when the line was typed.
-    fn apply_removal(&mut self, id: AnyId) {
+    /// What the engine has to do yet for the removals that waited and ran.
+    pub(crate) fn told_removals(&mut self) -> Vec<Command> {
+        let mut cmds = Vec::new();
+        for t in std::mem::take(&mut self.took) {
+            match t {
+                Took::Proc(id) if !self.procs.contains_key(&id) => {
+                    cmds.push(Command::ProcEdit(super::ProcEditArgs {
+                        id,
+                        op: super::ProcOp::Remove,
+                    }));
+                }
+                Took::Recv(id) if !self.is_pending(AnyId::Proc(id)) => {
+                    if let Some(p) = self.procs.get(&id) {
+                        let recv = p.seq.recv.clone();
+                        cmds.push(Command::SeqRecv(super::SeqRecvArgs { id, recv }));
+                    }
+                }
+                Took::Clock(id) if !self.tempos.contains_key(&id) => {
+                    cmds.push(Command::TempoFree(super::TempoFreeArgs {
+                        id,
+                        waits: false,
+                    }));
+                }
+                Took::Proc(_) | Took::Recv(_) | Took::Clock(_) => {}
+            }
+        }
+        cmds
+    }
+
+    pub(crate) fn apply_removal(&mut self, id: AnyId) {
         if !self.in_limbo(id) {
             return;
         }
         let warnings = std::mem::take(&mut self.warnings);
         let pending = std::mem::take(&mut self.key_gone);
         let dissolve = self.limbo.iter().any(|l| l.id == id && l.dissolve);
+        let mut took = Vec::new();
         match id {
             AnyId::Voice(v) => {
-                let _ = self.unload_voice(v);
+                if let Ok(cmd) = self.unload_voice(v) {
+                    took_along(&cmd, &mut took);
+                }
             }
             AnyId::Group(g) if dissolve => {
-                let _ = super::group::dissolve_group_in(self, g);
+                took_along(&super::group::dissolve_group_in(self, g), &mut took);
             }
             AnyId::Group(g) => {
-                let _ = super::group::remove_group_in(self, g);
+                took_along(&super::group::remove_group_in(self, g), &mut took);
             }
             AnyId::Proc(p) => {
                 let packet = self
@@ -1487,6 +1639,7 @@ impl EngineState {
             AnyId::Tuning(t) => self.drop_tuning(t),
             _ => {}
         }
+        self.took.extend(took);
         self.limbo.retain(|l| l.id != id);
         // the removal's other warnings were said when its line was typed; a
         // comp losing its key is only known now
@@ -1511,9 +1664,17 @@ impl EngineState {
         let mut name = name.to_string();
         loop {
             let taken = match group.and_then(|g| self.groups.get(&g)) {
-                Some(g) => g.member_names.contains_key(&name),
+                Some(g) => {
+                    g.member_names.contains_key(&name) || self.voice_names.contains_key(&name)
+                }
                 None => {
-                    self.voice_names.contains_key(&name)
+                    // (one that isn't made yet gives this one its name)
+                    let has = |g: &super::GroupRepr| {
+                        let v = g.member_names.get(&name);
+                        v.is_some_and(|v| !self.is_pending(AnyId::Voice(*v)))
+                    };
+                    self.groups.values().any(has)
+                        || self.voice_names.contains_key(&name)
                         || self.context_names.contains_key(&name)
                         || self.group_names.contains_key(&name)
                 }
@@ -1679,6 +1840,9 @@ impl EngineState {
         let watched = watch.iter().map(|w| self.glide_name(w.glide)).collect();
         let seq_no = self.sched_sent;
         args.seq_no = seq_no;
+        let nested = |p| self.waiting.iter().any(|w| w.seq_no == p && w.timer);
+        let timer =
+            args.script.is_some_and(|s| s >= super::TIMER_BASE) || parent.is_some_and(nested);
         self.waiting.push(WaitingLine {
             seq_no,
             parent,
@@ -1688,6 +1852,7 @@ impl EngineState {
             fm_ids,
             staged,
             keys,
+            timer,
         });
         self.sched_sent += 1;
         seq_no
@@ -1743,14 +1908,17 @@ impl EngineState {
     fn is_going(&self, id: AnyId) -> bool {
         self.in_limbo(id)
             || match id {
-                AnyId::Voice(v) => self
-                    .voices
-                    .get(&v)
-                    .and_then(|r| r.group)
-                    .is_some_and(|g| self.in_limbo(AnyId::Group(g))),
+                AnyId::Voice(v) => self.voices.get(&v).is_some_and(|r| {
+                    let mut around = self.outward(r.group);
+                    around.any(|g| self.in_limbo(AnyId::Group(g.id)))
+                }),
+                AnyId::Group(g) => {
+                    let mut around = self.outward(Some(g));
+                    around.any(|g| self.in_limbo(AnyId::Group(g.id)))
+                }
                 AnyId::Proc(p) => self.procs.get(&p).is_some_and(|r| match r.owner {
                     ProcOwner::Voice(v) => self.is_going(AnyId::Voice(v)),
-                    ProcOwner::Group(g) => self.in_limbo(AnyId::Group(g)),
+                    ProcOwner::Group(g) => self.is_going(AnyId::Group(g)),
                     ProcOwner::Session => false,
                 }),
                 _ => false,
@@ -1879,7 +2047,7 @@ impl EngineState {
     pub(crate) fn name_of(&self, id: AnyId) -> String {
         let named = match id {
             AnyId::Voice(v) => self.display_name(v),
-            AnyId::Group(g) => self.groups.get(&g).map(|g| g.name.clone()),
+            AnyId::Group(g) => self.group_path(g),
             AnyId::Tempo(t) => self
                 .context_names
                 .iter()
@@ -1887,7 +2055,7 @@ impl EngineState {
                 .map(|(name, _)| name.clone())
                 .or_else(|| match self.tempos.get(&t)?.owner {
                     TempoOwner::Voice(v) => self.display_name(v),
-                    TempoOwner::Group(g) => self.groups.get(&g).map(|g| g.name.clone()),
+                    TempoOwner::Group(g) => self.group_path(g),
                     TempoOwner::Context => None,
                 }),
             AnyId::Proc(p) => self.proc_path(p),
@@ -2021,7 +2189,9 @@ impl EngineState {
                 said.push_str(&format!("; {}", effects.join(", ")));
                 again = true;
             }
-            warns.push((Code::WaitingLineDropped, said));
+            if !line.timer {
+                warns.push((Code::WaitingLineDropped, said));
+            }
         }
         // lines nested in a dropped one never arrive: what they made and
         // removed is undone too, silently
@@ -2057,12 +2227,60 @@ impl EngineState {
         self.assets_dir = dir;
     }
 
+    /// `drums`, or `verse.drums` if there is another group called `drums`.
+    pub fn group_path(&self, g: GroupId) -> Option<String> {
+        let r = self.groups.get(&g)?;
+        let mut around = r.parent;
+        let mut inside = false;
+        if let Some((from, place)) = &self.copying {
+            if *from == g {
+                return Some(place.clone());
+            }
+            inside = self.is_within(g, *from);
+        }
+        if !inside {
+            let waits = self.is_pending(AnyId::Group(g));
+            let there = |id| self.sees_group(id) || waits && !self.staging;
+            let mut others = self.groups.values().filter(|o| o.name == r.name);
+            around = around.filter(|_| others.any(|o| o.id != g && there(o.id)));
+        }
+        Some(match around.and_then(|p| self.group_path(p)) {
+            Some(p) => format!("{p}.{}", r.name),
+            None => r.name.clone(),
+        })
+    }
+
+    /// `g` isn't called `name` any more; another group may be.
+    pub(crate) fn drop_group_name(&mut self, name: &str, g: GroupId) {
+        if self.group_names.get(name) != Some(&g) {
+            return;
+        }
+        self.group_names.remove(name);
+        let mut others = self.groups.values().filter(|r| r.name == name && r.id != g);
+        let other = others.find(|r| !self.in_limbo(AnyId::Group(r.id)));
+        if let Some(o) = other.map(|r| r.id) {
+            self.group_names.insert(name.to_string(), o);
+        }
+    }
+
     /// `kick` or `g.kick`.
     pub fn display_name(&self, voice: VoiceId) -> Option<String> {
         let v = self.voices.get(&voice)?;
-        match v.group.and_then(|g| self.groups.get(&g)) {
-            Some(g) => Some(format!("{}.{}", g.name, v.name)),
-            None => Some(v.name.clone()),
+        match v.group.and_then(|g| self.group_path(g)) {
+            Some(g) if self.bare != Some(voice) => Some(format!("{g}.{}", v.name)),
+            _ => Some(v.name.clone()),
+        }
+    }
+
+    /// `kick`, or `drums.kick` if another group has a `kick` too.
+    pub(crate) fn short_name(&self, voice: VoiceId) -> Option<String> {
+        let v = self.voices.get(&voice)?;
+        let other = |r: &VoiceRepr| r.name == v.name && r.id != voice;
+        let from = self.copying.as_ref().map(|c| c.0);
+        let copied = from.is_some_and(|f| v.group.is_some_and(|g| self.is_within(g, f)));
+        match copied || self.voices.values().any(other) {
+            true => self.display_name(voice),
+            false => Some(v.name.clone()),
         }
     }
 
@@ -2185,6 +2403,13 @@ impl EngineState {
         }
 
         self.ids.voices.free(voice);
+        // (only a line that waits can name it still: on the clock it heard, if
+        // that has a name)
+        let heard = Some(removed.tempo).filter(|t| {
+            let shared = |r: &super::TempoRepr| r.owner == TempoOwner::Context;
+            self.tempos.get(t).is_some_and(shared) && self.main_id() != Some(*t)
+        });
+        self.forget_clock_of(super::follow::ClockOf::Voice(voice), heard);
         // a comp that listened to it goes back to its own input (W110)
         self.drop_key_refs(KeyTarget::Voice(voice), &display);
         self.drop_packets_of(ProcOwner::Voice(voice));

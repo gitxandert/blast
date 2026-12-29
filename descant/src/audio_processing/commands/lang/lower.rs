@@ -5,17 +5,23 @@
 use super::ast::*;
 use super::errors::{Code, LangErr, Span, not_here};
 use super::names::{
-    Named, OUT, any_id, article, check_new, fx_language_kind, lookup, morph_of, only_vis_waits,
+    Named, OUT, any_id, article, check_new, fx_language_kind, groups_named, lookup, lookup_from,
+    member_named, morph_of, only_vis_waits, shorten, spread, voices_named,
 };
+use super::roll::{self, Dice, Part as SetPart, Sets};
 use super::schema::{
-    Checked, CheckedSetting, MELO_SETTINGS, check_items, check_melo_value, db_to_linear, eval_num,
-    hz_is_a_rate, kind_word, melo_setting, not_built, pitch_semitones, schema,
+    Checked, CheckedSetting, MELO_SETTINGS, SettingSpec, check_items, check_melo_value,
+    db_to_linear, eval_num, hz_is_a_rate, kind_word, melo_setting, not_built, pitch_semitones,
+    schema,
 };
-use super::vars::{self, VarValue};
+use super::vars::{self, VarValue, Vars};
+use crate::audio_processing::commands::follow::{ClockOf, Follow};
 use crate::audio_processing::commands::procs::lfo::LfoChange;
+use crate::audio_processing::commands::procs::rnd::RndRepr;
 use crate::audio_processing::commands::procs::seq::{
     Euclid, MeloOrder, NewSeq, RecvSpec, SeqChange, SeqStep, SlotGen, TrigTarget,
 };
+use crate::audio_processing::commands::recipes::{Recipe, RecipeOf, RecipePart};
 use crate::audio_processing::commands::reprs::{
     DEFAULT_PERIOD, EngineState, PacketId, Target as Eng, schedule_count,
 };
@@ -26,10 +32,10 @@ use crate::audio_processing::commands::tempo::{
 use crate::audio_processing::commands::track::{TrackSource, engine_rate, is_raw_path, read_track};
 use crate::audio_processing::commands::vis::{VisAct, VisId, VisOp};
 use crate::audio_processing::commands::{
-    AnyId, BatchArgs, ClockRun, CmdErr, CmdProcessor, Command, FxOwner, GlideRef, GroupId, Parsed,
-    ProcId, ProcOp, ProcOwner, QuitArgs, RESERVED_ALL, ResampleMode, ShiftMode, TempoId, TempoLink,
-    TempoOwner, TempoTarget, VoiceId, VoiceMode, VoiceSrc, WhenSpec, cannot_stage,
-    creates_or_removes,
+    AnyId, BatchArgs, ClockRun, CmdErr, CmdProcessor, Command, CutArgs, FxOwner, GlideRef, GroupId,
+    MuteArgs, Parsed, ProcId, ProcOp, ProcOwner, QuitArgs, RESERVED_ALL, ResampleMode, ShiftMode,
+    TempoId, TempoLink, TempoOwner, TempoTarget, VoiceId, VoiceMode, VoiceSrc, WhenSpec,
+    cannot_stage, creates_or_removes,
 };
 use crate::audio_processing::dsc_time::dsc_time::TempoUnit;
 use crate::audio_processing::dsc_time::sample_rate;
@@ -63,11 +69,22 @@ mod fx;
 mod tuning;
 mod vis;
 mod wave;
+pub(super) use lfo::unit_text;
 pub(crate) use wave::note_hz;
 mod lfo;
 mod random;
+mod reroll;
+mod timers;
 
 use vis::vis_act;
+
+pub(super) use reroll::Late;
+pub(super) use timers::Timer;
+
+/// A recipe as a value that draws once.
+pub(super) fn recipe_value(recipe: &str) -> Option<Value> {
+    reroll::read_value(recipe).ok().map(reroll::drawn_once)
+}
 
 use chain::{Chain, Lowered, watch_list};
 
@@ -157,28 +174,32 @@ impl Glide {
     }
 }
 
-/// E402: a depth in `st` or `c` on something that isn't pitch.
+/// E402: a depth in `st` or `c` on something that isn't pitch, or one that
+/// is a time on something that isn't a delay's time (`timed_ok`).
 pub(super) fn check_depth_unit(
     checked: &Checked,
     target: Option<&str>,
     now: Option<&str>,
+    timed_ok: bool,
 ) -> Result<(), LangErr> {
     let Some(d) = checked.setting("depth") else {
         return Ok(());
     };
     // a random value's arguments count too
-    let pitchy = match d.value {
-        Value::Pitch(..) => true,
+    let any = |is: fn(&Value) -> bool| match d.value {
         Value::Random(r) => match &r.kind {
-            RandomKind::Rand { lo, hi, step } => [lo, hi]
-                .into_iter()
-                .chain(step.as_ref())
-                .any(|v| matches!(v, Value::Pitch(..))),
-            RandomKind::Pick(values) => values.iter().any(|v| matches!(v, Value::Pitch(..))),
+            RandomKind::Roll { lo, hi, step } => [lo, hi].into_iter().chain(step.as_ref()).any(is),
+            RandomKind::Pick(values) => values.iter().any(is),
         },
-        _ => false,
+        v => is(v),
     };
-    if !pitchy || target.or(now) == Some("pitch") {
+    if any(|v| matches!(v, Value::Duration(..))) && !timed_ok {
+        return Err(wrong_type(
+            d.span,
+            "a time is for a depth on a delay's time (to=d.time depth=4ms)",
+        ));
+    }
+    if !any(|v| matches!(v, Value::Pitch(..))) || target.or(now) == Some("pitch") {
         return Ok(());
     }
     Err(wrong_type(
@@ -207,6 +228,59 @@ pub(super) struct Out {
     /// How many statements that wait it holds the commands of itself, not in
     /// an entry (`EngineState::stage_end`): the entry it goes in takes them.
     pub(super) filed: u64,
+    /// Where each statement of a `reroll` that waits ends in `cmds`, and how
+    /// many were filed by then: each goes in an entry of its own.
+    pub(super) cuts: Vec<(usize, u64)>,
+    /// Entries due when the glide of a `reroll` ends, and in a line that doesn't
+    /// wait those of a timer. They come after what the line does itself, and
+    /// have no number yet.
+    pub(super) late: Vec<Late>,
+    /// The voices it made by copying one, whose recipes are theirs already.
+    pub(super) copied: Vec<VoiceId>,
+    /// The same for groups.
+    copied_groups: Vec<GroupId>,
+    /// Those voices of them whose original plays.
+    playing: Vec<VoiceId>,
+    /// The group it made last.
+    made_group: Option<GroupId>,
+}
+
+impl Out {
+    /// The commands as statements, each with how many filed ones it is; the
+    /// late entries last. (`filed` is then what those hold themselves.)
+    pub(super) fn take_statements(&mut self, es: &mut EngineState) -> Vec<(Vec<Command>, u64)> {
+        let mut cmds = std::mem::take(&mut self.cmds);
+        let mut out = Vec::new();
+        let (mut at, mut taken) = (0, 0);
+        for (end, filed) in std::mem::take(&mut self.cuts) {
+            let rest = cmds.split_off(end - at);
+            out.push((std::mem::replace(&mut cmds, rest), filed - taken));
+            (at, taken) = (end, filed);
+        }
+        if !cmds.is_empty() {
+            out.push((cmds, self.filed - taken));
+        }
+        out.extend(self.take_late(es));
+        out
+    }
+
+    /// The late entries, their records filed after the others.
+    pub(super) fn take_late(&mut self, es: &mut EngineState) -> Vec<(Vec<Command>, u64)> {
+        let mut out = Vec::new();
+        for (cmd, recs) in std::mem::take(&mut self.late) {
+            es.stage_log.extend(recs);
+            out.push((vec![cmd], 0));
+        }
+        out
+    }
+}
+
+/// A statement with its values drawn, and how they were made.
+struct Ready {
+    stmt: Stmt,
+    sets: Vec<Sets>,
+    /// It had rolls.
+    rolls: bool,
 }
 
 /// A file to write: where, the text, and where it was asked for.
@@ -588,6 +662,7 @@ impl CmdProcessor {
         let runner_before = self.runner.clone();
         let clear_before = self.clear_requested;
         self.outbox.clear();
+        self.silent = Default::default();
         let mut out = Out::default();
         for line in &script.lines {
             if let Err(Errs(errs)) = self.lower_line(line, &mut out) {
@@ -598,12 +673,16 @@ impl CmdProcessor {
                 return Err(errs);
             }
         }
+        out.warns.extend(self.silent_warnings());
+        if !out.cmds.is_empty() || !self.vars.same_as(&snapshot.1) {
+            self.withdraw_rounds(&mut out);
+        }
         let Out {
             mut cmds,
             warns,
             mut texts,
             writes,
-            filed: _,
+            ..
         } = out;
         self.send_shifters(&mut cmds);
         // the writes wait until every line lowered; a failed write is
@@ -655,20 +734,54 @@ impl CmdProcessor {
     }
 
     pub(super) fn lower_line(&mut self, line: &Line, out: &mut Out) -> Res<()> {
+        self.settle_sides();
         if line.is_simple() && line.when.is_none() {
             for stmt in line.stmts() {
                 self.lower_stmt(stmt, out)?;
+                self.note_silent_starts(stmt, line.span);
             }
             // a random value that counts on its owner's clock follows it
             self.rnds_follow_owner_clocks(out);
+            self.number_entries(line, out)?;
         } else {
             self.lower_timed(line, out)?;
+            self.silent.forget_moves();
         }
         // what the line removed: pipes it emptied (W102), waiting lines it
         // dropped (W103)
         for (code, msg) in self.engine_state.settle_warnings() {
             out.warns.push(LangErr::new(code, line.span, msg));
         }
+        self.settle_silent_starts();
+        Ok(())
+    }
+
+    // The entries that a `reroll` leaves behind in a line that doesn't wait:
+    // what changes when its glide ends, and its timer's.
+    fn number_entries(&mut self, line: &Line, out: &mut Out) -> Res<()> {
+        if self.engine_state.staging {
+            return Ok(());
+        }
+        let late = out.take_late(&mut self.engine_state);
+        if late.is_empty() {
+            return Ok(());
+        }
+        let cmds: Vec<Command> = late.into_iter().flat_map(|(cmds, _)| cmds).collect();
+        let limit = u64::from(self.engine_state.limits.scheduled);
+        let count: u64 = cmds.iter().map(schedule_count).sum();
+        if self.engine_state.scheduled_pending() + count > limit {
+            return Err(LangErr::new(
+                Code::LimitReached,
+                line.span,
+                format!("too many waiting lines ({limit})"),
+            )
+            .with_hint("wait for one to fire")
+            .into());
+        }
+        let mut cmd = Command::Batch(BatchArgs { cmds });
+        self.engine_state.note_scheduled(&line.text, &mut cmd);
+        self.note_timers(&cmd);
+        out.push(cmd);
         Ok(())
     }
 
@@ -681,7 +794,7 @@ impl CmdProcessor {
         let when = line.when.as_ref();
         let n = line.parts.len();
         if let Some(when) = when {
-            let beats = vars::eval(&self.vars, &when.n)?;
+            let beats = vars::eval(&self.vars_there(), &when.n)?;
             if !(beats.is_finite() && beats > 0.0) {
                 return Err(LangErr::new(
                     Code::OutOfRange,
@@ -716,7 +829,7 @@ impl CmdProcessor {
             }
             for stmt in stmts {
                 let span = match stmt {
-                    Stmt::Object(_) | Stmt::Action(_) => continue,
+                    Stmt::Object(_) | Stmt::Action(_) | Stmt::Reroll(_) => continue,
                     // the running script's own `end` waits like any statement
                     Stmt::End(e) if e.name.is_none() && e.after.is_none() => continue,
                     Stmt::End(e) => e.span,
@@ -786,6 +899,7 @@ impl CmdProcessor {
                 Part::And(stmts) => {
                     let mut each = Vec::with_capacity(stmts.len());
                     let mut count = 0;
+                    let mut late = Vec::new();
                     for stmt in stmts {
                         let mut inner = Out::default();
                         // the right side of `then` and the lines of a
@@ -798,12 +912,12 @@ impl CmdProcessor {
                         self.engine_state.staging = prev;
                         lowered_stmt?;
                         count += inner.filed;
-                        let Out {
-                            cmds, warns, texts, ..
-                        } = inner;
-                        out.warns.extend(warns);
-                        out.texts.extend(texts);
-                        if i == 0 && when.is_some() && cmds.iter().any(creates_or_removes) {
+                        out.warns.append(&mut inner.warns);
+                        out.texts.append(&mut inner.texts);
+                        late.append(&mut inner.late);
+                        let parts = inner.take_statements(&mut self.engine_state);
+                        let cmds = || parts.iter().flat_map(|(cmds, _)| cmds);
+                        if i == 0 && when.is_some() && cmds().any(creates_or_removes) {
                             return Err(LangErr::new(
                                 Code::CannotWait,
                                 waits_for(i),
@@ -812,10 +926,19 @@ impl CmdProcessor {
                             .with_hint("start it with 'then', or schedule a start instead")
                             .into());
                         }
-                        if waits && cmds.iter().any(cannot_stage) {
+                        if waits && cmds().any(cannot_stage) {
                             return Err(cannot_stage_err(waits_for(i)).into());
                         }
-                        each.push(cmds);
+                        each.extend(parts);
+                    }
+                    let mut after = Out {
+                        late,
+                        ..Out::default()
+                    };
+                    each.extend(after.take_late(&mut self.engine_state));
+                    // (the first part runs in its turn, the others wait)
+                    if i == 0 && when.is_none() {
+                        self.silent.keep_moves();
                     }
                     // what this part removed goes now, before a later part
                     // is given a freed ID: nothing of this line is a waiting
@@ -827,7 +950,7 @@ impl CmdProcessor {
                     }
                     // as the part left it: what it removed isn't watched,
                     // what it made is, even under an ID it freed
-                    let mut watch = watch_list(each.iter().flatten(), i > 0);
+                    let mut watch = watch_list(each.iter().flat_map(|(cmds, _)| cmds), i > 0);
                     watch.retain(|g| match g {
                         GlideRef::Object(id) => self.engine_state.has_object(*id),
                         _ => true,
@@ -861,7 +984,7 @@ impl CmdProcessor {
                 .with_hint("name one: ... at 4 by main")
                 .into());
             };
-            let beats = vars::eval(&self.vars, &w.n)?;
+            let beats = vars::eval(&self.vars_there(), &w.n)?;
             let when_spec = match w.word {
                 WhenWord::At => WhenSpec::At {
                     tempo,
@@ -904,6 +1027,7 @@ impl CmdProcessor {
         // (a line `check` reads as if it waited: its first part is no entry's)
         self.engine_state.note_ran(own);
         self.engine_state.note_scheduled(&line.text, &mut cmd);
+        self.note_timers(&cmd);
         out.push(cmd);
         Ok(())
     }
@@ -925,7 +1049,10 @@ impl CmdProcessor {
         }
         let now = self.engine_state.clone();
         self.engine_state.lay_plans();
+        let planned = self.planned_vars_of(&now);
+        let vars = std::mem::replace(&mut self.vars, planned);
         let out = f(self);
+        self.vars = vars;
         self.engine_state = now;
         out
     }
@@ -1039,8 +1166,8 @@ impl CmdProcessor {
     /// The clock of a statement's first target, if it names one that exists.
     fn stmt_clock(&self, stmt: &Stmt) -> Option<TempoId> {
         let path_clock = |t: &Target| match t {
-            Target::Path(path) => lookup(&self.engine_state, path)
-                .ok()
+            Target::Path(path) => (spread(&self.engine_state, path).first())
+                .and_then(|path| lookup(&self.engine_state, path).ok())
                 .and_then(|n| self.named_clock(n)),
             Target::Track(..) => None,
         };
@@ -1061,16 +1188,95 @@ impl CmdProcessor {
     // A statement of a line that waits is filed as it lowers (PKb2): what it
     // makes and removes in the mirror, until its entry is numbered.
     fn lower_stmt(&mut self, stmt: &Stmt, out: &mut Out) -> Res<()> {
+        // (these file what they do themselves)
+        match stmt {
+            Stmt::Reroll(r) => return self.lower_reroll(r, out),
+            Stmt::Let(l) => return self.lower_let(l, out),
+            _ => {}
+        }
         if !self.engine_state.staging {
             return self.lower_stmt_now(stmt, out);
         }
-        // one that changes no object is about what plays (`state`)
-        if matches!(stmt, Stmt::Query(_) | Stmt::Let(_) | Stmt::Source(_)) {
+        // one that changes no object is done now (a `state` when the line runs)
+        let state = matches!(stmt, Stmt::Query(Query::State(..)));
+        if matches!(stmt, Stmt::Query(_) | Stmt::Source(_)) && !state {
             return self.lower_stmt_now(stmt, out);
         }
+        // `$x` is what the lines before it will have made it
+        let planned = self.planned_vars();
+        let vars = std::mem::replace(&mut self.vars, planned);
+        let done = match self.split(stmt) {
+            Ok(None) => self.filed(out, |me, out| me.lower_stmt_now(stmt, out)),
+            Ok(Some(each)) => self.lower_split(each, out),
+            Err(e) => Err(e),
+        };
+        self.vars = vars;
+        done
+    }
+
+    // A statement that waits for a voice in several groups is one for each, as
+    // if they were written out with `and`: one that is gone by then takes only
+    // its own with it. None if it isn't about such a voice.
+    fn split(&mut self, stmt: &Stmt) -> Res<Option<Vec<Ready>>> {
+        self.with_plans(|me| {
+            let es = &me.engine_state;
+            match stmt {
+                Stmt::Object(o) if voice_paths(es, o).len() > 1 => {
+                    let ready = me.ready(stmt)?;
+                    let Stmt::Object(o) = &ready.stmt else {
+                        return Ok(None);
+                    };
+                    let Target::Path(from) = &o.target else {
+                        return Ok(None);
+                    };
+                    let one = |path: Vec<Ident>| Ready {
+                        sets: ready.sets.iter().map(|s| s.moved(from, &path)).collect(),
+                        stmt: Stmt::Object(Object {
+                            target: Target::Path(path),
+                            ..o.clone()
+                        }),
+                        rolls: ready.rolls,
+                    };
+                    let paths = voice_paths(&me.engine_state, o);
+                    Ok(Some(paths.into_iter().map(one).collect()))
+                }
+                Stmt::Action(a) => {
+                    let ActionTargets::List(list) = &a.targets else {
+                        return Ok(None);
+                    };
+                    let all = spread_targets(es, list);
+                    if all.len() == list.len() {
+                        return Ok(None);
+                    }
+                    let one = |t: Target| Ready {
+                        stmt: Stmt::Action(Action {
+                            targets: ActionTargets::List(vec![t]),
+                            ..a.clone()
+                        }),
+                        sets: Vec::new(),
+                        rolls: false,
+                    };
+                    Ok(Some(all.into_iter().map(one).collect()))
+                }
+                _ => Ok(None),
+            }
+        })
+    }
+
+    fn lower_split(&mut self, each: Vec<Ready>, out: &mut Out) -> Res<()> {
+        let (n, warned) = (each.len(), out.warns.len());
+        for one in each {
+            self.as_statement(out, |me, out| me.lower_ready(one, out))?;
+        }
+        said_once(&mut out.warns, warned, n);
+        Ok(())
+    }
+
+    /// Files what `f` does in the mirror until its entry is numbered.
+    fn filed(&mut self, out: &mut Out, f: impl FnOnce(&mut Self, &mut Out) -> Res<()>) -> Res<()> {
         let mark = self.engine_state.stage_begin();
         let n = out.cmds.len();
-        if let Err(e) = self.lower_stmt_now(stmt, out) {
+        if let Err(e) = f(self, out) {
             self.engine_state.stage_abort(mark);
             return Err(e);
         }
@@ -1091,21 +1297,73 @@ impl CmdProcessor {
     }
 
     fn lower_stmt_now(&mut self, stmt: &Stmt, out: &mut Out) -> Res<()> {
+        let ready = self.ready(stmt)?;
+        self.lower_ready(ready, out)
+    }
+
+    fn ready(&mut self, stmt: &Stmt) -> Res<Ready> {
         // `$x` and `(expr)` become plain numbers first
         let mut stmt = stmt.clone();
+        let mut sets = roll::take_sets(&mut stmt, &self.vars);
         vars::substitute(&self.vars, &mut stmt)?;
-        let stmt = &stmt;
-        match stmt {
+        // then the rolls
+        let rolls = self.draw_rolls(&mut stmt)?;
+        roll::put_values(&stmt, &mut sets);
+        if let Stmt::Object(o) = &mut stmt {
+            shorten_target(&self.engine_state, o);
+            roll::spread_pipes(&self.engine_state, o, &mut sets);
+        }
+        Ok(Ready { stmt, sets, rolls })
+    }
+
+    fn lower_ready(&mut self, ready: Ready, out: &mut Out) -> Res<()> {
+        let (places, at) = match &ready.stmt {
+            Stmt::Object(o) => (true, Some(o.span)),
+            Stmt::Action(_) => (true, None),
+            _ => (false, None),
+        };
+        // (one that waiting lines made is no fault of this line)
+        let at = at.filter(|_| self.engine_state.clock_circle().is_none());
+        self.lower_parts(ready, out)?;
+        if places {
+            for cmd in self.settle_follow() {
+                out.push(cmd);
+            }
+        }
+        if let Some(span) = at
+            && let Some(t) = self.engine_state.clock_circle()
+        {
+            let es = &self.engine_state;
+            let name = match t {
+                TempoTarget::Voice(v) => es.display_name(v).unwrap_or_default(),
+                TempoTarget::Group(g) => es.group_path(g).unwrap_or_default(),
+                TempoTarget::Proc(_) => String::new(),
+            };
+            let text = format!("'{name}' would follow itself");
+            return Err(LangErr::new(Code::WrongType, span, text).into());
+        }
+        Ok(())
+    }
+
+    fn lower_parts(&mut self, ready: Ready, out: &mut Out) -> Res<()> {
+        let Ready { stmt, sets, rolls } = ready;
+        match &stmt {
             Stmt::Object(o) => {
-                self.lower_object(o, out)?;
+                let warned = out.warns.len();
+                self.lower_each(o, &sets, out)?;
+                if rolls {
+                    // another draw of the same value isn't news
+                    let mut i = 0;
+                    out.warns.retain(|w| {
+                        i += 1;
+                        i <= warned || w.code != Code::ChangesNothing
+                    });
+                }
                 Ok(())
             }
             Stmt::Action(a) => self.lower_action(a, out),
-            Stmt::Let(l) => {
-                let value: VarValue = vars::let_value(&self.vars, l)?;
-                self.vars.set(&l.name.name, value);
-                Ok(())
-            }
+            // (`lower_stmt` takes them)
+            Stmt::Let(_) | Stmt::Reroll(_) => Ok(()),
             Stmt::Source(s) => self.lower_source(s, out),
             Stmt::Folder(f) => self.lower_folder(f, out),
             Stmt::End(e) => self.lower_end(e, out),
@@ -1122,16 +1380,20 @@ impl CmdProcessor {
                 Ok(())
             }
             Stmt::Query(Query::State(path, to)) => {
-                let mut text = self.state_text(path.as_deref())?;
+                // (a name that isn't there is an error now, also in a line that waits)
+                let text = self.state_answer(path.as_deref(), to.is_none())?;
+                if self.engine_state.staging {
+                    let to = to.as_ref().map(|to| (self.write_target(to), to.span()));
+                    let side = crate::audio_processing::commands::edits::Side::State(
+                        path.clone(),
+                        to,
+                        Box::new(self.vars.clone()),
+                    );
+                    self.engine_state.side_do(side);
+                    return Ok(());
+                }
                 match to {
-                    None => {
-                        // the scripts that are running, as a comment (the
-                        // output stays valid input)
-                        if path.is_none() {
-                            text.push_str(&self.runner.describe());
-                        }
-                        out.texts.push(text)
-                    }
+                    None => out.texts.push(text),
                     Some(to) => out.writes.push(Write {
                         path: self.write_target(to),
                         text,
@@ -1155,6 +1417,206 @@ impl CmdProcessor {
                 Ok(())
             }
         }
+    }
+
+    /// Lowers an object statement for each voice it means (`stab` in two
+    /// groups is two voices), and keeps the recipes of its values.
+    fn lower_each(&mut self, o: &Object, sets: &[Sets], out: &mut Out) -> Res<()> {
+        let paths = voice_paths(&self.engine_state, o);
+        let from = match &o.target {
+            Target::Path(from) if !paths.is_empty() => from,
+            _ => {
+                let before = self.recipe_objects(sets);
+                self.lower_object(o, out)?;
+                self.keep_recipes(sets, &before, out);
+                return Ok(());
+            }
+        };
+        let mut o = o.clone();
+        let warned = out.warns.len();
+        for path in &paths {
+            let sets: Vec<Sets> = sets.iter().map(|s| s.moved(from, path)).collect();
+            o.target = Target::Path(path.clone());
+            let before = self.recipe_objects(&sets);
+            self.lower_object(&o, out)?;
+            self.keep_recipes(&sets, &before, out);
+        }
+        said_once(&mut out.warns, warned, paths.len());
+        Ok(())
+    }
+
+    /// What `state` answers; `shown` if it is printed.
+    fn state_answer(&self, path: Option<&[Ident]>, shown: bool) -> Res<String> {
+        let mut text = self.state_text(path)?;
+        // the scripts that are running, as a comment (the output stays valid
+        // input)
+        if shown && path.is_none() {
+            text.push_str(&self.runner.describe());
+        }
+        Ok(text)
+    }
+
+    // ---- rolls ----
+
+    /// Draws the rolls of `stmt`; false if it has none. The line is tried with
+    /// every end and value first, so that an error never depends on the draw.
+    fn draw_rolls(&mut self, stmt: &mut Stmt) -> Res<bool> {
+        let tries = roll::tries(stmt)?;
+        if tries == 0 {
+            return Ok(false);
+        }
+        let es = &self.engine_state;
+        let voice = matches!(stmt, Stmt::Object(Object { target: Target::Path(p), .. })
+            if matches!(lookup(es, &spread(es, p)[0]), Ok(Named::Voice(_))));
+        for i in 0..tries {
+            let mut tried = stmt.clone();
+            roll::draw_all(&mut tried, voice, &mut Dice::Try(i))?;
+            let Stmt::Object(o) = &mut tried else {
+                continue;
+            };
+            roll::spread_pipes(&self.engine_state, o, &mut []);
+            let before = (
+                self.engine_state.clone(),
+                self.silent.clone(),
+                self.checking,
+            );
+            self.checking = true;
+            let result = self.lower_each(o, &[], &mut Out::default());
+            (self.engine_state, self.silent, self.checking) = before;
+            result?;
+        }
+        roll::draw_all(stmt, voice, &mut Dice::new())?;
+        Ok(true)
+    }
+
+    // the object a statement is about, as the mirror stands
+    fn recipe_object(&self, s: &Sets) -> Option<(RecipeOf, Kind)> {
+        s.paths.iter().find_map(|path| {
+            let named = lookup(&self.engine_state, path).ok()?;
+            let kind = match s.kind {
+                Some(Kind::Morph) if named.kind() == Kind::Vis => Kind::Morph,
+                Some(k) if k != named.kind() => return None,
+                _ => named.kind(),
+            };
+            let id = match named {
+                Named::Packet(p) => RecipeOf::Packet(p),
+                Named::Vis(v) => RecipeOf::Vis(v),
+                named => RecipeOf::Object(any_id(named)),
+            };
+            Some((id, kind))
+        })
+    }
+
+    fn recipe_objects(&self, sets: &[Sets]) -> Vec<Option<RecipeOf>> {
+        if self.engine_state.recipes.is_empty() {
+            return Vec::new();
+        }
+        let of = |s: &Sets| self.recipe_object(s).map(|(id, _)| id);
+        sets.iter().map(of).collect()
+    }
+
+    /// Writes down how the values a statement set were made, and ends the
+    /// recipes of those it set plainly. `before`: the objects that were there.
+    fn keep_recipes(&mut self, sets: &[Sets], before: &[Option<RecipeOf>], out: &mut Out) {
+        let rolled = |s: &Sets| s.sets.iter().any(|x| x.recipe.is_some());
+        if self.engine_state.recipes.is_empty() && !sets.iter().any(rolled) {
+            return;
+        }
+        let mut sets = sets.to_vec();
+        for i in 0..sets.len() {
+            let Some((id, kind)) = self.recipe_object(&sets[i]) else {
+                continue;
+            };
+            // an ID can be used again
+            let copied = match id {
+                RecipeOf::Object(AnyId::Voice(v)) => out.copied.contains(&v),
+                RecipeOf::Object(AnyId::Group(g)) => out.copied_groups.contains(&g),
+                _ => false,
+            };
+            if before.get(i).copied().flatten() != Some(id) && !copied {
+                self.engine_state.recipes.forget(id);
+            }
+            // a packet's `on` and `in` are its seqs'
+            if let RecipeOf::Packet(pk) = id {
+                let shared = |p: &SetPart| matches!(p, SetPart::On | SetPart::In);
+                let of_seqs: Vec<_> = (sets[i].sets.iter())
+                    .filter(|x| shared(&x.part))
+                    .cloned()
+                    .collect();
+                sets[i].sets.retain(|x| !shared(&x.part));
+                let block = i + 1..i + 1 + sets[i].block;
+                if block.is_empty() {
+                    let seqs = self.engine_state.packets.get(&pk).map(|p| p.seqs.clone());
+                    for p in seqs.unwrap_or_default() {
+                        let of = RecipeOf::Object(AnyId::Proc(p));
+                        of_seqs
+                            .iter()
+                            .for_each(|x| self.keep(of, Kind::Seq, x, out));
+                    }
+                }
+                for seq in &mut sets[block] {
+                    for x in &of_seqs {
+                        if !seq.sets.iter().any(|own| own.part == x.part) {
+                            seq.sets.push(x.clone());
+                        }
+                    }
+                }
+            }
+            for x in &sets[i].sets {
+                self.keep(id, kind, x, out);
+            }
+        }
+    }
+
+    fn keep(&mut self, id: RecipeOf, kind: Kind, x: &roll::Set, out: &mut Out) {
+        let known = |specs: &'static [SettingSpec], name: &str| {
+            (specs.iter())
+                .find(|s| s.name == name || (name.len() == 1 && name.starts_with(s.short)))
+                .map(|s| s.name)
+        };
+        let part = match &x.part {
+            SetPart::Setting(n) => known(schema(kind).settings, n).map(RecipePart::Setting),
+            SetPart::Receiver(i, n) => {
+                known(&MELO_SETTINGS, n).map(|n| RecipePart::Receiver(*i, n))
+            }
+            SetPart::In => Some(RecipePart::In),
+            SetPart::On => Some(RecipePart::On),
+            SetPart::Clock => Some(RecipePart::Clock),
+            SetPart::Steps => Some(RecipePart::Steps),
+            SetPart::Notes(i) => Some(RecipePart::Notes(*i)),
+        };
+        let Some(part) = part else { return };
+        self.drop_late(id, part, out);
+        let recipes = &mut self.engine_state.recipes;
+        // what this takes the place of
+        const TUNINGS: [&str; 3] = ["edo", "ratios", "cents"];
+        let gone: &[RecipePart] = match (kind, part) {
+            (Kind::Wave, RecipePart::Setting("freq")) => &[RecipePart::Setting("ratio")],
+            (Kind::Wave, RecipePart::Setting("ratio")) => &[RecipePart::Setting("freq")],
+            (Kind::Seq, RecipePart::Setting("jitter")) => {
+                &[RecipePart::Setting("early"), RecipePart::Setting("late")]
+            }
+            (Kind::Seq, RecipePart::Setting("early" | "late")) => &[RecipePart::Setting("jitter")],
+            (Kind::Seq, RecipePart::Setting("steps")) => &[RecipePart::Steps],
+            (Kind::Seq, RecipePart::Steps) => &[RecipePart::Setting("steps")],
+            _ => &[],
+        };
+        for g in gone {
+            recipes.set(id, *g, None);
+        }
+        if let (Kind::Tuning, RecipePart::Setting(name)) = (kind, part)
+            && TUNINGS.contains(&name)
+        {
+            for t in TUNINGS {
+                recipes.set(id, RecipePart::Setting(t), None);
+            }
+        }
+        let recipe = x.recipe.as_ref().map(|text| Recipe {
+            value: x.value.clone(),
+            text: text.clone(),
+            again: false,
+        });
+        recipes.set(id, part, recipe);
     }
 
     // ---- errors ----
@@ -1225,7 +1687,16 @@ impl CmdProcessor {
             return self.lower_env_stmt(o, None, out);
         }
 
-        let found = lookup(&self.engine_state, path);
+        let found = match lookup(&self.engine_state, path) {
+            // a voice in several groups
+            Err(e) if e.code == Code::AmbiguousPath && o.kind.is_some() => {
+                match voices_named(&self.engine_state, &name.name).first() {
+                    Some(&v) if path.len() == 1 => Ok(Named::Voice(v)),
+                    _ => Err(e),
+                }
+            }
+            found => found,
+        };
         // a name whose object waits for its removal is still in use (PKb3)
         if let Ok(n) = &found
             && o.kind.is_some()
@@ -1529,6 +2000,7 @@ impl CmdProcessor {
             .voices_using_track(repr.id)
             .into_iter()
             .filter_map(|v| es.display_name(v))
+            .chain(es.reverbs_using_track(name))
             .collect();
         if !users.is_empty() {
             return Err(LangErr::new(
@@ -1536,7 +2008,7 @@ impl CmdProcessor {
                 span,
                 format!("can't remove track '{name}': used by {}", users.join(", ")),
             )
-            .with_hint("remove those voices first (remove kick)")
+            .with_hint("remove those first (remove kick)")
             .into());
         }
         // checked above, so the track is there
@@ -1752,6 +2224,117 @@ impl CmdProcessor {
             .map_err(|e| self.cmd_err(e, span))?;
         out.push(cmd);
         Ok(true)
+    }
+
+    /// `on` and `follow=` for a voice or a group that is there. True if either
+    /// is another one than before.
+    fn put_on_own(
+        &mut self,
+        t: TempoTarget,
+        name: &str,
+        checked: &Checked,
+        out: &mut Out,
+    ) -> Res<bool> {
+        let before = clock_of(&self.engine_state, t);
+        let mut changed = false;
+        if let Some(on) = checked.on {
+            let span = clock_ref_span(on);
+            let (choice, link) = self.resolve_on(Some(on), span)?;
+            self.not_itself(t, name, link, span)?;
+            let mut cmds = Vec::new();
+            changed |= (self.set_own_clock(t, choice, link, &mut cmds))
+                .map_err(|e| self.cmd_err(e, span))?;
+            cmds.into_iter().for_each(|c| out.push(c));
+        }
+        let follow = checked.setting("follow");
+        if let Some(s) = follow {
+            let to = self.follow_choice(t, s)?;
+            if let Some((_, f)) = self.engine_state.clock_fields_mut(t) {
+                changed |= *f != to;
+                *f = to;
+            }
+        }
+        let span = (checked.on.map(clock_ref_span)).or(follow.map(|s| s.span));
+        let (Some(span), Some((to, link))) = (span, self.engine_state.wanted_clock(t)) else {
+            return Ok(changed);
+        };
+        self.not_itself(t, name, link, span)?;
+        if before.is_some_and(|b| b.0 != to) {
+            // a random value a waiting line will make would be made on the
+            // clock the owner leaves
+            for m in movers(&self.engine_state, t) {
+                let owner = match m {
+                    TempoTarget::Voice(v) => ProcOwner::Voice(v),
+                    TempoTarget::Group(g) => ProcOwner::Group(g),
+                    TempoTarget::Proc(_) => continue,
+                };
+                self.rnds_made(owner, span, |_| true)?;
+            }
+            let cmd = self
+                .move_to_clock(t, TempoChoice::Shared(to), link)
+                .map_err(|e| self.cmd_err(e, span))?;
+            out.push(cmd);
+        }
+        if changed
+            && follow.is_none()
+            && let Some((Some(own), f, _)) = self.engine_state.clock_fields(t)
+            && self.engine_state.own_unheard(t)
+        {
+            let to = self.engine_state.follow_text(f);
+            let own = self.engine_state.clock_of_text(own).unwrap_or_default();
+            out.warns.push(LangErr::new(
+                Code::OwnNotHeard,
+                span,
+                format!("'{name}' has follow={to}; its own clock, {own}, counts with follow=own"),
+            ));
+        }
+        Ok(changed)
+    }
+
+    fn not_itself(&self, t: TempoTarget, name: &str, link: TempoLink, span: Span) -> Res<()> {
+        if !self.engine_state.follows_itself(t, link) {
+            return Ok(());
+        }
+        let text = format!("'{name}' would follow itself");
+        Err(LangErr::new(Code::WrongType, span, text).into())
+    }
+
+    // what `follow=` names
+    fn follow_choice(&self, t: TempoTarget, s: &CheckedSetting) -> Res<Follow> {
+        let what = "follow takes own, group, or the name of a voice, a group or a clock";
+        let Value::Word(w) = s.value else {
+            return Err(wrong_type(s.span, what).into());
+        };
+        let from = match t {
+            TempoTarget::Voice(v) => ProcOwner::Voice(v),
+            TempoTarget::Group(g) => ProcOwner::Group(g),
+            TempoTarget::Proc(_) => ProcOwner::Session,
+        };
+        Ok(match w.name.as_str() {
+            "own" => Follow::Own,
+            "group" => Follow::Group,
+            _ => match lookup_from(&self.engine_state, from, &fx::word_path(w))? {
+                Named::Clock(id) => Follow::Named(ClockOf::Tempo(id)),
+                Named::Voice(v) => Follow::Named(ClockOf::Voice(v)),
+                Named::Group(g) => Follow::Named(ClockOf::Group(g)),
+                _ => return Err(wrong_type(w.span, what).into()),
+            },
+        })
+    }
+
+    /// `follow=` for a voice or a group just made.
+    fn first_follow(
+        &mut self,
+        t: TempoTarget,
+        name: &str,
+        checked: &Checked,
+        out: &mut Out,
+    ) -> Res<()> {
+        let only = Checked {
+            settings: checked.setting("follow").copied().into_iter().collect(),
+            ..Checked::default()
+        };
+        self.put_on_own(t, name, &only, out).map(|_| ())
     }
 
     /// A voice's block holds processes; only seqs are built. True if it
@@ -2487,7 +3070,7 @@ impl CmdProcessor {
         Ok(given)
     }
 
-    /// The voice parameters that were set to `rand(…)` or `pick(…)`.
+    /// The voice parameters that were set to a value with `every`.
     #[allow(clippy::type_complexity)]
     fn voice_randoms<'a>(
         checked: &Checked<'a>,
@@ -2772,12 +3355,7 @@ impl CmdProcessor {
         let tuning = self.tuning_choice(checked)?;
 
         let Some(voice) = existing else {
-            let has_waves = o.block.as_ref().is_some_and(|b| {
-                b.lines.iter().flat_map(|l| l.stmts()).any(
-                    |s| matches!(s, Stmt::Object(c) if matches!(c.kind, Some((Kind::Wave, _)))),
-                )
-            });
-            let source = self.voice_source(checked, o.span, has_waves)?;
+            let source = self.voice_source(checked, o.span, has_waves(o))?;
             if source == VoiceSrc::Waves {
                 Self::warn_waves_only(checked, &name.name, out);
             }
@@ -2827,6 +3405,7 @@ impl CmdProcessor {
                 }
             }
             if let Some(&id) = self.engine_state.voice_names.get(&name.name) {
+                self.first_follow(TempoTarget::Voice(id), &name.name, checked, out)?;
                 for &(p, value, over, span) in &randoms {
                     self.lower_voice_random(id, p, value, over, span, out)?;
                 }
@@ -2867,8 +3446,8 @@ impl CmdProcessor {
         Self::check_voice_settings(&given, repr.params, repr.slices)?;
 
         let mut changed = false;
-        if let Some(on) = checked.on {
-            changed |= self.put_on_clock(TempoTarget::Voice(voice), &name.name, on, false, out)?;
+        if checked.on.is_some() || checked.setting("follow").is_some() {
+            changed |= self.put_on_own(TempoTarget::Voice(voice), &name.name, checked, out)?;
         }
         match new_source {
             Some(VoiceSrc::Track(track)) => {
@@ -2963,7 +3542,22 @@ impl CmdProcessor {
         existing: Option<GroupId>,
         out: &mut Out,
     ) -> Res<bool> {
-        // `gain=rand(…)` is lowered once the group exists
+        // one with groups in it is made first, so that what its block declares
+        // is in it, and not free for an inner group to take
+        if existing.is_none() && self.holds_groups(o) {
+            let head = Object {
+                block: None,
+                ..o.clone()
+            };
+            self.lower_group(&head, name, checked, None, out)?;
+            let made = out.made_group;
+            let none = check_items(schema(Kind::Group), &name.name, &[], false, o.span)?;
+            self.lower_group(o, name, &none, made, out)?;
+            out.made_group = made;
+            return Ok(true);
+        }
+
+        // `gain=(roll(…) every …)` is lowered once the group exists
         let gain_random = checked
             .setting("gain")
             .filter(|s| matches!(s.value, Value::Random(_)));
@@ -2989,6 +3583,12 @@ impl CmdProcessor {
                         )
                         .into());
                     };
+                    if let Some(outer) = existing
+                        && let Some(news) = self.lower_inner_group(child, outer, out)?
+                    {
+                        changed |= news;
+                        continue;
+                    }
                     changed |=
                         self.lower_group_child(child, existing, &mut members, &mut pending, out)?;
                 }
@@ -3001,27 +3601,35 @@ impl CmdProcessor {
             let cmd = self
                 .make_group(&name.name, choice, link, &members, period)
                 .map_err(|e| self.cmd_err(e, o.span))?;
+            let made = match &cmd {
+                Command::Group(a) => Some(a.group),
+                _ => None,
+            };
+            out.made_group = made;
             out.push(cmd);
+            if let Some(id) = made {
+                self.first_follow(TempoTarget::Group(id), &name.name, checked, out)?;
+            }
             if let Some((value, _, _)) = gain
                 && value != 1.0
-                && let Some(&id) = self.engine_state.group_names.get(&name.name)
+                && let Some(id) = made
             {
                 // a new group isn't playing, so the value lands at once
                 let cmd = self.set_group_gain(id, value, 0, Curve::Lin);
                 out.push(cmd);
             }
             if let Some(s) = gain_random
-                && let Some(&id) = self.engine_state.group_names.get(&name.name)
+                && let Some(id) = made
             {
                 self.lower_group_random(id, s.value, s.over, s.span, out)?;
             }
             if let Some(t) = tuning
-                && let Some(&id) = self.engine_state.group_names.get(&name.name)
+                && let Some(id) = made
                 && let Some(cmd) = self.engine_state.assign_group_tuning(id, t)
             {
                 out.push(cmd);
             }
-            if let Some(&id) = self.engine_state.group_names.get(&name.name) {
+            if let Some(id) = made {
                 for seq in &pending {
                     let owner = Some(ProcOwner::Group(id));
                     match seq.kind {
@@ -3049,8 +3657,8 @@ impl CmdProcessor {
             // the seqs that never wrote `in` follow it
             self.follow_period(ProcOwner::Group(group), period, o.span, out)?;
         }
-        if let Some(on) = checked.on {
-            changed |= self.put_on_clock(TempoTarget::Group(group), &name.name, on, false, out)?;
+        if checked.on.is_some() || checked.setting("follow").is_some() {
+            changed |= self.put_on_own(TempoTarget::Group(group), &name.name, checked, out)?;
         }
         // a plain value ends a random one, even if it is the same
         if let Some((_, _, span)) = gain {
@@ -3082,6 +3690,281 @@ impl CmdProcessor {
             changed = true;
         }
         Ok(changed)
+    }
+
+    // Whether a group's block puts groups in it.
+    fn holds_groups(&self, o: &Object) -> bool {
+        let mut lines = o.block.iter().flat_map(|b| &b.lines);
+        lines.any(|l| {
+            l.stmts().any(|s| match s {
+                Stmt::Object(Object {
+                    kind: None,
+                    target: Target::Path(path),
+                    ..
+                }) => {
+                    let es = &self.engine_state;
+                    matches!(lookup(es, &spread(es, path)[0]), Ok(Named::Group(_)))
+                }
+                Stmt::Object(c) => matches!(c.kind, Some((Kind::Group, _))),
+                _ => false,
+            })
+        })
+    }
+
+    // `c`, written in the block of `outer`, if it is a group: one it names, or
+    // declares or changes there (`group stabs { … }`). One that another group
+    // has stays there, and `outer` gets its own: like that one, or, with a block,
+    // with what is in the block. True if it changed `outer`; None if it is no
+    // group.
+    fn lower_inner_group(
+        &mut self,
+        c: &Object,
+        outer: GroupId,
+        out: &mut Out,
+    ) -> Res<Option<bool>> {
+        let Target::Path(path) = &c.target else {
+            return Ok(None);
+        };
+        let declared = matches!(c.kind, Some((Kind::Group, _)));
+        let bare = c.kind.is_none() && c.items.is_empty() && c.block.is_none() && c.pipe.is_none();
+        let Some(name) = path.last().filter(|_| declared || bare) else {
+            return Ok(None);
+        };
+        let es = &self.engine_state;
+        // a member or a process of `outer` comes first
+        let all = spread(es, path);
+        let named: Vec<GroupId> = (all.iter())
+            .filter_map(|p| match lookup(es, p) {
+                Ok(Named::Group(g)) => Some(g),
+                _ => None,
+            })
+            .collect();
+        let here = |g: &&GroupId| es.groups[*g].parent == Some(outer);
+        let own = named.iter().find(here).copied();
+        let mut news = own.is_none();
+        let inner = match own.or(named.first().copied()) {
+            // (with a block it is another one than those in other groups)
+            Some(g) if c.block.is_none() || es.groups[&g].parent.is_none() => {
+                self.can_nest(g, outer, c.span)?;
+                Some(g)
+            }
+            other => other,
+        };
+        let es = &self.engine_state;
+        let inner = match inner {
+            None if bare => return Ok(None),
+            // a new one
+            None => {
+                self.new_inner_group(c, name, outer, out)?;
+                return Ok(Some(true));
+            }
+            Some(g) if own.is_some() || es.groups[&g].parent.is_none() => g,
+            Some(_) if c.block.is_some() => {
+                self.new_inner_group(c, name, outer, out)?;
+                return Ok(Some(true));
+            }
+            Some(g) => self.copy_group(g, outer, name, out)?,
+        };
+        if declared {
+            let mut c = c.clone();
+            let word = Ident {
+                name: self.engine_state.group_path(inner).unwrap_or_default(),
+                span: name.span,
+            };
+            c.target = Target::Path(vec![word]);
+            // (a copy with nothing changed is news enough)
+            if own.is_some() || !c.items.is_empty() || c.block.is_some() {
+                self.lower_object(&c, out)?;
+            }
+        }
+        news &= self.lower_nested(inner, outer, c.span, out)? || out.copied_groups.contains(&inner);
+        Ok(Some(news))
+    }
+
+    // Makes the group that `c` declares in the block of `outer`. It is put there
+    // before what it holds is made: that may name it by its path.
+    fn new_inner_group(
+        &mut self,
+        c: &Object,
+        name: &Ident,
+        outer: GroupId,
+        out: &mut Out,
+    ) -> Res<GroupId> {
+        if !matches!(&c.target, Target::Path(p) if p.len() == 1) {
+            // (an unknown path; it says so)
+            self.lower_object(c, out)?;
+        }
+        if groups_named(&self.engine_state, &name.name).is_empty() {
+            check_new(&self.engine_state, name)?;
+        }
+        let sc = schema(Kind::Group);
+        let checked = check_items(sc, &name.name, &c.items, true, c.span)?;
+        let head = Object {
+            block: None,
+            ..c.clone()
+        };
+        self.lower_group(&head, name, &checked, None, out)?;
+        let Some(made) = out.made_group else {
+            return Err(wrong_type(c.span, "no group was made").into());
+        };
+        self.lower_nested(made, outer, c.span, out)?;
+        if c.block.is_some() {
+            let none = check_items(sc, &name.name, &[], false, c.span)?;
+            self.lower_group(c, name, &none, Some(made), out)?;
+        }
+        out.made_group = Some(made);
+        Ok(made)
+    }
+
+    // Makes a group in `outer` like `from`, which another group has, from the
+    // lines `state` writes for it. If that one plays and `outer` does, it plays.
+    fn copy_group(
+        &mut self,
+        from: GroupId,
+        outer: GroupId,
+        name: &Ident,
+        out: &mut Out,
+    ) -> Res<GroupId> {
+        let es = &self.engine_state;
+        let around = es.group_path(outer).unwrap_or_default();
+        let place = format!("{around}.{}", es.groups[&from].name);
+        let idle = self.idle_in(from);
+        let mut made = None;
+        let warned = out.warns.len();
+        let lines = es.copy_group_lines(from, &place);
+        let left_out = left_out(&lines);
+        for line in lines.iter().filter(|l| !l.starts_with('#')) {
+            let line = line.as_str();
+            let mut stmt = reroll::read(line)?;
+            let above = match made {
+                None => vec![idents(&around, name.span)],
+                Some(_) => Vec::new(),
+            };
+            let mut sets = roll::take_sets_in(&mut stmt, &self.vars, &above);
+            roll::put_values(&stmt, &mut sets);
+            let done = match (&mut stmt, made) {
+                (Stmt::Object(o), None) => {
+                    let before = self.recipe_objects(&sets);
+                    self.new_inner_group(o, name, outer, out).map(|g| {
+                        self.keep_recipes(&sets, &before, out);
+                        made = Some(g);
+                    })
+                }
+                (Stmt::Object(o), Some(_)) => {
+                    shorten_target(&self.engine_state, o);
+                    self.lower_each(o, &sets, out)
+                }
+                (Stmt::Action(a), _) => self.lower_action(a, out),
+                _ => Ok(()),
+            };
+            // (about the line that asked for it)
+            done.map_err(|Errs(mut errs)| {
+                errs.iter_mut().for_each(|e| e.span = name.span);
+                Errs(errs)
+            })?;
+        }
+        // it is news in none of its settings
+        out.warns.truncate(warned);
+        out.warns.extend(left_out.into_iter().map(|what| {
+            let text = format!("the new '{}' is not all of it: {what}", name.name);
+            LangErr::new(Code::NotCopied, name.span, text)
+        }));
+        let Some(made) = made else {
+            return Err(wrong_type(name.span, "no group was made").into());
+        };
+        let es = &self.engine_state;
+        out.copied_groups.extend(es.groups_in(made));
+        out.copied.extend(es.voices_in(made));
+        let plays = |g: GroupId| es.groups.get(&g).is_some_and(|r| r.active);
+        if let Some(idle) = idle.filter(|_| plays(outer)) {
+            let cmd = self.transport(ActionWord::Start, &[Eng::Group(made)]);
+            out.push(cmd);
+            // but not what doesn't play in the other
+            for rest in idle {
+                let path = idents(&format!("{place}.{rest}"), name.span);
+                let target = match lookup(&self.engine_state, &path) {
+                    Ok(Named::Voice(v)) => Eng::Voice(v),
+                    Ok(Named::Group(g)) => Eng::Group(g),
+                    _ => continue,
+                };
+                let cmd = self.transport(ActionWord::Stop, &[target]);
+                out.push(cmd);
+            }
+        }
+        Ok(made)
+    }
+
+    // What in `g` doesn't play, by its path from there; None if `g` itself
+    // doesn't.
+    fn idle_in(&self, g: GroupId) -> Option<Vec<String>> {
+        let es = &self.engine_state;
+        let top = es.groups.get(&g).filter(|r| r.active)?;
+        let mut out = Vec::new();
+        for v in top.members.iter().filter_map(|v| es.voices.get(v)) {
+            if !v.active {
+                out.push(v.name.clone());
+            }
+        }
+        for inner in es.inner_groups(g) {
+            let name = &es.groups[&inner].name;
+            match self.idle_in(inner) {
+                None => out.push(name.clone()),
+                Some(idle) => out.extend(idle.iter().map(|i| format!("{name}.{i}"))),
+            }
+        }
+        Some(out)
+    }
+
+    // E402 if `inner` is `outer` or around it.
+    fn can_nest(&self, inner: GroupId, outer: GroupId, at: Span) -> Res<()> {
+        let es = &self.engine_state;
+        let path = |g: GroupId| es.group_path(g).unwrap_or_default();
+        if outer == inner {
+            return Err(wrong_type(at, format!("'{}' can't be in itself", path(inner))).into());
+        }
+        if es.is_within(outer, inner) {
+            let (name, there) = (path(inner), path(outer));
+            let text = format!("'{there}' is in '{name}', so '{name}' can't go in it");
+            return Err(wrong_type(at, text).into());
+        }
+        Ok(())
+    }
+
+    // Puts `inner`, which is in no other group, in `outer`. False if it is in it
+    // already.
+    fn lower_nested(
+        &mut self,
+        inner: GroupId,
+        outer: GroupId,
+        at: Span,
+        out: &mut Out,
+    ) -> Res<bool> {
+        self.can_nest(inner, outer, at)?;
+        let es = &self.engine_state;
+        if !es.staging && es.in_limbo(AnyId::Group(inner)) {
+            return Err(in_use_waiting(at, &es.groups[&inner].name));
+        }
+        if es.groups[&inner].parent == Some(outer) {
+            return Ok(false);
+        }
+        // `outer.name` has to mean one of them
+        let (name, owner) = (&es.groups[&inner].name, ProcOwner::Group(outer));
+        let clash = match es.proc_named(owner, name) {
+            Some(p) if es.procs[&p].lfo.is_some() => Some("an lfo"),
+            Some(p) if es.procs[&p].env.is_some() => Some("an env"),
+            Some(_) => Some("a seq"),
+            None if es.packet_of(owner, name).is_some() => Some("a packet"),
+            None if es.groups[&outer].fx.iter().any(|f| f.name == *name) => Some("an effect"),
+            None => None,
+        };
+        if let Some(what) = clash {
+            let around = es.group_path(outer).unwrap_or_default();
+            let text = format!("'{name}' is already {what} of '{around}'");
+            return Err(LangErr::new(Code::KindClash, at, text).into());
+        }
+        let cmd = (self.nest_group(inner, outer)).map_err(|e| self.cmd_err(e, at))?;
+        out.push(cmd);
+        Ok(true)
     }
 
     /// A group's `gain` set to a random value (RNDc). True if it changed.
@@ -3159,28 +4042,48 @@ impl CmdProcessor {
                     )
                     .into());
                 }
-                match lookup(&self.engine_state, path)? {
-                    Named::Voice(v) => self.add_member(v, name, group, members, out),
-                    other => Err(wrong_type(
-                        name.span,
-                        format!(
-                            "'{}' is {}; only voices can be members",
-                            name.name,
-                            article(other.kind())
-                        ),
-                    )
-                    .into()),
+                match self.joining(path, group, members, out)? {
+                    Some(v) => self.add_member(v, name, group, members, out),
+                    None => Ok(false),
                 }
             }
             Some((Kind::Voice, _)) => {
-                let before = self.engine_state.voices.len();
-                // a declaration is an ordinary voice statement
-                self.lower_object(c, out)?;
+                let es = &self.engine_state;
+                let elsewhere = path.len() == 1
+                    && !matches!(lookup(es, path), Ok(Named::Clock(_)))
+                    && voices_named(es, &name.name)
+                        .first()
+                        .is_some_and(|v| es.voices.get(v).is_some_and(|r| r.group.is_some()));
+                if let Some(g) = group
+                    && elsewhere
+                    && member_named(es, g, &name.name).is_some()
+                {
+                    // the group's own
+                    let mut own = c.clone();
+                    let word = Ident {
+                        name: es.group_path(g).unwrap_or_default(),
+                        span: name.span,
+                    };
+                    own.target = Target::Path(vec![word, name.clone()]);
+                    self.lower_object(&own, out)?;
+                    return Ok(false);
+                }
+                if elsewhere && has_source(c) {
+                    // one of its own, though another group has the name
+                    let sc = schema(Kind::Voice);
+                    let checked = check_items(sc, &name.name, &c.items, true, c.span)?;
+                    self.lower_voice(c, name, &checked, None, out)?;
+                } else {
+                    if elsewhere {
+                        self.joining(path, group, members, out)?;
+                    }
+                    // a declaration is an ordinary voice statement
+                    self.lower_object(c, out)?;
+                }
                 let voice = match lookup(&self.engine_state, path)? {
                     Named::Voice(v) => v,
                     _ => return Err(wrong_type(c.span, "expected a voice").into()),
                 };
-                debug_assert!(self.engine_state.voices.len() >= before);
                 // the declaration says for itself if it changed anything
                 self.add_member(voice, name, group, members, out)
             }
@@ -3238,9 +4141,102 @@ impl CmdProcessor {
         }
     }
 
+    // The voice that `path`, written in a group's block, puts in it: the one it
+    // names if that is in no group, else a new one like it (GROUPS). None if
+    // the group has one by that name.
+    fn joining(
+        &mut self,
+        path: &[Ident],
+        group: Option<GroupId>,
+        members: &[VoiceId],
+        out: &mut Out,
+    ) -> Res<Option<VoiceId>> {
+        let Some(name) = path.last() else {
+            return Ok(None);
+        };
+        let es = &self.engine_state;
+        let there = match group {
+            Some(g) => member_named(es, g, &name.name).is_some(),
+            None => (members.iter()).any(|m| es.voices.get(m).is_some_and(|r| r.name == name.name)),
+        };
+        let v = match lookup(es, &spread(es, path)[0])? {
+            Named::Voice(v) => v,
+            other => {
+                let what = article(other.kind());
+                let text = format!(
+                    "'{}' is {what}; only voices and groups can be members",
+                    name.name
+                );
+                return Err(wrong_type(name.span, text).into());
+            }
+        };
+        if there {
+            return Ok(None);
+        }
+        match es.voices.get(&v).and_then(|r| r.group) {
+            None => Ok(Some(v)),
+            Some(_) => self.copy_voice(v, name, out).map(Some),
+        }
+    }
+
+    // Makes a voice like `from`, called the same and in no group yet, from the
+    // lines `state` writes for it.
+    fn copy_voice(&mut self, from: VoiceId, name: &Ident, out: &mut Out) -> Res<VoiceId> {
+        let playing = self
+            .engine_state
+            .voices
+            .get(&from)
+            .is_some_and(|r| r.active);
+        let mut made = None;
+        let warned = out.warns.len();
+        let lines = self.engine_state.copy_lines(from);
+        let left_out = left_out(&lines);
+        for line in lines.iter().filter(|l| !l.starts_with('#')) {
+            let line = line.as_str();
+            let mut stmt = reroll::read(line)?;
+            let mut sets = roll::take_sets(&mut stmt, &self.vars);
+            roll::put_values(&stmt, &mut sets);
+            let done = match (&stmt, made) {
+                (Stmt::Object(o), None) => {
+                    check_items(schema(Kind::Voice), &name.name, &o.items, true, name.span)
+                        .map_err(Errs::from)
+                        .and_then(|checked| {
+                            let before = self.recipe_objects(&sets);
+                            self.lower_voice(o, name, &checked, None, out)?;
+                            self.keep_recipes(&sets, &before, out);
+                            Ok(())
+                        })
+                }
+                (Stmt::Object(o), Some(_)) => self.lower_each(o, &sets, out),
+                (Stmt::Action(a), _) => self.lower_action(a, out),
+                _ => Ok(()),
+            };
+            // (about the line that asked for it)
+            done.map_err(|Errs(mut errs)| {
+                errs.iter_mut().for_each(|e| e.span = name.span);
+                Errs(errs)
+            })?;
+            made = self.engine_state.voice_names.get(&name.name).copied();
+        }
+        // it is news in none of its settings
+        out.warns.truncate(warned);
+        out.warns.extend(left_out.into_iter().map(|what| {
+            let text = format!("the new '{}' is not all of it: {what}", name.name);
+            LangErr::new(Code::NotCopied, name.span, text)
+        }));
+        let Some(voice) = made else {
+            let text = format!("'{}' plays something that was removed", name.name);
+            return Err(wrong_type(name.span, text).into());
+        };
+        out.copied.push(voice);
+        if playing {
+            out.playing.push(voice);
+        }
+        Ok(voice)
+    }
+
     // Puts a voice in the group the statement is about: into an existing one
-    // now, or into the list a new one is made from. A voice in another group
-    // leaves it first (a move). True if anything changed.
+    // now, or into the list a new one is made from. True if anything changed.
     fn add_member(
         &mut self,
         voice: VoiceId,
@@ -3256,7 +4252,9 @@ impl CmdProcessor {
         if in_group.is_some() {
             let cmd = self.leave_group(voice, true);
             out.push(cmd);
-        } else if let Some(cmd) = self.move_out(voice) {
+        } else if !out.copied.contains(&voice)
+            && let Some(cmd) = self.move_out(voice)
+        {
             out.push(cmd);
         }
         match group {
@@ -3265,6 +4263,17 @@ impl CmdProcessor {
                     .join_group(voice, target)
                     .map_err(|e| self.cmd_err(e, name.span))?;
                 out.push(cmd);
+                // a copy of one that plays plays, if its group does
+                if out.playing.contains(&voice)
+                    && self
+                        .engine_state
+                        .groups
+                        .get(&target)
+                        .is_some_and(|g| g.active)
+                {
+                    let cmd = self.transport(ActionWord::Start, &[Eng::Voice(voice)]);
+                    out.push(cmd);
+                }
             }
             None => {
                 if !members.contains(&voice) {
@@ -3278,10 +4287,25 @@ impl CmdProcessor {
     // ---- actions ----
 
     fn lower_action(&mut self, a: &Action, out: &mut Out) -> Res<()> {
+        let mut a = a.clone();
+        if let ActionTargets::List(list) = &mut a.targets {
+            *list = spread_targets(&self.engine_state, list);
+        }
+        let a = &a;
         let (word, word_span) = a.word;
+        // `cut` is a `stop` of voices and groups with a `Cut` of each before
+        // it; `cut all` takes what `stop all` does, clocks too
+        let cutting = word == ActionWord::Cut;
+        if cutting && let ActionTargets::List(list) = &a.targets {
+            for t in list {
+                self.check_cuttable(t)?;
+            }
+        }
+        let word = if cutting { ActionWord::Stop } else { word };
         match word {
             ActionWord::Rescan => return self.lower_rescan(word_span, out),
             ActionWord::Ungroup => return self.lower_ungroup(&a.targets, out),
+            ActionWord::Mute | ActionWord::Unmute => return self.lower_mute(a, out),
             _ => {}
         }
         let list = match &a.targets {
@@ -3316,6 +4340,8 @@ impl CmdProcessor {
         // seq targets (`pause kick.beat`) become process commands
         let mut proc_cmds: Vec<Command> = Vec::new();
         let mut vis: Vec<VisId> = Vec::new();
+        // the groups written by name
+        let mut named_groups: Vec<GroupId> = Vec::new();
         let targets = match list {
             None => {
                 vis.extend(self.engine_state.vis_list().iter().map(|v| v.id));
@@ -3344,7 +4370,10 @@ impl CmdProcessor {
                                 }
                                 Named::Clock(t) => Eng::Tempo(t),
                                 Named::Voice(v) => Eng::Voice(v),
-                                Named::Group(g) => Eng::Group(g),
+                                Named::Group(g) => {
+                                    named_groups.push(g);
+                                    Eng::Group(g)
+                                }
                                 Named::Buffer(b) => {
                                     self.buffer_action(word, b, path_span(path), out)?;
                                     continue;
@@ -3424,7 +4453,39 @@ impl CmdProcessor {
             }
         }
         if word == ActionWord::Start {
-            self.note_started(&targets);
+            // a return runs for whoever sends to it, so a script's `end`
+            // stops it only if the script started it by name
+            let es = &self.engine_state;
+            let own = |t: &Eng| match t {
+                Eng::Group(g) => named_groups.contains(g) || !es.is_return(*g),
+                _ => true,
+            };
+            let started: Vec<Eng> = targets.iter().copied().filter(own).collect();
+            self.note_started(&started);
+        }
+        if cutting {
+            for &target in &targets {
+                if !matches!(target, Eng::Tempo(_)) {
+                    out.push(Command::Cut(CutArgs { target }));
+                }
+            }
+        }
+        let mut targets = targets;
+        for &target in &targets {
+            // (whether a send may start it)
+            if let Eng::Group(g) = target
+                && let Some(r) = self.engine_state.groups.get_mut(&g)
+            {
+                r.off = match word {
+                    ActionWord::Start | ActionWord::Resume => false,
+                    _ => r.off || named_groups.contains(&g),
+                };
+            }
+        }
+        // `stop all`, `cut` and `pause all` leave the returns running: nothing
+        // is sent to them now, and the next voice that starts is heard in them
+        if list.is_none() && matches!(word, ActionWord::Stop | ActionWord::Pause) {
+            targets.retain(|t| !matches!(t, Eng::Group(g) if self.engine_state.is_return(*g)));
         }
         let cmd = self.transport(word, &targets);
         out.push(cmd);
@@ -3434,18 +4495,110 @@ impl CmdProcessor {
         Ok(())
     }
 
+    /// `mute` and `unmute`: of every voice and group for `all` (`mute all`
+    /// leaves the members to their groups).
+    fn lower_mute(&mut self, a: &Action, out: &mut Out) -> Res<()> {
+        let (word, _) = a.word;
+        let on = word == ActionWord::Mute;
+        let mut targets: Vec<(Eng, Span)> = Vec::new();
+        match &a.targets {
+            ActionTargets::All(span) => {
+                targets.extend(self.every_target().into_iter().map(|t| (t, *span)));
+                if !on {
+                    let es = &self.engine_state;
+                    let inner = (es.groups.values())
+                        .filter(|g| g.parent.is_some() && !es.hides_group(g.id));
+                    targets.extend(inner.map(|g| (Eng::Group(g.id), *span)));
+                    let members = es.voices.values().filter(|v| {
+                        let there = es.staging || !es.is_pending(AnyId::Voice(v.id));
+                        v.group.is_some() && es.sees_voice(v) && there
+                    });
+                    targets.extend(members.map(|v| (Eng::Voice(v.id), *span)));
+                }
+            }
+            ActionTargets::List(list) => {
+                for t in list {
+                    let named = match t {
+                        Target::Track(_, span) => (None, *span),
+                        Target::Path(path) => {
+                            (Some(lookup(&self.engine_state, path)?), path_span(path))
+                        }
+                    };
+                    targets.push(match named {
+                        (Some(Named::Voice(v)), at) => (Eng::Voice(v), at),
+                        (Some(Named::Group(g)), at) => (Eng::Group(g), at),
+                        (other, at) => {
+                            let w = super::schema::action_word(word);
+                            let more = match other {
+                                Some(Named::Fx { .. } | Named::Seq(_) | Named::Packet(_)) => {
+                                    ": this takes pause and resume"
+                                }
+                                _ => "",
+                            };
+                            let text = format!("{w} takes voices and groups{more}");
+                            return Err(wrong_type(at, text).into());
+                        }
+                    });
+                }
+            }
+        }
+        let all = matches!(a.targets, ActionTargets::All(_));
+        let mut changed = false;
+        // a name that means several voices is as stated if they all are
+        let mut same: Vec<(Span, String)> = Vec::new();
+        let mut done: Vec<Span> = Vec::new();
+        for (target, at) in targets {
+            let es = &mut self.engine_state;
+            let (now, name) = match target {
+                Eng::Voice(v) => match es.voices.get_mut(&v) {
+                    Some(r) => (&mut r.muted, &r.name),
+                    None => continue,
+                },
+                Eng::Group(g) => match es.groups.get_mut(&g) {
+                    Some(r) => (&mut r.muted, &r.name),
+                    None => continue,
+                },
+                Eng::Tempo(_) => continue,
+            };
+            if *now == on {
+                if !all && !same.iter().any(|(s, _)| *s == at) {
+                    same.push((at, format!("'{name}'")));
+                }
+                continue;
+            }
+            *now = on;
+            done.push(at);
+            changed = true;
+            out.push(Command::Mute(MuteArgs { target, on }));
+        }
+        for (at, name) in same.iter().filter(|(at, _)| !done.contains(at)) {
+            out.warn_unchanged(*at, name);
+        }
+        if all && !changed {
+            out.warn_unchanged(a.span, "everything");
+        }
+        Ok(())
+    }
+
     /// `ungroup`: a group dissolves, a member returns to the top level.
     fn lower_ungroup(&mut self, targets: &ActionTargets, out: &mut Out) -> Res<()> {
         let list = match targets {
             ActionTargets::All(_) => {
+                // (each before those in it)
                 let es = &self.engine_state;
-                let groups: Vec<GroupId> = es
-                    .groups
-                    .keys()
-                    .copied()
-                    .filter(|g| !(es.staging && es.in_limbo(AnyId::Group(*g))))
-                    .collect();
+                let outermost = es.outermost_groups().into_iter();
+                let groups: Vec<GroupId> = outermost.flat_map(|g| es.groups_in(g)).collect();
+                let span = match targets {
+                    ActionTargets::All(span) => *span,
+                    ActionTargets::List(_) => Span::default(),
+                };
                 for g in groups {
+                    // (an earlier line removes it, or a waiting one makes it)
+                    let es = &self.engine_state;
+                    if !es.groups.contains_key(&g) || !es.has_group(g) {
+                        continue;
+                    }
+                    self.remove_twins(g, span, out)?;
                     let cmd = self.dissolve_group(g);
                     out.push(cmd);
                 }
@@ -3465,7 +4618,18 @@ impl CmdProcessor {
                 .zip(path.last())
                 .map_or_else(Span::default, |(a, b)| a.span.to(b.span));
             let cmd = match lookup(&self.engine_state, path)? {
-                Named::Group(g) => self.dissolve_group(g),
+                // `harmony.stabs`: out of `harmony`; one of several goes
+                Named::Group(g) if path.len() > 1 && self.has_group_twin(g) => {
+                    self.remove_target(t)?
+                }
+                Named::Group(g) if path.len() > 1 => self.unnest_group(g),
+                Named::Group(g) => {
+                    self.remove_twins(g, span, out)?;
+                    self.dissolve_group(g)
+                }
+                // one of several goes, the last one stays without a group (or
+                // goes to the next one out)
+                Named::Voice(v) if self.has_twin(v) => self.remove_target(t)?,
                 Named::Voice(v) if self.engine_state.voices[&v].group.is_some() => {
                     self.leave_group(v, false)
                 }
@@ -3483,6 +4647,68 @@ impl CmdProcessor {
                     .into());
                 }
             };
+            out.push(cmd);
+        }
+        Ok(())
+    }
+
+    // whether there is a voice of its name where it goes when it leaves its
+    // group: in the next group out, or, if there is none, in any other
+    fn has_twin(&self, v: VoiceId) -> bool {
+        let es = &self.engine_state;
+        let group = es.voices.get(&v).and_then(|r| r.group);
+        let next = group.and_then(|g| es.groups.get(&g)?.parent);
+        if let Some(g) = next {
+            return es.has_voice(g, &es.voices[&v].name);
+        }
+        (es.voices.get(&v))
+            .is_some_and(|r| r.group.is_some() && voices_named(es, &r.name).iter().any(|o| *o != v))
+    }
+
+    // the same for a group
+    fn has_group_twin(&self, g: GroupId) -> bool {
+        let es = &self.engine_state;
+        let Some(r) = es.groups.get(&g) else {
+            return false;
+        };
+        let Some(around) = r.parent else {
+            return false;
+        };
+        let mut others =
+            (es.groups.values()).filter(|o| o.id != g && o.name == r.name && es.sees_group(o.id));
+        match es.groups.get(&around).and_then(|a| a.parent) {
+            Some(next) => others.any(|o| o.parent == Some(next)),
+            None => others.next().is_some(),
+        }
+    }
+
+    // The members of `g`, which dissolves, that another group has too go with
+    // it: the voice or the group is there still.
+    fn remove_twins(&mut self, g: GroupId, at: Span, out: &mut Out) -> Res<()> {
+        let members = self.engine_state.groups.get(&g).map(|g| g.members.clone());
+        for v in members.unwrap_or_default() {
+            let es = &self.engine_state;
+            let id = AnyId::Voice(v);
+            // (one a waiting line will put in it isn't there)
+            if !self.has_twin(v) || es.in_limbo(id) || !es.staging && es.is_pending(id) {
+                continue;
+            }
+            let Some(name) = self.engine_state.display_name(v) else {
+                continue;
+            };
+            let cmd = self.remove_target(&Target::Path(idents(&name, at)))?;
+            out.push(cmd);
+        }
+        for inner in self.engine_state.inner_groups(g) {
+            let es = &self.engine_state;
+            let id = AnyId::Group(inner);
+            if !self.has_group_twin(inner) || es.in_limbo(id) || !es.staging && es.is_pending(id) {
+                continue;
+            }
+            let Some(name) = es.group_path(inner) else {
+                continue;
+            };
+            let cmd = self.remove_target(&Target::Path(idents(&name, at)))?;
             out.push(cmd);
         }
         Ok(())
@@ -3524,14 +4750,7 @@ impl CmdProcessor {
                 out.push(cmd);
             }
         }
-        let es = &self.engine_state;
-        let groups: Vec<GroupId> = es
-            .groups
-            .keys()
-            .copied()
-            .filter(|g| !es.hides_group(*g))
-            .collect();
-        for g in groups {
+        for g in self.engine_state.outermost_groups() {
             let cmd = self.remove_group_unchecked(g);
             out.push(cmd);
         }
@@ -3544,6 +4763,7 @@ impl CmdProcessor {
             .filter(|v| es.staging || !es.is_pending(AnyId::Voice(*v)))
             .collect();
         for v in voices {
+            self.silent_member(v, None);
             if let Ok(cmd) = self.engine_state.remove_voice(v) {
                 out.push(cmd);
             }
@@ -3582,7 +4802,7 @@ impl CmdProcessor {
     }
 
     /// A clock, then the top-level voices and groups that follow it, each in
-    /// id order. Grouped voices start through their group.
+    /// id order. What is in a group starts through it.
     fn clock_and_followers(&self, t: TempoId) -> Vec<Eng> {
         let es: &EngineState = &self.engine_state;
         let mut targets = vec![Eng::Tempo(t)];
@@ -3590,18 +4810,27 @@ impl CmdProcessor {
             es.voices
                 .values()
                 .filter(|v| v.group.is_none() && v.tempo == t)
+                .filter(|v| es.staging || !es.is_pending(AnyId::Voice(v.id)))
                 .map(|v| Eng::Voice(v.id)),
         );
-        targets.extend(
-            es.groups
-                .iter()
-                .filter(|(_, g)| g.tempo == t)
-                .map(|(&id, _)| Eng::Group(id)),
-        );
+        let groups = es.outermost_groups().into_iter();
+        targets.extend(groups.filter(|g| es.groups[g].tempo == t).map(Eng::Group));
         targets
     }
 
     /// What `all` stands for: every clock, group and top-level voice.
+    // E402 unless `t` names a voice or a group
+    fn check_cuttable(&self, t: &Target) -> Res<()> {
+        let at = match t {
+            Target::Track(_, span) => *span,
+            Target::Path(path) => match lookup(&self.engine_state, path)? {
+                Named::Voice(_) | Named::Group(_) => return Ok(()),
+                _ => path_span(path),
+            },
+        };
+        Err(wrong_type(at, "cut takes voices and groups").into())
+    }
+
     fn every_target(&self) -> Vec<Eng> {
         let es: &EngineState = &self.engine_state;
         // what a waiting line will make isn't there for a line typed now
@@ -3615,12 +4844,7 @@ impl CmdProcessor {
             .collect();
         clocks.sort_unstable();
         targets.extend(clocks.into_iter().map(Eng::Tempo));
-        targets.extend(
-            es.groups
-                .keys()
-                .filter(|g| !es.hides_group(**g))
-                .map(|&g| Eng::Group(g)),
-        );
+        targets.extend(es.outermost_groups().into_iter().map(Eng::Group));
         targets.extend(
             es.voices
                 .values()
@@ -3779,6 +5003,7 @@ impl CmdProcessor {
                     let list = describe_users(&self.engine_state, &followers);
                     return Err(in_use(span, "voice", path, &list));
                 }
+                self.silent_member(v, None);
                 Ok(self
                     .engine_state
                     .remove_voice(v)
@@ -3816,6 +5041,81 @@ fn seq_ops(word: ActionWord) -> &'static [ProcOp] {
     }
 }
 
+// The warnings after the first `warned` came from a statement lowered for `n`
+// voices: what holds for all is said once, and it changes nothing only if it
+// does for none.
+fn said_once(warns: &mut Vec<LangErr>, warned: usize, n: usize) {
+    let new = warns.split_off(warned);
+    for w in &new {
+        let same = |x: &&LangErr| x.code == w.code && x.span == w.span;
+        let all = new.iter().filter(same).count() >= n;
+        let said = (warns[warned..].iter()).any(|x| same(&x) && x.message == w.message);
+        if !said && (all || w.code != Code::ChangesNothing) {
+            warns.push(w.clone());
+        }
+    }
+}
+
+// Leaves out the groups in front of a target that aren't needed
+// (`harmony.stabs.s1`).
+fn shorten_target(es: &EngineState, o: &mut Object) {
+    let Target::Path(path) = &mut o.target else {
+        return;
+    };
+    let short = shorten(es, path);
+    // (`seq harmony.stabs 1 2` makes a seq)
+    let group = matches!(o.kind, None | Some((Kind::Group, _)));
+    if short.len() < path.len() && (short.len() > 1 || group) {
+        *path = short;
+    }
+}
+
+// The paths of the voices an object statement is for, if it names them by the
+// name that several groups have; else none.
+fn voice_paths(es: &EngineState, o: &Object) -> Vec<Vec<Ident>> {
+    match (&o.target, o.kind) {
+        // (`seq stab 1 2` is the session's own)
+        (Target::Path(path), kind)
+            if path.len() > 1 || matches!(kind, None | Some((Kind::Voice | Kind::Group, _))) =>
+        {
+            let paths = spread(es, path);
+            match paths.as_slice() {
+                [one] if one == path => Vec::new(),
+                _ => paths,
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+// what `lines`, which make a copy, say can't be made again
+fn left_out(lines: &[String]) -> Vec<String> {
+    let lines = lines.iter().flat_map(|l| l.lines());
+    let said = lines.filter_map(|l| l.trim_start().strip_prefix("# "));
+    said.map(str::to_string).collect()
+}
+
+// the words of `verse.drums.kick`
+fn idents(path: &str, span: Span) -> Vec<Ident> {
+    let word = |name: &str| Ident {
+        name: name.to_string(),
+        span,
+    };
+    path.split('.').map(word).collect()
+}
+
+fn has_waves(o: &Object) -> bool {
+    let wave = |s: &Stmt| matches!(s, Stmt::Object(c) if matches!(c.kind, Some((Kind::Wave, _))));
+    let mut lines = o.block.iter().flat_map(|b| &b.lines);
+    lines.any(|l| l.stmts().any(wave))
+}
+
+/// Whether a voice statement says what the voice plays.
+fn has_source(o: &Object) -> bool {
+    let from = |i: &Item| matches!(i, Item::From(..) | Item::FromName(_));
+    o.items.iter().any(from) || has_waves(o)
+}
+
 fn item_span(i: &Item) -> Span {
     match i {
         Item::From(_, s) => *s,
@@ -3825,7 +5125,20 @@ fn item_span(i: &Item) -> Span {
         Item::Setting(id, ..) => id.span,
         Item::Step(s) => s.span,
         Item::Clock(c) => c.span,
+        Item::Made(_) => Span::default(),
     }
+}
+
+/// `list` with a name that several groups have (`stab`) as one for each.
+pub(super) fn spread_targets(es: &EngineState, list: &[Target]) -> Vec<Target> {
+    let mut out: Vec<Target> = Vec::with_capacity(list.len());
+    for t in list {
+        match t {
+            Target::Path(p) => out.extend(spread(es, p).into_iter().map(Target::Path)),
+            t => out.push(t.clone()),
+        }
+    }
+    out
 }
 
 fn path_span(path: &[Ident]) -> Span {
@@ -3845,7 +5158,7 @@ impl CmdProcessor {
             let target = match &r.target {
                 Some(path) => {
                     let name = path.last().map_or("", |i| i.name.as_str());
-                    Some((lookup(es, path)?, path_span(path), name))
+                    Some((lookup_from(es, owner, path)?, path_span(path), name))
                 }
                 None => None,
             };

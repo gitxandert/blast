@@ -64,7 +64,7 @@ fn rnd_on_hit_rerolls() {
     // a tick is 100 frames: the seq hits every 100 frames
     let (_cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=pick(0.2, 0.4, 0.6, 0.8)",
+        "v gain=(pick(0.2, 0.4, 0.6, 0.8) every note)",
         "v { seq s 1 2 3 4 }",
         "start v",
     ]);
@@ -96,7 +96,7 @@ fn rnd_every_4b_fires_on_beats() {
     // 120 bpm at 48 kHz: a beat is 24 000 frames, so 4b is 96 000
     let (_cp, mut c) = rig(&[
         "voice v from \"dc\" on 120b",
-        "v gain=(rand(0.1, 0.9) every 4b)",
+        "v gain=(roll(0.1, 0.9) every 4b)",
         "start v",
     ]);
     let out = render(&mut c, 1, 300_000);
@@ -114,7 +114,7 @@ fn rnd_every_by_other_clock() {
     // the voice's clock ticks every 100 frames; main (120 bpm) every 24 000
     let (_cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 1b by main)",
+        "v gain=(roll(0.1, 0.9) every 1b by main)",
         "start v",
     ]);
     let out = render(&mut c, 1, 50_000);
@@ -126,7 +126,7 @@ fn rnd_every_by_other_clock() {
     // without `by` it counts on the voice's own clock
     let (_cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 1b)",
+        "v gain=(roll(0.1, 0.9) every 1b)",
         "start v",
     ]);
     let out = render(&mut c, 1, 1_000);
@@ -137,7 +137,7 @@ fn rnd_every_by_other_clock() {
 fn rnd_over_glides_linearly() {
     let (_cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 4b over 2b)",
+        "v gain=(roll(0.1, 0.9) every 4b over 2b)",
         "start v",
     ]);
     // the first value glides too (the voice isn't playing yet, so it jumps),
@@ -156,7 +156,7 @@ fn rnd_paused_owner_no_burst() {
     // main keeps ticking while the voice is paused
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 1b by main)",
+        "v gain=(roll(0.1, 0.9) every 1b by main)",
         "start v",
     ]);
     let before = render(&mut c, 1, 1_000);
@@ -175,7 +175,7 @@ fn rnd_paused_owner_no_burst() {
 fn rnd_plain_set_removes() {
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 1b)",
+        "v gain=(roll(0.1, 0.9) every 1b)",
         "start v",
     ]);
     assert_eq!((rnds(&cp), engine_rnds(&c)), (1, 1));
@@ -189,7 +189,7 @@ fn rnd_plain_set_removes() {
     // the same value as the first draw still removes it
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=pick(0.5, 0.5)",
+        "v gain=(pick(0.5, 0.5) every note)",
         "start v",
     ]);
     assert_eq!(rnds(&cp), 1);
@@ -201,7 +201,7 @@ fn rnd_plain_set_removes() {
 fn rnd_plain_glide_removes() {
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 1b)",
+        "v gain=(roll(0.1, 0.9) every 1b)",
         "start v",
     ]);
     render(&mut c, 1, 50);
@@ -218,10 +218,10 @@ fn rnd_plain_glide_removes() {
 fn rnd_owner_removed_removes() {
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 1b)",
-        "v pan=pick(-0.5, 0.5)",
+        "v gain=(roll(0.1, 0.9) every 1b)",
+        "v pan=(pick(-0.5, 0.5) every note)",
         "voice w from \"dc2\"",
-        "w pan=pick(-0.5, 0.5)",
+        "w pan=(pick(-0.5, 0.5) every note)",
         "start v",
     ]);
     assert_eq!((rnds(&cp), engine_rnds(&c)), (3, 3));
@@ -230,7 +230,7 @@ fn rnd_owner_removed_removes() {
     assert_eq!((rnds(&cp), engine_rnds(&c)), (1, 1));
     // a group's goes with the group
     run(&mut cp, &mut c, "group g { w }");
-    run(&mut cp, &mut c, "g gain=rand(0.5, 1)");
+    run(&mut cp, &mut c, "g gain=(roll(0.5, 1) every note)");
     assert_eq!(rnds(&cp), 2);
     run(&mut cp, &mut c, "remove g");
     render(&mut c, 1, 100);
@@ -244,8 +244,8 @@ fn rnd_target_fx_removed_removes() {
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
         "v { filter lo cutoff=800 }",
-        "v.lo cutoff=rand(500, 4000)",
-        "v.lo q=pick(1, 2)",
+        "v.lo cutoff=(roll(500, 4000) every note)",
+        "v.lo q=(pick(1, 2) every note)",
     ]);
     assert_eq!((rnds(&cp), engine_rnds(&c)), (2, 2));
     run(&mut cp, &mut c, "remove v.lo");
@@ -265,7 +265,7 @@ fn rnd_target_fx_removed_removes() {
         &mut c,
         "voice o { wave s1 shape=saw freq=220; wave s2 freq=330 }",
     );
-    run(&mut cp, &mut c, "o.s1 gain=rand(0.2, 0.5)");
+    run(&mut cp, &mut c, "o.s1 gain=(roll(0.2, 0.5) every note)");
     assert_eq!(rnds(&cp), 1);
     run(&mut cp, &mut c, "remove o.s1");
     assert_eq!((rnds(&cp), engine_rnds(&c)), (0, 0));
@@ -276,7 +276,7 @@ fn rnd_lfo_still_adds_on_top() {
     // a base of 0.4, and a square lfo of 0.1 around it: 0.3 and 0.5
     let (_cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=pick(0.4, 0.4)",
+        "v gain=(pick(0.4, 0.4) every note)",
         "v { lfo w to=gain depth=0.1 freq=2b shape=square }",
         "start v",
     ]);
@@ -300,7 +300,7 @@ fn rnd_group_gain_each_member_hit() {
         "group g on 100f { a; b }",
         "a { seq s 1 }",
         "b { seq s 3 }",
-        "g gain=rand(0.2, 1)",
+        "g gain=(roll(0.2, 1) every note)",
         "start g",
     ]);
     let out = render(&mut c, 1, 1_300);
@@ -318,12 +318,12 @@ fn rnd_group_gain_each_member_hit() {
 fn rnd_replaced_not_duplicated() {
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 1b)",
+        "v gain=(roll(0.1, 0.9) every 1b)",
         "start v",
     ]);
-    run(&mut cp, &mut c, "v gain=(rand(0.1, 0.9) every 2b)");
+    run(&mut cp, &mut c, "v gain=(roll(0.1, 0.9) every 2b)");
     assert_eq!((rnds(&cp), engine_rnds(&c)), (1, 1));
-    run(&mut cp, &mut c, "v gain=pick(0.3, 0.6)");
+    run(&mut cp, &mut c, "v gain=(pick(0.3, 0.6) every note)");
     assert_eq!((rnds(&cp), engine_rnds(&c)), (1, 1));
     // the engine's process is the new one
     let spec = c
@@ -336,7 +336,7 @@ fn rnd_replaced_not_duplicated() {
         .unwrap();
     assert_eq!(spec, LfoTarget::Voice(VoiceParam::Gain));
     // restating the same text changes nothing, and says so
-    let out = local(&mut cp, "v gain=pick(0.3, 0.6)");
+    let out = local(&mut cp, "v gain=(pick(0.3, 0.6) every note)");
     assert!(out.is_empty() || out.contains("W101"), "{out}");
     assert_eq!(rnds(&cp), 1);
 }
@@ -344,7 +344,7 @@ fn rnd_replaced_not_duplicated() {
 #[test]
 fn rnd_works_with_a_voice_and_fx_made_in_the_same_line() {
     let (cp, mut c) = rig(&[
-        "voice v from \"dc\" on 100f gain=rand(0.2, 0.4) { filter lo cutoff=rand(500, 2000); seq s 1 2 3 4 }",
+        "voice v from \"dc\" on 100f gain=(roll(0.2, 0.4) every note) { filter lo cutoff=(roll(500, 2000) every note); seq s 1 2 3 4 }",
         "start v",
     ]);
     assert_eq!((rnds(&cp), engine_rnds(&c)), (2, 2));
@@ -391,71 +391,77 @@ fn random_timing_parses() {
     let main = cp.engine_state.main_id().unwrap();
     assert_eq!(a[0].tempo, TempoUse::Shared(main));
     // only over, only every, neither
-    let a = args_of(lok(&mut cp, "lead pan=(rand(-1, 1) over 2b)"));
+    let a = args_of(lok(&mut cp, "lead pan=(roll(-1, 1) every note over 2b)"));
     assert_eq!((a[0].every, a[0].glide), (None, 200));
-    let a = args_of(lok(&mut cp, "lead pan=(rand(-1, 1) every 4b)"));
+    let a = args_of(lok(&mut cp, "lead pan=(roll(-1, 1) every 4b)"));
     assert_eq!((a[0].every, a[0].glide), (Some(4.0), 0));
-    let a = args_of(lok(&mut cp, "lead pan=(rand(-1, 1))"));
+    let a = args_of(lok(&mut cp, "lead pan=(roll(-1, 1) every note)"));
     assert_eq!((a[0].every, a[0].glide), (None, 0));
     // a bare number is periods of the owner (4 ticks); time units convert
-    let a = args_of(lok(&mut cp, "lead pan=(rand(-1, 1) every 2)"));
+    let a = args_of(lok(&mut cp, "lead pan=(roll(-1, 1) every 2)"));
     assert_eq!(a[0].every, Some(8.0));
-    let a = args_of(lok(&mut cp, "lead pan=(rand(-1, 1) every 1000ms)"));
+    let a = args_of(lok(&mut cp, "lead pan=(roll(-1, 1) every 1000ms)"));
     assert_eq!(a[0].every, Some(480.0));
     // on hit, with no clock
-    let a = args_of(lok(&mut cp, "lead pan=rand(-1, 1, 0.5)"));
+    let a = args_of(lok(&mut cp, "lead pan=(roll(-1, 1, 0.5) every note)"));
     assert_eq!((a[0].every, a[0].glide), (None, 0));
     assert!(matches!(*a[0].draw, Draw::Range { step: Some(_), .. }));
     // the arguments are in the parameter's units
-    let a = args_of(lok(&mut cp, "lead gain=rand(-12db, 0db)"));
+    let a = args_of(lok(&mut cp, "lead gain=(roll(-12db, 0db) every note)"));
     assert!(
         matches!(*a[0].draw, Draw::Range { lo, hi, .. } if lo < 0.3 && (hi - 1.0).abs() < 1e-6)
     );
-    let a = args_of(lok(&mut cp, "lead pitch=pick(7st, 12st, 0st)"));
+    let a = args_of(lok(&mut cp, "lead pitch=(pick(7st, 12st, 0st) every note)"));
     assert!(matches!(*a[0].draw, Draw::Pick { n: 3, .. }));
 }
 
 #[test]
 fn random_timing_errors() {
     let mut cp = session();
-    let e = first_error(&mut cp, "lead pan=(rand(-1, 1) by main)");
+    let e = first_error(&mut cp, "lead pan=(roll(-1, 1) by main)");
     assert_eq!(e.code, Code::WrongType, "{e:?}");
     assert!(e.message.contains("'by' needs 'every'"), "{}", e.message);
-    let e = first_error(&mut cp, "lead pan=(rand(-1, 1) over 1b every 1b)");
+    let e = first_error(
+        &mut cp,
+        "lead pan=(roll(-1, 1) every note over 1b every 1b)",
+    );
     assert_eq!(e.code, Code::Unexpected, "{e:?}");
-    let e = first_error(&mut cp, "lead pan=(rand(-1, 1) every 0)");
+    let e = first_error(&mut cp, "lead pan=(roll(-1, 1) every 0)");
     assert_eq!(e.code, Code::OutOfRange, "{e:?}");
-    let e = first_error(&mut cp, "lead pan=(rand(-1, 1) every 1b over 0b)");
+    let e = first_error(&mut cp, "lead pan=(roll(-1, 1) every 1b over 0b)");
     assert_eq!(e.code, Code::OutOfRange, "{e:?}");
     // an unknown clock is the same error `at … by` gives
-    let e = first_error(&mut cp, "lead pan=(rand(-1, 1) every 1b by nowhere)");
+    let e = first_error(&mut cp, "lead pan=(roll(-1, 1) every 1b by nowhere)");
     assert_eq!(e.code, Code::UnknownName, "{e:?}");
     // timing on an env setting
     lok(&mut cp, "lead { env amp decay=100ms }");
-    let e = first_error(&mut cp, "lead.amp decay=(rand(10ms, 50ms) every 1b)");
+    let e = first_error(&mut cp, "lead.amp decay=(roll(10ms, 50ms) every 1b)");
     assert_eq!(e.code, Code::RandomNotHere, "{e:?}");
     // a pick has no range to glide
-    let e = first_error(&mut cp, "lead pan=pick(-1, 1) over 1b");
+    let e = first_error(&mut cp, "lead pan=(pick(-1, 1) every note) over 1b");
     assert_eq!(e.code, Code::WrongType, "{e:?}");
-    assert_eq!(e.suggestion.as_deref(), Some("only rand ranges glide"));
+    assert_eq!(
+        e.suggestion.as_deref(),
+        Some("only the range of a roll glides")
+    );
     // a hz is a rate, not a length
-    let e = first_error(&mut cp, "lead pan=(rand(-1, 1) every 2hz)");
+    let e = first_error(&mut cp, "lead pan=(roll(-1, 1) every 2hz)");
     assert_eq!(e.code, Code::WrongType, "{e:?}");
 }
 
 #[test]
 fn random_param_not_allowed_here() {
     let mut cp = session();
-    let new_text = "only env settings, lfo depth/freq/offset and voice, group, effect and wave parameters take them";
+    let new_text = "only env settings, lfo depth/freq/offset and voice, group, effect and wave parameters draw again and again";
     // a mode setting, a word setting, an lfo setting, the wave ratio
     for line in [
-        "lead loop=pick(off, forward)",
-        "lead loop=rand(1, 2)",
-        "lead choir=rand(1, 4)",
-        "lead { lfo wob to=pan depth=0.5 shape=pick(sine, saw) }",
-        "w.s1 ratio=rand(1, 2)",
-        "lead { seq s 1 2 | melo lead rand(60, 62) }",
-        "lead.lo type=pick(lp, hp)",
+        "lead loop=(pick(off, forward) every note)",
+        "lead loop=(roll(1, 2) every note)",
+        "lead choir=(roll(1, 4) every note)",
+        "lead { lfo wob to=pan depth=0.5 shape=(pick(sine, saw) every note) }",
+        "w.s1 ratio=(roll(1, 2) every note)",
+        "lead { seq s 1 2 | melo lead (roll(60, 62) every note) }",
+        "lead.lo type=(pick(lp, hp) every note)",
     ] {
         let e = first_error(&mut cp, line);
         assert_eq!(e.code, Code::RandomNotHere, "{line}: {e:?}");
@@ -463,50 +469,56 @@ fn random_param_not_allowed_here() {
     }
     // the parameters take them
     for line in [
-        "lead gain=rand(0, 2)",
-        "lead pan=pick(-1, 1)",
-        "lead rate=rand(0.5, 2)",
-        "lead pitch=rand(-12st, 12st)",
-        "lead stretch=rand(0.5, 2)",
-        "lead start=rand(0, 0.2)",
-        "lead.lo cutoff=rand(500, 4000)",
-        "lead.lo mix=rand(0, 1)",
-        "w.s1 freq=pick(220hz, 330hz)",
-        "w.s1 gain=rand(-12db, 0db)",
+        "lead gain=(roll(0, 2) every note)",
+        "lead pan=(pick(-1, 1) every note)",
+        "lead rate=(roll(0.5, 2) every note)",
+        "lead pitch=(roll(-12st, 12st) every note)",
+        "lead stretch=(roll(0.5, 2) every note)",
+        "lead start=(roll(0, 0.2) every note)",
+        "lead.lo cutoff=(roll(500, 4000) every note)",
+        "lead.lo mix=(roll(0, 1) every note)",
+        "w.s1 freq=(pick(220hz, 330hz) every note)",
+        "w.s1 gain=(roll(-12db, 0db) every note)",
     ] {
         lok(&mut cp, line);
     }
     // the units rules of env draws apply: db on gain only, no mixing
-    let e = first_error(&mut cp, "lead pan=rand(-6db, 0.5)");
+    let e = first_error(&mut cp, "lead pan=(roll(-6db, 0.5) every note)");
     assert!(
         matches!(e.code, Code::WrongType | Code::RandomNotHere),
         "{e:?}"
     );
     // out of range, as a plain value
-    let e = first_error(&mut cp, "lead pan=rand(0, 3)");
+    let e = first_error(&mut cp, "lead pan=(roll(0, 3) every note)");
     assert_eq!(e.code, Code::OutOfRange, "{e:?}");
 }
 
 #[test]
 fn state_prints_random_param_as_written() {
     let mut cp = session();
-    lok(&mut cp, "lead gain=(rand(0.5, 1, 0.25) every 4b over 1b)");
-    lok(&mut cp, "lead pan=pick(-0.5, 0, 0.5)");
-    lok(&mut cp, "lead.lo cutoff=(rand(500, 2000) every 4b by main)");
-    lok(&mut cp, "w.s1 gain=rand(-12db, 0db)");
+    lok(&mut cp, "lead gain=(roll(0.5, 1, 0.25) every 4b over 1b)");
+    lok(&mut cp, "lead pan=(pick(-0.5, 0, 0.5) every note)");
+    lok(&mut cp, "lead.lo cutoff=(roll(500, 2000) every 4b by main)");
+    lok(&mut cp, "w.s1 gain=(roll(-12db, 0db) every note)");
     lok(&mut cp, "group g { lead }");
     lok(&mut cp, "g gain=(pick(0.5, 1) every 2b)");
     let text = state(&cp);
     assert!(
-        text.contains("gain=(rand(0.5, 1, 0.25) every 4b over 1b)"),
+        text.contains("gain=(roll(0.5, 1, 0.25) every 4b over 1b)"),
         "{text}"
     );
-    assert!(text.contains("pan=pick(-0.5, 0, 0.5)"), "{text}");
     assert!(
-        text.contains("filter lo cutoff=(rand(500, 2000) every 4b by main)"),
+        text.contains("pan=(pick(-0.5, 0, 0.5) every note)"),
         "{text}"
     );
-    assert!(text.contains("gain=rand(-12db, 0db)"), "{text}");
+    assert!(
+        text.contains("filter lo cutoff=(roll(500, 2000) every 4b by main)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("gain=(roll(-12db, 0db) every note)"),
+        "{text}"
+    );
     assert!(
         text.contains("group g") && text.contains("gain=(pick(0.5, 1) every 2b)"),
         "{text}"
@@ -540,7 +552,7 @@ fn state_prints_random_param_as_written() {
 fn rnd_every_follows_its_owner_to_another_clock() {
     let (mut cp, mut c) = rig(&[
         "voice v from \"dc\" on 100f",
-        "v gain=(rand(0.1, 0.9) every 1b)",
+        "v gain=(roll(0.1, 0.9) every 1b)",
         "start v",
     ]);
     // 100-frame ticks: a roll each 100 frames
@@ -595,16 +607,23 @@ fn rnd_tempo(cp: &CmdProcessor, c: &Conductor) -> (TempoId, TempoId) {
 #[test]
 fn rnd_pending_is_not_reachable_from_a_line_typed_now() {
     let (mut cp, mut c) = on_c(&["kick { filter lo cutoff=800 }"]);
-    run(&mut cp, &mut c, "wait 2 by c then kick pan=rand(-1, 1)");
     run(
         &mut cp,
         &mut c,
-        "wait 2 by c then kick.lo cutoff=rand(500, 2000)",
+        "wait 2 by c then kick pan=(roll(-1, 1) every note)",
+    );
+    run(
+        &mut cp,
+        &mut c,
+        "wait 2 by c then kick.lo cutoff=(roll(500, 2000) every note)",
     );
     assert_eq!(rnds(&cp), 2);
     // a plain set, a replacement, a removal of the effect
     assert_eq!(code_of(&mut cp, "kick pan=0"), Code::NotCreatedYet);
-    assert_eq!(code_of(&mut cp, "kick pan=pick(0, 1)"), Code::NotCreatedYet);
+    assert_eq!(
+        code_of(&mut cp, "kick pan=(pick(0, 1) every note)"),
+        Code::NotCreatedYet
+    );
     assert_eq!(code_of(&mut cp, "kick.lo cutoff=900"), Code::NotCreatedYet);
     assert_eq!(code_of(&mut cp, "remove kick.lo"), Code::NotCreatedYet);
     // and the owner can't move off the clock the Rnd will be made on
@@ -623,10 +642,10 @@ fn rnd_pending_is_not_reachable_from_a_line_typed_now() {
 
 #[test]
 fn rnd_timed_plain_set_is_refused_with_a_message() {
-    let (mut cp, mut c) = on_c(&["kick pan=rand(-1, 1)"]);
+    let (mut cp, mut c) = on_c(&["kick pan=(roll(-1, 1) every note)"]);
     for line in [
         "kick pan=0 after 2 by c",
-        "kick pan=pick(0, 1) after 2 by c",
+        "kick pan=(pick(0, 1) every note) after 2 by c",
         "wait 2 by c then kick pan=0.5",
     ] {
         let e = lerr(&mut cp, line).remove(0);
@@ -643,33 +662,37 @@ fn rnd_timed_plain_set_is_refused_with_a_message() {
     run(&mut cp, &mut c, "kick pan=0");
     assert_eq!(rnds(&cp), 0);
     // a line that waits with `then` may make one where there is none
-    run(&mut cp, &mut c, "wait 2 by c then kick pan=pick(0, 1)");
+    run(
+        &mut cp,
+        &mut c,
+        "wait 2 by c then kick pan=(pick(0, 1) every note)",
+    );
 }
 
 #[test]
 fn rnd_steps_are_in_the_parameters_units() {
     let mut cp = session();
     for line in [
-        "lead gain=rand(-12db, 0db, 3db)",
-        "lead gain=rand(0.25, 1, 3db)",
-        "lead pitch=rand(0.5, 2, 0.25)",
-        "lead pitch=rand(0.5, 2, 1)",
-        "lead pitch=rand(-12st, 12st, 1x)",
+        "lead gain=(roll(-12db, 0db, 3db) every note)",
+        "lead gain=(roll(0.25, 1, 3db) every note)",
+        "lead pitch=(roll(0.5, 2, 0.25) every note)",
+        "lead pitch=(roll(0.5, 2, 1) every note)",
+        "lead pitch=(roll(-12st, 12st, 1x) every note)",
     ] {
         let e = first_error(&mut cp, line);
         assert_eq!(e.code, Code::WrongType, "{line}: {e:?}");
     }
-    let e = first_error(&mut cp, "lead pitch=rand(0.5, 2, 0.25)");
+    let e = first_error(&mut cp, "lead pitch=(roll(0.5, 2, 0.25) every note)");
     assert_eq!(
         e.suggestion.as_deref(),
-        Some("write the step in st or c: pitch=rand(-12st, 12st, 1st)")
+        Some("write the step in st or c: pitch=(roll(-12st, 12st, 1st) every note)")
     );
     // a zero step is out of range
-    let e = first_error(&mut cp, "lead gain=rand(0, 1, 0)");
+    let e = first_error(&mut cp, "lead gain=(roll(0, 1, 0) every note)");
     assert_eq!(e.code, Code::OutOfRange, "{e:?}");
     // the right units give the right grid
     let mut rng = crate::audio_processing::dsc_rand::X128P::new(5);
-    let a = args_of(lok(&mut cp, "lead gain=rand(0.25, 1, 0.25)"));
+    let a = args_of(lok(&mut cp, "lead gain=(roll(0.25, 1, 0.25) every note)"));
     for _ in 0..40 {
         let x = a[0].draw.draw(&mut rng);
         assert!(
@@ -677,12 +700,15 @@ fn rnd_steps_are_in_the_parameters_units() {
             "{x}"
         );
     }
-    let a = args_of(lok(&mut cp, "lead pitch=rand(-12st, 12st, 1st)"));
+    let a = args_of(lok(
+        &mut cp,
+        "lead pitch=(roll(-12st, 12st, 1st) every note)",
+    ));
     for _ in 0..40 {
         let x = a[0].draw.draw(&mut rng);
         assert!((x - x.round()).abs() < 1e-4 && x.abs() <= 12.0, "{x}");
     }
-    let a = args_of(lok(&mut cp, "lead pitch=rand(0.5, 2, 1st)"));
+    let a = args_of(lok(&mut cp, "lead pitch=(roll(0.5, 2, 1st) every note)"));
     assert!(matches!(*a[0].draw, Draw::Range { step: Some(s), .. } if (s - 1.0).abs() < 1e-6));
     // whatever the step, the draw can't overflow
     let bad = Draw::Range {
@@ -701,7 +727,7 @@ fn rnd_steps_are_in_the_parameters_units() {
 
 #[test]
 fn rnd_clock_in_use_by_a_random_value() {
-    let (mut cp, mut c) = on_c(&["clock d 500f", "kick pan=(rand(-1, 1) every 1 by d)"]);
+    let (mut cp, mut c) = on_c(&["clock d 500f", "kick pan=(roll(-1, 1) every 1 by d)"]);
     let e = lerr(&mut cp, "remove d").remove(0);
     assert_eq!(e.code, Code::InUse, "{e:?}");
     assert!(e.message.contains("random value kick.pan"), "{}", e.message);
@@ -718,7 +744,7 @@ fn rnd_follows_its_owner_in_the_same_command() {
         "voice lead from \"dc\" on d",
         "start lead",
     ]);
-    run(&mut cp, &mut c, "lead pan=(rand(-1, 1) every 1)");
+    run(&mut cp, &mut c, "lead pan=(roll(-1, 1) every 1)");
     let own = rnd_tempo(&cp, &c).1;
     // a move that waits: the Rnd stays until it applies, then goes with it
     let mut events = crate::audio_processing::test_util::rx(&mut c);
@@ -758,26 +784,26 @@ fn rnd_by_takes_only_a_clock() {
         "voice w { wave s1 freq=220 }",
     ]);
     for by in ["hat", "hat.s", "g", "kick.lo", "w.s1", "g.m"] {
-        let line = format!("kick pan=(rand(-1, 1) every 1 by {by})");
+        let line = format!("kick pan=(roll(-1, 1) every 1 by {by})");
         let e = lerr(&mut cp, &line).remove(0);
         assert!(
             matches!(e.code, Code::WrongType | Code::UnknownName),
             "{line}: {e:?}"
         );
     }
-    let e = lerr(&mut cp, "kick pan=(rand(-1, 1) every 1 by hat.s)").remove(0);
+    let e = lerr(&mut cp, "kick pan=(roll(-1, 1) every 1 by hat.s)").remove(0);
     assert_eq!(
         e.suggestion.as_deref(),
         Some("by takes a clock: name a clock, or leave by off to count on the owner's clock")
     );
     assert_eq!(
-        code_of(&mut cp, "kick pan=(rand(-1, 1) every 1 by nowhere)"),
+        code_of(&mut cp, "kick pan=(roll(-1, 1) every 1 by nowhere)"),
         Code::UnknownName
     );
     assert_eq!(rnds(&cp), 0);
     // a clock works, and so does main
-    run(&mut cp, &mut c, "kick pan=(rand(-1, 1) every 1 by c)");
-    run(&mut cp, &mut c, "hat pan=(rand(-1, 1) every 1 by main)");
+    run(&mut cp, &mut c, "kick pan=(roll(-1, 1) every 1 by c)");
+    run(&mut cp, &mut c, "hat pan=(roll(-1, 1) every 1 by main)");
     assert_eq!(rnds(&cp), 2);
     // the owners can go or move: they hold no clock the Rnds need
     run(&mut cp, &mut c, "remove g");
@@ -798,7 +824,7 @@ fn rnd_by_state_round_trips_with_a_later_clock() {
         "lead pan=(pick(-0.5, 0.5) every 1b by slow over 0.5b)",
     );
     lok(&mut cp, "lead { filter lo cutoff=800 }");
-    lok(&mut cp, "lead.lo cutoff=(rand(500, 2000) every 2b by main)");
+    lok(&mut cp, "lead.lo cutoff=(roll(500, 2000) every 2b by main)");
     let text = state(&cp);
     assert!(
         text.contains("by slow") && text.contains("by main"),
@@ -818,7 +844,7 @@ fn rnd_pending_errors_say_where() {
     run(
         &mut cp,
         &mut c,
-        "wait 2 by c then kick.lo cutoff=rand(500, 2000)",
+        "wait 2 by c then kick.lo cutoff=(roll(500, 2000) every note)",
     );
     for line in ["kick on d", "remove kick.lo"] {
         let e = lerr(&mut cp, line).remove(0);

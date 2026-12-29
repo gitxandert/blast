@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::Quantizer;
+use super::meter::Meter;
 use crate::audio_processing::commands::lang::Code;
 use crate::audio_processing::commands::{CmdProcessor, EngineState, cmd_queue};
 use crate::audio_processing::dsc_rand::{clear_session_seed, fast_seed, set_session_seed};
@@ -31,6 +32,9 @@ pub const BLOCK_FRAMES: usize = 64;
 /// How many segments of a timed script the runner keeps sent. There is no
 /// audio thread to keep up with; `Limits::scheduled` still bounds it.
 const EXPORT_AHEAD: usize = 1024;
+
+/// The longest the echoes are rendered after the script's end.
+const TAIL_S: u64 = 30;
 
 /// Blocks held back before they are written (see the render loop).
 const HOLD_BLOCKS: usize = 16;
@@ -66,6 +70,10 @@ pub struct Summary {
     pub frames: u64,
     pub sample_rate: u32,
     pub channels: u16,
+    /// The highest sample; over 1 it clips when it is played.
+    pub peak: f32,
+    /// In LUFS over the whole length; none if it is silent or under 400 ms.
+    pub loudness: Option<f64>,
     pub wall: Duration,
 }
 
@@ -161,6 +169,13 @@ impl Sink {
 fn e207() -> ExportErr {
     ExportErr::Script(format!(
         "{} export: the script ends at once; add a wait, `end after`, or --length",
+        Code::ExportEmpty.as_str()
+    ))
+}
+
+fn e207_repeats() -> ExportErr {
+    ExportErr::Script(format!(
+        "{} export: a reroll repeats for ever; add an `end`, or --length",
         Code::ExportEmpty.as_str()
     ))
 }
@@ -265,7 +280,8 @@ fn render(
     // one is cut to the exact frame.
     let hold = HOLD_BLOCKS * BLOCK_FRAMES * ch;
     let mut held: Vec<f32> = Vec::with_capacity(hold + BLOCK_FRAMES * ch);
-    let flush = |held: &mut Vec<f32>, upto: usize, sink: &mut Option<Sink>| {
+    let mut meter = Meter::new(rate, ch);
+    let mut flush = |held: &mut Vec<f32>, upto: usize, sink: &mut Option<Sink>| {
         if upto == 0 {
             return Ok(0);
         }
@@ -275,6 +291,7 @@ fn render(
         if let Some(s) = sink {
             s.write(&held[..upto])?;
         }
+        meter.hear(&held[..upto]);
         held.drain(..upto);
         Ok::<u64, hound::Error>((upto / ch) as u64)
     };
@@ -282,10 +299,22 @@ fn render(
     let mut block = vec![0.0f32; BLOCK_FRAMES * ch];
     let mut last_report = Instant::now();
     let end = loop {
+        // nothing more will be sent: the engine halts on the end frame if
+        // there are echoes to hear out
+        if fixed.is_none() && cp.all_sent() {
+            conductor.end_script();
+        }
         conductor.run_block(&mut cmd_rx, &mut block, ch);
         held.extend_from_slice(&block);
         feed_back(&mut cp, &mut engine_rx, &mut cmd_tx, opts, &mut quit);
         let rendered = conductor.frames_rendered();
+        if fixed.is_none() && cp.only_timers_wait() {
+            // nothing is left of what was written so far
+            if sink.take().is_some() {
+                let _ = std::fs::remove_file(&out_path);
+            }
+            return Err(e207_repeats());
+        }
 
         // where the render stops: the fixed length, or the script's end
         // (the last entry retired) and the glides still running then
@@ -293,7 +322,22 @@ fn render(
             _ if quit => Some(rendered),
             Some(n) => Some(n),
             None if cp.scripts_idle() && cp.engine_state.scheduled_pending() == 0 => {
-                Some(conductor.last_retired_at().max(conductor.glides_done_at()))
+                let ends = conductor.last_retired_at().max(conductor.glides_done_at());
+                match conductor.halted_at() {
+                    // (a script that ends at once is E207, delay or not)
+                    _ if ends == 0 => Some(0),
+                    // the echoes ring on until quiet, `TAIL_S` at most
+                    Some(halted) => {
+                        let most = halted + TAIL_S * u64::from(rate);
+                        conductor
+                            .quiet_at()
+                            .or((rendered >= most).then_some(most))
+                            .map(|t| t.min(most))
+                    }
+                    // the halt is on the end frame, which isn't rendered yet
+                    None if conductor.holds_delay() => None,
+                    None => Some(ends),
+                }
             }
             None => None,
         };
@@ -339,6 +383,8 @@ fn render(
         frames: written,
         sample_rate: rate,
         channels: channels as u16,
+        peak: meter.peak(),
+        loudness: meter.loudness(),
         wall: started.elapsed(),
     };
     say(
@@ -358,7 +404,32 @@ fn render(
             summary.wall.as_secs_f64()
         ),
     );
+    say(opts, &levels(&summary, opts.bits));
     Ok(summary)
+}
+
+// how loud it came out, and a warning if it is too loud
+fn levels(summary: &Summary, bits: u32) -> String {
+    if summary.peak == 0.0 {
+        return "export: it is silent".to_string();
+    }
+    let peak = 20.0 * f64::from(summary.peak).log10();
+    let mut out = format!("export: peak {peak:.1} dBFS");
+    if let Some(lufs) = summary.loudness {
+        out.push_str(&format!(", loudness {lufs:.1} LUFS"));
+    }
+    if summary.peak > 1.0 {
+        let what = match bits {
+            16 | 24 => "it is clipped",
+            _ => "it clips when it is played",
+        };
+        // rounded up, so that turning it down by this much is enough
+        let over = (peak * 10.0).ceil() / 10.0;
+        out.push_str(&format!(
+            "\nexport: warning: {over:.1} dB too loud, so {what}; turn voices or groups down"
+        ));
+    }
+    out
 }
 
 // what the REPL loop does after a block: the engine's events to the mirror,

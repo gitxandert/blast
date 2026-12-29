@@ -5,11 +5,20 @@
 //! generates audio; dropping it (or `RecHandle::request_stop`) ends the take.
 //! Nothing here is touched by the audio thread except `Producer::push_*`.
 
+#[cfg(test)]
+mod delay_tests;
 mod dither;
+mod meter;
 mod naming;
 pub mod render;
 #[cfg(test)]
 mod render_tests;
+#[cfg(test)]
+mod reverb_tests;
+#[cfg(test)]
+mod send_tests;
+#[cfg(test)]
+mod space_tests;
 mod writer;
 
 use std::fmt;

@@ -65,6 +65,8 @@ const NO_MARK: u32 = u32::MAX;
 struct Mark {
     seq: u32,
     steps: f64,
+    /// Which run of the clock `steps` is in (`TempoState::epoch`).
+    epoch: u32,
 }
 
 /// A command waiting for its due position.
@@ -97,8 +99,10 @@ pub struct Schedule {
     next_order: u64,
     /// Entries retired so far, applied or dropped (for `ScheduleFired`).
     retired: u64,
-    /// One mark per script slot; allocated now, never grown.
+    /// One mark per script slot, then one per timer's; allocated now, never
+    /// grown.
     marks: Vec<Mark>,
+    scripts: usize,
 }
 
 impl Schedule {
@@ -109,6 +113,7 @@ impl Schedule {
         let mark = Mark {
             seq: NO_MARK,
             steps: 0.0,
+            epoch: 0,
         };
         Schedule {
             applying: false,
@@ -118,11 +123,35 @@ impl Schedule {
             live: 0,
             next_order: 0,
             retired: 0,
-            marks: vec![mark; scripts],
+            marks: vec![mark; scripts + usize::from(TIMER_SLOTS)],
+            scripts,
         }
     }
 
+    // the mark of a script slot, or of a timer's, which come after them
+    fn mark_index(&self, slot: u8) -> usize {
+        match slot.checked_sub(TIMER_BASE) {
+            Some(timer) => self.scripts + usize::from(timer),
+            None if usize::from(slot) < self.scripts => usize::from(slot),
+            None => usize::MAX,
+        }
+    }
+
+    fn mark(&self, slot: u8) -> Option<&Mark> {
+        self.marks.get(self.mark_index(slot))
+    }
+
+    fn mark_mut(&mut self, slot: u8) -> Option<&mut Mark> {
+        let i = self.mark_index(slot);
+        self.marks.get_mut(i)
+    }
+
     /// How many entries are waiting.
+    pub(crate) fn live(&self) -> usize {
+        self.live
+    }
+
+    /// The same, for tests.
     #[cfg(test)]
     pub fn waiting(&self) -> usize {
         self.live
@@ -180,6 +209,16 @@ fn only_creates(cmd: &Command) -> bool {
     }
 }
 
+// where an entry after mark `m` counts from: a timer whose clock was started
+// from the top since has a whole wait to go
+fn counted_from(slot: u8, m: &Mark, clock: &super::TempoState) -> f64 {
+    if slot >= TIMER_BASE && clock.epoch != m.epoch {
+        0.0
+    } else {
+        m.steps
+    }
+}
+
 // what `mem::replace` leaves in a fired box: no allocation, applies as nothing
 fn empty() -> Command {
     Command::Batch(BatchArgs { cmds: Vec::new() })
@@ -197,11 +236,7 @@ impl Conductor {
             script,
         } = args;
         if let Some(slot) = script
-            && self
-                .schedule
-                .marks
-                .get(usize::from(slot))
-                .is_none_or(|m| m.seq == NO_MARK)
+            && self.schedule.mark(slot).is_none_or(|m| m.seq == NO_MARK)
         {
             return self.refuse(seq_no, cmd);
         }
@@ -242,7 +277,7 @@ impl Conductor {
                 tempo,
                 ticks,
             } => {
-                if usize::from(slot) >= self.schedule.marks.len() {
+                if self.schedule.mark(slot).is_none() {
                     return self.refuse(seq_no, cmd);
                 }
                 (
@@ -300,19 +335,40 @@ impl Conductor {
         let Some(state) = self.tempo_state(tempo) else {
             // the clock is gone: nothing counts on it, and the next segment
             // is dropped when it finds that out
-            if let Some(m) = self.schedule.marks.get_mut(usize::from(slot)) {
-                *m = Mark { seq, steps: 0.0 };
+            if let Some(m) = self.schedule.mark_mut(slot) {
+                *m = Mark {
+                    seq,
+                    steps: 0.0,
+                    epoch: 0,
+                };
             }
             return;
         };
         let now = state.steps();
+        let epoch = state.epoch;
         let slack = 1.5 / f64::from(state.interval).max(1.0);
+        // (a timer keeps its beat even when a round came late)
         let steps = match self.firing {
-            Some((t, due)) if t == tempo && now - due <= slack => due,
+            Some((t, due)) if t == tempo && (now - due <= slack || slot >= TIMER_BASE) => due,
             _ => now,
         };
-        if let Some(m) = self.schedule.marks.get_mut(usize::from(slot)) {
-            *m = Mark { seq, steps };
+        if let Some(m) = self.schedule.mark_mut(slot) {
+            *m = Mark { seq, steps, epoch };
+        }
+    }
+
+    /// `Unschedule`: drops one waiting entry.
+    pub(crate) fn unschedule(&mut self, args: UnscheduleArgs) {
+        for i in 0..self.schedule.slots.len() {
+            if self.schedule.slots[i]
+                .as_ref()
+                .is_some_and(|p| p.seq_no == args.seq_no)
+                && let Some(pending) = self.schedule.slots[i].take()
+            {
+                self.schedule.live -= 1;
+                self.drop_scheduled(pending);
+                return;
+            }
         }
     }
 
@@ -320,7 +376,7 @@ impl Conductor {
     /// its mark, and stops what the script started.
     pub(crate) fn cancel_script(&mut self, args: CancelScriptArgs) {
         let CancelScriptArgs { slot, mut stops } = args;
-        if let Some(m) = self.schedule.marks.get_mut(usize::from(slot)) {
+        if let Some(m) = self.schedule.mark_mut(slot) {
             m.seq = NO_MARK;
         }
         for i in 0..self.schedule.slots.len() {
@@ -720,7 +776,9 @@ impl Conductor {
     // the due entry that arrived first, if any; a missing clock counts as due
     // so the entry doesn't hold its slot for ever
     fn next_due(&self) -> Option<usize> {
-        let mut best: Option<(u64, usize)> = None;
+        // a timer's round goes before what else is due then, so that a line
+        // which sets one of its values has the last word
+        let mut best: Option<((bool, u64), usize)> = None;
         for (i, slot) in self.schedule.slots.iter().enumerate() {
             let Some(p) = slot else { continue };
             let due = match p.due {
@@ -733,15 +791,16 @@ impl Conductor {
                     seq,
                     tempo,
                     ticks,
-                } => self.schedule.marks.get(usize::from(slot)).is_none_or(|m| {
+                } => self.schedule.mark(slot).is_none_or(|m| {
                     m.seq == seq
                         && self
                             .tempo_state(tempo)
-                            .is_none_or(|t| t.steps() >= m.steps + ticks)
+                            .is_none_or(|t| t.steps() >= counted_from(slot, m, t) + ticks)
                 }),
             };
-            if due && best.is_none_or(|(order, _)| p.order < order) {
-                best = Some((p.order, i));
+            let order = (p.script.is_none_or(|s| s < TIMER_BASE), p.order);
+            if due && best.is_none_or(|(first, _)| order < first) {
+                best = Some((order, i));
             }
         }
         best.map(|(_, i)| i)
@@ -753,11 +812,11 @@ impl Conductor {
             Due::Ticks { tempo, due } => Some((tempo, due)),
             Due::Mark {
                 slot, tempo, ticks, ..
-            } => self
-                .schedule
-                .marks
-                .get(usize::from(slot))
-                .map(|m| (tempo, m.steps + ticks)),
+            } => {
+                let m = self.schedule.mark(slot)?;
+                let from = (self.tempo_state(tempo)).map_or(m.steps, |t| counted_from(slot, m, t));
+                Some((tempo, from + ticks))
+            }
             Due::Frame(_) => None,
         }
     }

@@ -1,0 +1,9 @@
+# Finds the feedback matrix of the `reverb` effect. Run by hand; not built with Descant.
+[package]
+name = "reverb-tune"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]

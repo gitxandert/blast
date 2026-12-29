@@ -1,6 +1,7 @@
 //! The step sequencer.
 
 use crate::audio_processing::engine::glide::{Curve, Glide};
+use crate::audio_processing::engine::group::voices_in;
 use crate::audio_processing::{
     commands::procs::seq::MeloOrder,
     commands::{
@@ -86,12 +87,9 @@ fn hit(voices: &mut Arena<Voice>, groups: &Arena<Group>, v: VoiceId) {
     }
 }
 
-// hits every member of group `g` that is playing
+// hits every voice in group `g` that is playing
 fn hit_members(voices: &mut Arena<Voice>, groups: &Arena<Group>, g: GroupId) {
-    let Some(group) = groups.get(g.index()) else {
-        return;
-    };
-    for &m in &group.members {
+    for m in voices_in(groups, g) {
         hit(voices, groups, m);
     }
 }
@@ -233,12 +231,12 @@ impl Seq {
         std::mem::replace(&mut self.state.recv, recv)
     }
 
-    /// Whether a receiver hits voice `v` (in `group`) as someone else's
-    /// voice; its owner is for the caller to know.
-    pub(super) fn targets(&self, v: VoiceId, group: Option<GroupId>) -> bool {
+    /// Whether a receiver hits voice `v` (`inside`: whether it is in a group)
+    /// as someone else's voice; its owner is for the caller to know.
+    pub(super) fn targets(&self, v: VoiceId, inside: impl Fn(GroupId) -> bool) -> bool {
         self.state.recv.iter().any(|r| match r {
             RecvSpec::Trig(TrigTarget::Voice(t)) | RecvSpec::Melo { target: t, .. } => *t == v,
-            RecvSpec::Trig(TrigTarget::Group(g)) => group == Some(*g),
+            RecvSpec::Trig(TrigTarget::Group(g)) => inside(*g),
             RecvSpec::Trig(TrigTarget::Owner) => false,
         })
     }
@@ -376,7 +374,7 @@ impl Seq {
         }
 
         let period = self.state.period as f32;
-        let current = tempo.current_in(period);
+        let (current, before) = tempo.reached_in(period);
 
         // a shared tempo was restarted (e.g. by its Group or by
         // start -t) since the last call; start over instead of
@@ -394,7 +392,7 @@ impl Seq {
         // the previous sample was one sample earlier
         let last = match self.state.last {
             Some(l) => l,
-            None => current - 1.0 / tempo.interval,
+            None => before,
         };
         self.state.last = Some(current);
 

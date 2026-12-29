@@ -46,14 +46,28 @@ impl Conductor {
             }
             return;
         }
-        let removed: Option<Tempo> = self.tempos.remove(args.id.index());
-        debug_assert!(removed.is_some(), "free of a missing tempo {:?}", args.id);
+        // (a group that went with a waiting line may have taken it along)
+        let _: Option<Tempo> = self.tempos.remove(args.id.index());
     }
 
     /// Points a voice, a group or a process at a tempo. An `Own` tempo is
     /// created first, owned by the target; if the target is playing, it
     /// starts at once (the owner's start only reaches tempos that exist).
+    /// One that was chosen by the group its target is in counts only if it is
+    /// there when the line runs.
     pub(crate) fn assign_tempo(&mut self, args: TempoAssignArgs) {
+        if let Some((t, place)) = args.placed {
+            let now = match t {
+                TempoTarget::Voice(v) => self.voices.get(v.index()).map(|v| v.group),
+                TempoTarget::Group(g) => self.groups.get(g.index()).map(|g| g.parent),
+                TempoTarget::Proc(_) => Some(place),
+            };
+            // (or it is gone)
+            if now != Some(place) {
+                self.forget_keeps();
+                return;
+            }
+        }
         let (owner, running) = match args.target {
             TempoTarget::Voice(v) => (
                 TempoOwner::Voice(v),
@@ -61,8 +75,8 @@ impl Conductor {
             ),
             TempoTarget::Group(g) => (TempoOwner::Group(g), group_running(&self.groups, g)),
             TempoTarget::Proc(p) => {
+                // (a line that waited may just have removed it)
                 let Some(slot) = self.procs.get(p.index()) else {
-                    debug_assert!(false, "assign to a missing process {p:?}");
                     return;
                 };
                 let running = match slot.owner {
@@ -82,7 +96,7 @@ impl Conductor {
                 }
                 init.id
             }
-            TempoUse::Shared(id) => id,
+            TempoUse::Shared(id) | TempoUse::Owner(id) => id,
         };
 
         match args.target {
@@ -92,13 +106,21 @@ impl Conductor {
                     voice.state.tempo = id;
                     // an explicit clock: no longer adopts its group's, unless
                     // it is the group that moved, with the members on its clock
-                    voice.state.adopts = false;
-                    voice.state.clock_of_group &= group.is_some_and(|g| g.state.tempo == id);
+                    voice.state.adopts = args.adopts;
+                    voice.state.clock_of_group = match args.of_group {
+                        Some(of) => of,
+                        None => {
+                            voice.state.clock_of_group && group.is_some_and(|g| g.state.tempo == id)
+                        }
+                    };
                 }
             }
             TempoTarget::Group(g) => {
                 if let Some(group) = self.groups.get_mut(g.index()) {
-                    group.state.tempo = id;
+                    let old = std::mem::replace(&mut group.state.tempo, id);
+                    if args.waits {
+                        self.take_along(g, old, id);
+                    }
                 }
             }
             TempoTarget::Proc(p) => {
@@ -106,6 +128,40 @@ impl Conductor {
                     slot.tempo = id;
                 }
             }
+        }
+    }
+}
+
+impl Conductor {
+    // The voices of group `g` that are on its clock `old` because it is, with
+    // their processes and its own, go on `new`. The line names those that were
+    // there when it was typed; others may have come since.
+    fn take_along(&mut self, g: GroupId, old: TempoId, new: TempoId) {
+        for (_, slot) in self.procs.iter_mut() {
+            let along = match slot.owner {
+                ProcOwner::Voice(v) => self.voices.get(v.index()).is_some_and(|v| {
+                    v.group == Some(g) && v.state.clock_of_group && v.state.tempo == old
+                }),
+                ProcOwner::Group(o) => o == g,
+                ProcOwner::Session => false,
+            };
+            if along && slot.tempo == old && !slot.keeps_clock {
+                slot.tempo = new;
+            }
+        }
+        for (_, voice) in self.voices.iter_mut() {
+            let along = voice.group == Some(g) && voice.state.clock_of_group;
+            if along && voice.state.tempo == old {
+                voice.state.tempo = new;
+            }
+        }
+        self.forget_keeps();
+    }
+
+    // what a line told to keep its clock was told so for that move only
+    fn forget_keeps(&mut self) {
+        for (_, slot) in self.procs.iter_mut() {
+            slot.keeps_clock = false;
         }
     }
 }

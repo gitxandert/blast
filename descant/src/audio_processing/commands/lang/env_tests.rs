@@ -668,7 +668,7 @@ fn random_parses() {
     // 100 frames to the tick: 1b = 100f, 0.5b = 50f, 5ms = 240f at 48 kHz
     let args = env_args(lok(
         &mut cp,
-        "kick { env a decay=rand(0.5b, 2b) hold=pick(0.5b, 1b, 2b) release=rand(5ms, 20ms, 5ms) }",
+        "kick { env a decay=(roll(0.5b, 2b) every note) hold=(pick(0.5b, 1b, 2b) every note) release=(roll(5ms, 20ms, 5ms) every note) }",
     ));
     assert_eq!(
         args.shape.decay,
@@ -691,7 +691,7 @@ fn random_parses() {
     local(&mut cp, "let top = 0.9");
     let args = env_args(lok(
         &mut cp,
-        "kick { env b sustain=rand($top, (0.1 + 0.2)) depth=pick(0.5, ((1 - 0.5))) decay=10f }",
+        "kick { env b sustain=(roll($top, (0.1 + 0.2)) every note) depth=(pick(0.5, ((1 - 0.5))) every note) decay=10f }",
     ));
     assert_eq!(
         args.shape.sustain,
@@ -705,7 +705,7 @@ fn random_parses() {
     // pitch depth in semitones and cents
     let args = env_args(lok(
         &mut cp,
-        "kick { env c to=pitch depth=rand(0, 7st) decay=10f }",
+        "kick { env c to=pitch depth=(roll(0, 7st) every note) decay=10f }",
     ));
     assert_eq!(args.shape.depth.bounds(), (0.0, 7.0));
 }
@@ -714,15 +714,15 @@ fn random_parses() {
 fn random_not_allowed_here() {
     let mut cp = session();
     for line in [
-        "let x = rand(1, 2)",
-        "kick.s 1 2 rand(1, 2) in 4",
-        "kick { seq s 1 2 3 4 in 4 | melo kick 60 pick(1, 2) }",
-        "kick { lfo w to=pan depth=0.5 phase=rand(0, 1) }",
-        "kick { env a decay=4f curve=pick(lin, exp) }",
-        "kick { env a decay=4f hold=pick(retrigger, 1b) }",
-        "kick gain=0.5 over rand(1, 2)",
-        "kick { env a decay=4f to=pick(pan, gain) }",
-        "kick { env a decay=rand(pick(1, 2), 3) }",
+        "let x = (roll(1, 2) every note)",
+        "kick.s 1 2 (roll(1, 2) every note) in 4",
+        "kick { seq s 1 2 3 4 in 4 | melo kick 60 (pick(1, 2) every note) }",
+        "kick { lfo w to=pan depth=0.5 phase=(roll(0, 1) every note) }",
+        "kick { env a decay=4f curve=(pick(lin, exp) every note) }",
+        "kick { env a decay=4f hold=(pick(retrigger, 1b) every note) }",
+        "kick gain=0.5 over (roll(1, 2) every note)",
+        "kick { env a decay=4f to=(pick(pan, gain) every note) }",
+        "kick { env a decay=(roll((pick(1, 2) every note), 3) every note) }",
     ] {
         let errs = lerr(&mut cp, line);
         assert!(
@@ -731,30 +731,36 @@ fn random_not_allowed_here() {
         );
     }
     // different units are fine
-    lok(&mut cp, "kick { env u decay=rand(50ms, 1b) }");
+    lok(&mut cp, "kick { env u decay=(roll(50ms, 1b) every note) }");
     for line in [
-        "kick { seq s 1 2 in 4 | melo kick 60 62 order=pick(seq, urn) }",
-        "kick { seq s 1 2 in 4 | melo kick 60 62 rand=pick(0.1, 0.2) }",
-        "kick { wave w shape=pick(sine, saw) }",
-        "kick { env a decay=4f to=pick(pan, gain) }",
-        "kick { env a decay=4f curve=rand(1, 2) }",
-        "kick loop=pick(forward, pingpong)",
+        "kick { seq s 1 2 in 4 | melo kick 60 62 order=(pick(seq, urn) every note) }",
+        "kick { seq s 1 2 in 4 | melo kick 60 62 rand=(pick(0.1, 0.2) every note) }",
+        "kick { wave w shape=(pick(sine, saw) every note) }",
+        "kick { env a decay=4f to=(pick(pan, gain) every note) }",
+        "kick { env a decay=4f curve=(roll(1, 2) every note) }",
+        "kick loop=(pick(forward, pingpong) every note)",
     ] {
         let errs = lerr(&mut cp, line);
         assert_eq!(errs[0].code.as_str(), "E208", "{line}: {errs:?}");
     }
     // the message is the shared one
-    let errs = lerr(&mut cp, "kick { lfo w to=pan depth=0.5 phase=rand(0, 1) }");
+    let errs = lerr(
+        &mut cp,
+        "kick { lfo w to=pan depth=0.5 phase=(roll(0, 1) every note) }",
+    );
     assert_eq!(errs[0].code.as_str(), "E208");
     assert!(
         errs[0]
             .message
-            .contains("only env settings, lfo depth/freq/offset and voice, group, effect and wave parameters take them"),
+            .contains("only env settings, lfo depth/freq/offset and voice, group, effect and wave parameters draw again and again"),
         "{errs:?}"
     );
-    let errs = lerr(&mut cp, "let x = pick(1, 2)");
+    let errs = lerr(&mut cp, "let x = (pick(1, 2) every note)");
     assert_eq!(errs[0].code.as_str(), "E208");
-    let errs = lerr(&mut cp, "kick { env a decay=4f hold=pick(retrigger, 1b) }");
+    let errs = lerr(
+        &mut cp,
+        "kick { env a decay=4f hold=(pick(retrigger, 1b) every note) }",
+    );
     assert_eq!(errs[0].code.as_str(), "E208");
 }
 
@@ -762,18 +768,27 @@ fn random_not_allowed_here() {
 fn random_args_checked() {
     let mut cp = session();
     for (line, code) in [
-        ("kick { env a decay=rand(1b) }", "E402"),
-        ("kick { env a decay=rand(1b, 2b, 3b, 4b) }", "E402"),
-        ("kick { env a decay=pick(1b) }", "E402"),
-        ("kick { env a decay=rand(1b, 2b, 0b) }", "E403"),
-        ("kick { env a sustain=rand(0, 2) }", "E403"),
-        ("kick { env a sustain=pick(0.5, 1b) }", "E402"),
-        ("kick { env a decay=rand(0.5, 50ms) }", "E402"),
-        ("kick { env a hold=pick(0.5, 1b) }", "E402"),
-        ("kick { env a to=pan depth=rand(0, 7st) }", "E402"),
-        ("kick { env a decay=rand(5hz, 1b) }", "E402"),
-        ("kick { env a decay=rand(-1, 1) }", "E403"),
-        ("kick { env a decay=4f depth=rand(0.5, 2) }", "E403"),
+        ("kick { env a decay=(roll(1b) every note) }", "E402"),
+        (
+            "kick { env a decay=(roll(1b, 2b, 3b, 4b) every note) }",
+            "E402",
+        ),
+        ("kick { env a decay=(pick(1b) every note) }", "E402"),
+        ("kick { env a decay=(roll(1b, 2b, 0b) every note) }", "E403"),
+        ("kick { env a sustain=(roll(0, 2) every note) }", "E403"),
+        ("kick { env a sustain=(pick(0.5, 1b) every note) }", "E402"),
+        ("kick { env a decay=(roll(0.5, 50ms) every note) }", "E402"),
+        ("kick { env a hold=(pick(0.5, 1b) every note) }", "E402"),
+        (
+            "kick { env a to=pan depth=(roll(0, 7st) every note) }",
+            "E402",
+        ),
+        ("kick { env a decay=(roll(5hz, 1b) every note) }", "E402"),
+        ("kick { env a decay=(roll(-1, 1) every note) }", "E403"),
+        (
+            "kick { env a decay=4f depth=(roll(0.5, 2) every note) }",
+            "E403",
+        ),
     ] {
         let errs = lerr(&mut cp, line);
         assert_eq!(codes(&errs), [code], "{line}: {errs:?}");
@@ -781,7 +796,10 @@ fn random_args_checked() {
     // 17 picks is one too many; 16 is fine
     let many = |n: usize| {
         let list: Vec<String> = (0..n).map(|i| format!("{}f", i + 1)).collect();
-        format!("kick {{ env a decay=pick({}) }}", list.join(", "))
+        format!(
+            "kick {{ env a decay=(pick({}) every note) }}",
+            list.join(", ")
+        )
     };
     assert_eq!(codes(&lerr(&mut cp, &many(17))), ["E402"]);
     let args = env_args(lok(&mut cp, &many(16)));
@@ -796,11 +814,11 @@ fn state_prints_random_as_written() {
     let mut cp = session();
     lok(
         &mut cp,
-        "kick { env amp attack=5ms decay=rand(50ms, 300ms) sustain=pick(0.3, 0.6) hold=pick(0.5b, 1b, 2b) release=200ms depth=rand(0.5, 1, 0.25) seed=3 }",
+        "kick { env amp attack=5ms decay=(roll(50ms, 300ms) every note) sustain=(pick(0.3, 0.6) every note) hold=(pick(0.5b, 1b, 2b) every note) release=200ms depth=(roll(0.5, 1, 0.25) every note) seed=3 }",
     );
     let text = cp.state(None).unwrap();
     assert!(
-        text.contains("env amp attack=5ms decay=rand(50ms, 300ms) sustain=pick(0.3, 0.6) hold=pick(0.5b, 1b, 2b) release=200ms depth=rand(0.5, 1, 0.25) seed=3"),
+        text.contains("env amp attack=5ms decay=(roll(50ms, 300ms) every note) sustain=(pick(0.3, 0.6) every note) hold=(pick(0.5b, 1b, 2b) every note) release=200ms depth=(roll(0.5, 1, 0.25) every note) seed=3"),
         "{text}"
     );
     let mut fresh = lang_processor();
@@ -810,7 +828,7 @@ fn state_prints_random_as_written() {
     // the same draws restated is no change; a plain value ends the random one
     let out = local(
         &mut cp,
-        "kick.amp hold=pick(0.5b, 1b, 2b) sustain=pick(0.3, 0.6)",
+        "kick.amp hold=(pick(0.5b, 1b, 2b) every note) sustain=(pick(0.3, 0.6) every note)",
     );
     assert!(out.contains("W101"), "{out}");
     lok(&mut cp, "kick.amp hold=1b sustain=0.5");
@@ -822,7 +840,10 @@ fn state_prints_random_as_written() {
 #[test]
 fn env_seed_setting() {
     let mut cp = session();
-    let args = env_args(lok(&mut cp, "kick { env a decay=rand(1b, 4b) seed=7 }"));
+    let args = env_args(lok(
+        &mut cp,
+        "kick { env a decay=(roll(1b, 4b) every note) seed=7 }",
+    ));
     assert_eq!(env_of(&cp, "kick", "a").seed, Some(7));
     let _ = args;
     // short form, restated: a new seed re-seeds, the same one is no change
@@ -834,7 +855,7 @@ fn env_seed_setting() {
     // a fixed env has no live rng; its first random setting seeds one
     lok(&mut cp, "kick { env b decay=4f }");
     assert!(!env_of(&cp, "kick", "b").live_rng);
-    let edit = edits(lok(&mut cp, "kick.b decay=rand(4f, 8f)"));
+    let edit = edits(lok(&mut cp, "kick.b decay=(roll(4f, 8f) every note)"));
     assert!(edit.iter().any(|e| e.rng.is_some()));
     assert!(env_of(&cp, "kick", "b").live_rng);
 }
